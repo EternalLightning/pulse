@@ -53,6 +53,8 @@ inline bool IsNativeNewMenuHandler(std::wstring_view clsid) {
     return ToLowerVerb(clsid) == L"{d969a300-e7ff-11d0-a93b-00a0c90f2719}";
 }
 
+inline constexpr wchar_t kOpenContainingFolderClsid[] = L"{37ea3a21-7493-4208-a011-7f9ea79ce9f5}";
+
 inline bool IsPulseNewTemplateVerb(std::wstring_view verb) {
     const auto v = ToLowerVerb(verb);
     return v == L"newfolder" || v == L".txt" || v == L"new.txt" ||

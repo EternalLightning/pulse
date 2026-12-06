@@ -43,6 +43,56 @@ struct OpenBlock {
     ~OpenBlock() { if (release) CloseHandle(release); }
 };
 
+bool WatchdogAndIdle(HWND owner) {
+    using Host = pulse::ui::PreviewHandlerHost;
+    const auto bounds = D2D1::RectF(16.f, 16.f, 380.f, 640.f);
+    const auto wait = [](const auto& done) {
+        const auto deadline = GetTickCount64() + 3000;
+        do {
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+                DispatchMessageW(&message);
+            if (done()) return true;
+            Sleep(5);
+        } while (GetTickCount64() < deadline);
+        return false;
+    };
+    bool timed_out = false;
+    {
+        auto block = std::make_shared<OpenBlock>();
+        if (!block->release) return false;
+        Host::SetOpenHookForTest([block] { WaitForSingleObject(block->release, INFINITE); });
+        SetEnvironmentVariableW(L"PULSE_PREVIEW_HANDLER_OPEN_BUDGET_MS", L"150");
+        SetEnvironmentVariableW(L"PULSE_PREVIEW_HANDLER_SLOW_OPEN_BUDGET_MS", L"150");
+        Host host;
+        host.SetNotifyWindow(owner);
+        host.Sync(owner, bounds, L"fixture.pulse-watchdog", FILE_ATTRIBUTE_NORMAL,
+                  1, 0, 0, true, {}, {}, true, true);
+        timed_out = wait([&] { return host.state() == Host::State::Failed; }) &&
+            Host::Resources().retired == 1;
+        SetEvent(block->release);
+    }
+    SetEnvironmentVariableW(L"PULSE_PREVIEW_HANDLER_OPEN_BUDGET_MS", nullptr);
+    SetEnvironmentVariableW(L"PULSE_PREVIEW_HANDLER_SLOW_OPEN_BUDGET_MS", nullptr);
+    const bool retired_reaped = wait([] { return Host::Resources().live == 0; });
+    Host::SetOpenHookForTest([] {});
+    Host idle;
+    const wchar_t* path = L"fixture.pulse-idle";
+    idle.Sync(owner, bounds, path, FILE_ATTRIBUTE_NORMAL, 1, 0, 0, true, {}, {}, true, true);
+    const bool opened = wait([&] { return idle.state() == Host::State::Failed; }) &&
+        Host::Resources().live == 1;
+    idle.Hide();
+    const bool idle_reaped = wait([] { return Host::Resources().live == 0; });
+    idle.Sync(owner, bounds, path, FILE_ATTRIBUTE_NORMAL, 2, 0, 0, true, {}, {}, true, true);
+    const bool reopened = wait([&] { return idle.state() == Host::State::Failed; }) &&
+        Host::Resources().live == 1;
+    Host::SetOpenHookForTest({});
+    wprintf(L"[%s] provider times out without a second Sync or paint\n", timed_out ? L"PASS" : L"FAIL");
+    const bool released = retired_reaped && opened && idle_reaped && reopened;
+    wprintf(L"[%s] hiding releases idle slots and the same host can reopen\n", released ? L"PASS" : L"FAIL");
+    return timed_out && released;
+}
+
 bool Lifecycle(HWND owner, bool permanent) {
     using Host = pulse::ui::PreviewHandlerHost;
     auto block = std::make_shared<OpenBlock>();
@@ -170,7 +220,7 @@ int wmain(int argc, wchar_t** argv) {
                       wcscmp(argv[1], L"--isolated-test") == 0) && argc < 3)) {
         wprintf(L"usage: pulse_preview_handler_probe.exe "
                 L"[--selftest|--isolated-test] <file> or "
-                L"--cooldown-test / --lifecycle-test / --permanent-test\n");
+                L"--cooldown-test / --lifecycle-test / --permanent-test / --watchdog-idle-test\n");
         return 1;
     }
     const bool lifecycle_test = wcscmp(argv[1], L"--lifecycle-test") == 0;
@@ -205,6 +255,12 @@ int wmain(int argc, wchar_t** argv) {
         return 3;
     }
     UpdateWindow(owner);
+    if (wcscmp(argv[1], L"--watchdog-idle-test") == 0) {
+        const bool ok = WatchdogAndIdle(owner);
+        DestroyWindow(owner);
+        CoUninitialize();
+        return ok ? 0 : 1;
+    }
     if (lifecycle_test || permanent_test) {
         const bool ok = Lifecycle(owner, permanent_test);
         DestroyWindow(owner);

@@ -465,8 +465,18 @@ void HideRenameOverlay(AppState& s, bool commit) {
                 req.type = ops::OpType::Rename;
                 req.sources.push_back(full);
                 req.new_name = buf;
-                if (!drive) tab->HoldEntryRename(entry.name, buf);
-                tab->pending_selected_name = drive ? app::DriveDisplayName(full, buf) : buf;
+                std::wstring new_key = drive ? app::DriveDisplayName(full, buf) : buf;
+                if (tab->FlatView()) {
+                    if (new_key.find_first_of(L"\\/") == std::wstring::npos) {
+                        new_key = full.substr(0, full.size() - entry.name.size()) + new_key;
+                        tab->HoldEntryRename(full, new_key);
+                    } else {
+                        new_key = full;
+                    }
+                } else if (!drive) {
+                    tab->HoldEntryRename(entry.name, new_key);
+                }
+                tab->pending_selected_name = std::move(new_key);
                 tab->pending_selected_names = { tab->pending_selected_name };
                 s.ops.Submit(std::move(req));
             }

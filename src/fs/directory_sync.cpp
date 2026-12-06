@@ -95,8 +95,13 @@ struct Comparison {
         try {
             DirectoryEnumerator cursor(dir);
             DirEntry entry;
-            while (cursor.Next(entry, cancelled) == DirectoryRead::Entry)
+            DirectoryRead result;
+            while ((result = cursor.Next(entry, cancelled)) == DirectoryRead::Entry)
                 entries.push_back(std::move(entry));
+            if (result == DirectoryRead::Cancelled) {
+                plan.error = ERROR_CANCELLED;
+                return false;
+            }
         } catch (const EnumerationError& error) {
             plan.error = error.Code();
             plan.error_path = dir;

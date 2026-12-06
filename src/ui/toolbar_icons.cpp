@@ -8,7 +8,8 @@ void DrawNavigationButton(fluent::Painter& painter, D2D1_RECT_F bounds, std::wst
     painter.DrawButton({bounds, {}, {}, fluent::ButtonKind::Transparent, state, true});
     const auto foreground = !state.enabled ? theme.text_disabled
         : high_contrast ? (state.hovered || state.pressed ? theme.text_selected : theme.text_secondary) : theme.text;
-    painter.DrawGlyph(glyph, bounds, foreground, true, 20.0f);
+    const float size = command_icons::FromGlyph(glyph) == command_icons::Icon::Refresh ? 16.0f : 20.0f;
+    painter.DrawGlyph(glyph, command_icons::CenteredBounds(bounds, size * painter.Scale()), foreground, true, size);
 }
 
 command_icons::Icon Resolve(std::wstring_view glyph, fluent::MenuPictogram pictogram) {
@@ -64,8 +65,7 @@ bool Draw(fluent::Painter& painter, ID2D1RenderTarget* target, ID2D1SolidColorBr
     D2D1_MATRIX_3X2_F previous{}; target->GetTransform(&previous);
     target->SetTransform(D2D1::Matrix3x2F::Translation(
         std::round(cx - center), std::round(cy - center))*previous);
-    if (icon == command_icons::Icon::StarFilled) target->FillGeometry(geometry,brush);
-    target->DrawGeometry(geometry,brush,weight,stroke);
+    command_icons::PaintGeometry(target, brush, stroke, geometry, icon, weight);
     target->SetTransform(previous);
     return true;
 }

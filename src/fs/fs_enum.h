@@ -28,7 +28,8 @@ struct DirEntry {
     bool is_dir = false;
     bool is_reparse = false;
     bool cloud_recall = false;
-    std::wstring full_path; // set for virtual views (search/tag); empty = parent+name
+    std::wstring full_path; // set when rows need their own parent; empty = parent+name
+    DWORD ancestor_visibility = 0; // Hidden/protected state of a Flat View ancestor.
     std::wstring shell_id; // Absolute Shell ID list for portable-device namespace items.
     uint8_t pc_device = 0;
     uint8_t device_actions = 0;
@@ -103,5 +104,8 @@ struct EnumerationTestProbe {
 // Cancellation cannot force a blocking filesystem/provider call to return.
 bool EnumerateDirectory(const std::wstring& path, std::vector<DirEntry>& out,
                         const std::function<bool()>& cancelled = {});
+bool SupportsFlatListing(const std::wstring& path);
+bool EnumerateFlatDirectory(const std::wstring& path, std::vector<DirEntry>& out,
+                            const std::function<bool()>& cancelled);
 
 } // namespace pulse::fs

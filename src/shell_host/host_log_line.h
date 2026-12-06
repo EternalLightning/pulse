@@ -5,9 +5,11 @@
 
 #pragma once
 
-#include <algorithm>
+#include "../common/utf8_file.h"
+
 #include <array>
 #include <cstdio>
+#include <cstring>
 
 namespace pulse::shell {
 struct HostLogLine {
@@ -17,10 +19,16 @@ struct HostLogLine {
 
 inline HostLogLine FormatHostLogLine(unsigned long process_id, const wchar_t* message) {
     HostLogLine line;
-    const int needed = std::snprintf(line.bytes.data(), line.bytes.size(), "[%lu] %ls\n",
-        process_id, message);
-    if (needed > 0)
-        line.length = (std::min)(static_cast<size_t>(needed), line.bytes.size() - 1);
+    const auto prefix = static_cast<size_t>(
+        std::snprintf(line.bytes.data(), line.bytes.size(), "[%lu] ", process_id));
+    std::vector<uint8_t> utf8;
+    if (!EncodeUtf8Bytes(message, utf8)) return {};
+    const size_t capacity = line.bytes.size() - 1;
+    size_t count = (std::min)(utf8.size(), capacity - prefix);
+    while (count < utf8.size() && (utf8[count] & 0xC0) == 0x80) --count;
+    if (count) std::memcpy(line.bytes.data() + prefix, utf8.data(), count);
+    line.length = prefix + count;
+    if (count == utf8.size() && line.length < capacity) line.bytes[line.length++] = '\n';
     return line;
 }
 }

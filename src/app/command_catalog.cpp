@@ -334,9 +334,9 @@ ui::FluentMenuItem BuildCommandMenuItem(int command, const CommandContext& conte
     } else if (command == CmdTerminalPanel) {
         item.toggle = true;
         item.checked = context.terminal_panel_open;
+    } else if (command == CmdDetailsPanel) {
+        item.checked = context.details_panel_open;
     }
-    if (command >= CmdViewBase && command < CmdViewBase + static_cast<int>(std::size(ui::kFileViewChoices)))
-        item.glyph_scale = ui::kFileViewChoices[command - CmdViewBase].glyph_scale;
     return item;
 }
 

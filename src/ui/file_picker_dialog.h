@@ -87,6 +87,7 @@ struct FilePickerSpec {
     std::vector<PickerFilter> filters;
     size_t filter_index = 0;
     bool allow_multiselect = false;
+    bool cross_folder_selection = false;
     std::wstring multiselect_directory;
     model::FileVisibility visibility;
     bool zebra_rows = true;

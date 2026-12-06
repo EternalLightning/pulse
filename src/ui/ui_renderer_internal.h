@@ -1162,7 +1162,8 @@ void ClearTextWidthCache() {
     void LayoutDetailsPanel(const D2D1_RECT_F& panel, float scale,
                             const DetailsPanelView& d, IDWriteFactory2* dwrite,
                             IDWriteTextFormat* small_fmt, Compositor* compositor,
-                            float preview_h, DetailsHitRects& out) {
+                            float preview_h, DetailsHitRects& out,
+                            const std::array<BinaryTransition, 5>* section_motion = nullptr) {
         const float s = scale;
         const float pad = 12.0f * s;
         const float x = panel.left + pad;
@@ -1187,6 +1188,8 @@ void ClearTextWidthCache() {
             out.preview_toggle = D2D1::RectF(x, previewBottom, panel.right - pad,
                 std::min(panel.bottom, previewBottom + 28.0f * s));
         }
+        out.scroll_clip = D2D1::RectF(panel.left, std::max(panel.top, out.preview_toggle.bottom),
+                                    panel.right, panel.bottom);
         if (d.preview_only && d.preview_enabled) {
             out.content_height_dip = (panel.bottom - panel.top) / s;
             return;
@@ -1240,10 +1243,16 @@ void ClearTextWidthCache() {
 
             for (const auto& def : kDetailsSections) {
                 y += 8.0f * s; // separator gap (line drawn inside DrawDetailsPanel)
-                out.section_headers.push_back(D2D1::RectF(x, y, x + w, y + 28.0f * s));
-                out.section_ids.push_back(def.id);
+                auto& section = out.sections[def.id];
+                section.header = D2D1::RectF(panel.left + 6.0f * s, y,
+                                             panel.right - 6.0f * s, y + 28.0f * s);
                 y += 28.0f * s;
-                if ((d.collapsed_mask >> def.id) & 1u) { y += 6.0f * s; continue; }
+                const auto* motion = section_motion ? &(*section_motion)[def.id] : nullptr;
+                const bool expanded = ((d.collapsed_mask >> def.id) & 1u) == 0;
+                section.expansion = motion && motion->initialized ? motion->value
+                    : static_cast<float>(expanded);
+                if (section.expansion <= 0.0f) { y += 6.0f * s; continue; }
+                const float content_top = y;
                 switch (def.id) {
                 case 0: { // 基本信息
                     const int rows = (d.is_dir ? 7 : 6) +
@@ -1295,6 +1304,10 @@ void ClearTextWidthCache() {
                     break;
                 default: break;
                 }
+                const float content_height = (y - content_top - 8.0f * s) * section.expansion;
+                section.content_clip = D2D1::RectF(panel.left, content_top,
+                                                   panel.right, content_top + content_height);
+                y = section.content_clip.bottom + std::lerp(6.0f, 8.0f, section.expansion) * s;
             }
         } else {
             // Multi-selection: preview + summary only.
@@ -1402,6 +1415,13 @@ std::wstring FolderOf(const std::wstring& path) {
     if (slash == 2 && p[1] == L':') return p.substr(0, slash + 1);
     if (slash == 1 && p[0] == L'\\') return p.substr(0, 2);
     return p.substr(0, slash);
+}
+
+std::wstring DetailsRowLocation(const PaneViewModel& vm, const ListEntryView& entry) {
+    if (!vm.flat_view) return FolderOf(entry.path);
+    const auto display_path = pulse::path::FriendlyPathText(entry.path);
+    const auto parent = pulse::path::RelativeParentPath(vm.path, display_path);
+    return parent.empty() ? L"." : std::wstring(parent);
 }
 
 // Single-line text with end ellipsis (character granularity) when too wide.

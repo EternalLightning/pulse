@@ -27,7 +27,10 @@ struct UiScheduleState {
     uint64_t deadline = 0;
     uint64_t tooltip_checked_since = 0;
     uint64_t options_due = 0;
+    uint64_t directory_patch_due = 0;
+    uint64_t operation_window_due = 0;
     bool stopped = false;
+    bool main_visible = false;
     uint32_t maintenance_ms = 0;
     bool animation_active = false;
     bool frame_pending = false;

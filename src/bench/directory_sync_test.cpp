@@ -146,6 +146,10 @@ int main() {
         int cancellation_checks = 0;
         const auto cancelled = CompareDirectories(roots, M::LeftToRight, [&] { return ++cancellation_checks > 9; });
         Check(cancelled.error == ERROR_CANCELLED && cancelled.items.empty(), "cancellation discards partial results");
+        cancellation_checks = 0;
+        const auto cancelled_read = CompareDirectories(roots, M::LeftToRight, [&] { return ++cancellation_checks == 6; });
+        Check(cancelled_read.error == ERROR_CANCELLED && cancelled_read.items.empty(),
+            "an enumerator cancellation cannot publish a partial comparison as a complete plan");
 
         const auto link = left / L"new folder" / L"external-link";
         if (CreateSymbolicLinkW(link.c_str(), right.c_str(),

@@ -68,7 +68,7 @@ public:
 
     // Same short/nonblocking callback contract as DirWatch; no callback may
     // reenter this set's Sync/Stop while its callback gate is held.
-    void Sync(const std::vector<std::wstring>& paths, Callback cb);
+    void Sync(const std::vector<std::wstring>& paths, Callback cb, bool subtree = false);
     void Stop();
     bool Armed(const std::wstring& path) const;
 

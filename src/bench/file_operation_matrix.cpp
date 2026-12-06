@@ -7,6 +7,8 @@
 #include "fixture_cleanup.h"
 #include "../ops/ops_manager.h"
 #include "../common/localization.h"
+#include "../common/path_utils.h"
+#include "../fs/drive_kind.h"
 #include <algorithm>
 #include <array>
 #include <bcrypt.h>
@@ -54,6 +56,8 @@ bool Directory(const fs::path& path) {
 }
 
 UINT StorageType(const fs::path& path) {
+    const auto native = pulse::path::StripExtendedPathPrefix(path.native());
+    if (native.starts_with(L"\\\\") || pulse::fs::IsRemoteLikeDrive(native)) return DRIVE_REMOTE;
     wchar_t volume[32768]{};
     return GetVolumePathNameW(path.c_str(), volume, static_cast<DWORD>(std::size(volume)))
         ? GetDriveTypeW(volume) : GetDriveTypeW(path.root_path().c_str());
@@ -402,12 +406,6 @@ void Mutations(Session& session, const fs::path& root, UINT drive_type) {
         result.Block(L"cannot prepare default deletion fixture", GetLastError());
         return;
     }
-    if (removable) {
-        session.Run(Request(OpType::RecycleDelete, {ordinary}), L"reject removable permanent fallback", false,
-            ConflictChoice::Cancel, OpPhase::Cancelled);
-        result.Check(session.confirmations == 1 && session.permanent && PatternFile(ordinary, 8197, 101) &&
-            !session.manager.CanUndo(), L"declining removable fallback preserves the exact source and creates no Undo");
-    }
     session.Run(Request(OpType::RecycleDelete, {ordinary}), L"default deletion", network || removable);
     const bool recycled = session.confirmations == 0 && session.manager.CanUndo();
     const bool confirmed_permanent = session.confirmations == 1 && session.permanent && !session.manager.CanUndo();
@@ -415,6 +413,16 @@ void Mutations(Session& session, const fs::path& root, UINT drive_type) {
         network ? L"network default delete requires permanent confirmation and creates no Undo" :
         removable ? L"removable default deletion either recycles with Undo or requires permanent confirmation" :
                   L"local default delete uses the Recycle Bin and records Undo");
+    if ((network || removable) && confirmed_permanent) {
+        if (!PatternFile(ordinary, 8197, 103, true)) {
+            result.Block(L"cannot prepare a separate permanent fallback cancellation fixture", GetLastError());
+            return;
+        }
+        session.Run(Request(OpType::RecycleDelete, {ordinary}), L"reject permanent fallback", false,
+            ConflictChoice::Cancel, OpPhase::Cancelled);
+        result.Check(session.confirmations == 1 && session.permanent && PatternFile(ordinary, 8197, 103) &&
+            !session.manager.CanUndo(), L"declining permanent fallback preserves the exact source and creates no Undo");
+    }
     if (!network && recycled) {
         const bool recycle_undo = session.Undo(L"undo local Recycle Bin deletion");
         result.Check(recycle_undo && PatternFile(ordinary, 8197, 101) && !session.manager.CanUndo(),

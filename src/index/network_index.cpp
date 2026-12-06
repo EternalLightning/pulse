@@ -886,7 +886,12 @@ void NetworkIndex::Start(HWND notify, UINT status_msg, UINT search_msg) {
 }
 
 void NetworkIndex::Stop() {
-    running_ = false;
+    {
+        std::lock_guard lock(mu_);
+        running_ = false;
+        have_pending_search_ = false;
+        ++latest_search_id_; // Invalidate the search that may already be scanning a shard.
+    }
     if (watch_wake_event_) SetEvent(watch_wake_event_);
     crawl_cv_.notify_all();
     search_cv_.notify_all();
@@ -1305,13 +1310,13 @@ void NetworkIndex::WatchLoop() {
 }
 
 void NetworkIndex::SearchAsync(const Query& query, uint32_t id) {
-    if (!running_) return;
-    latest_search_id_ = id;
     {
         std::lock_guard<std::mutex> lock(mu_);
+        if (!running_) return;
         pending_query_ = query;
         pending_id_ = id;
         have_pending_search_ = true;
+        latest_search_id_ = id;
     }
     search_cv_.notify_one();
 }

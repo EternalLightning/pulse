@@ -13,8 +13,9 @@
 namespace pulse::index {
 
 // Caller initializes COM. Failure always clears output; no package data is written to disk.
+// A nonzero prefix length stops after one extra code unit so callers can tell if text was truncated.
 HRESULT ExtractOfficeOpenXml(const std::wstring& path, std::wstring& output,
                             std::wstring_view stop_needle = {}, bool case_sensitive = false,
-                            DocumentReadMetrics* metrics = nullptr);
+                            DocumentReadMetrics* metrics = nullptr, size_t prefix_chars = 0);
 
 }

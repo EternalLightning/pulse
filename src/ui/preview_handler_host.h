@@ -24,7 +24,7 @@ namespace pulse::ui {
 class PreviewHandlerHost {
     friend struct PreviewVisibilityTest;
 public:
-    enum class State { Idle, Loading, Shown, Failed };
+    enum class State { Idle, Loading, Shown, Failed, DownloadBlocked, UnblockFailed };
 
     PreviewHandlerHost();
     ~PreviewHandlerHost();
@@ -36,6 +36,7 @@ public:
     void SetNotifyWindow(HWND hwnd);
     void Hide();
     void Reset();
+    void UnblockDownload();
     // Re-evaluates the popup overlay's screen position after its owner moves.
     // This only wakes the STA worker; it does not reopen the preview content.
     void Reposition();
@@ -50,6 +51,7 @@ public:
               bool immediate = false);
 
     State state() const;
+    static bool UseNativeFallback(const std::wstring& path, State state);
     // Cache-only eligibility; an unknown extension is resolved on the STA worker.
     static bool CanHost(const std::wstring& path);
     // Reuses this host's existing slot even when the process-wide pool is full.
@@ -75,9 +77,12 @@ public:
 private:
     struct WorkerState;
     void EnsureWorker();
-    void Publish(bool enabled, HWND owner, const RECT& bounds,
+    bool Publish(bool enabled, HWND owner, const RECT& bounds,
                  const std::wstring& path, const std::wstring& identity,
                  DWORD attrs, bool immediate);
+    void UpdateWatchdog();
+    void CancelWatchdog();
+    static void CALLBACK WatchdogTimer(HWND, UINT, UINT_PTR id, DWORD);
     // One apartment serves every preview, and it also owns the overlay window.
     // A provider that never returns from its open would therefore stall every
     // later preview, so the apartment is retired and the next selection starts a
@@ -97,6 +102,7 @@ private:
     RECT last_bounds_{};
     HWND last_owner_ = nullptr;
     bool last_enabled_ = false;
+    UINT_PTR watchdog_timer_ = 0;
 };
 
 } // namespace pulse::ui

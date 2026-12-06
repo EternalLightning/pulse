@@ -144,11 +144,13 @@ inline int RunBuiltinMenuContractChecks() {
         "Paste shortcut appears next to Paste only with an eligible filesystem copy");
     check(!contains(contains, FilterBuiltinMenuItems(clipboard_menu, BuiltinMenuBit(B::Paste)), CmdPasteShortcut),
         "hiding Paste also hides Paste shortcut");
-    const auto expanded_groups = BuildGroupingMenu(ui::GroupMode::Type, ui::SortDirection::Asc, true, false);
-    const auto collapsed_groups = BuildGroupingMenu(ui::GroupMode::Type, ui::SortDirection::Asc, true, true);
+    const auto expanded_groups = BuildGroupingMenu(ui::GroupMode::Type, ui::SortDirection::Asc, true, FileGroupsMenuState::Expanded);
+    const auto collapsed_groups = BuildGroupingMenu(ui::GroupMode::Type, ui::SortDirection::Asc, true, FileGroupsMenuState::Collapsed);
+    const auto mixed_groups = BuildGroupingMenu(ui::GroupMode::Type, ui::SortDirection::Asc, true, FileGroupsMenuState::Mixed);
     check(expanded_groups.back().command == CmdCollapseFileGroups && expanded_groups.back().enabled &&
         collapsed_groups[collapsed_groups.size() - 2].command == CmdExpandFileGroups &&
         collapsed_groups[collapsed_groups.size() - 2].enabled && !collapsed_groups.back().enabled &&
+        mixed_groups[mixed_groups.size() - 2].enabled && mixed_groups.back().enabled &&
         !contains(contains, BuildGroupingMenu(ui::GroupMode::None, ui::SortDirection::Asc, true), CmdCollapseFileGroups),
         "grouping menu offers only the applicable bulk action when grouped rows exist");
     std::vector<ui::FluentMenuItem> groups;

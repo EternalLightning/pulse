@@ -11,6 +11,7 @@
 #include <iostream>
 #include <iterator>
 #include <cstdio>
+#include <latch>
 #include <winnetwk.h>
 
 namespace pulse::index::testing {
@@ -55,6 +56,22 @@ struct NetworkIndexAccess {
         return true;
     }
     static bool WakeWatch(NetworkIndex& index) { return SetEvent(index.watch_wake_event_) != FALSE; }
+    static bool StopSynchronizesWithSearchWait() {
+        NetworkIndex index;
+        index.running_ = true;
+        index.have_pending_search_ = true;
+        std::unique_lock lock(index.mu_);
+        std::latch started(1);
+        std::thread stopper([&] {
+            started.count_down();
+            index.Stop();
+        });
+        started.wait();
+        const auto while_locked = WaitForSingleObject(stopper.native_handle(), 200);
+        lock.unlock();
+        stopper.join();
+        return while_locked == WAIT_TIMEOUT && !index.running_ && !index.have_pending_search_;
+    }
     static void ClearRequestedScans(NetworkIndex& index) {
         std::lock_guard lock(index.mu_);
         for (auto& root : index.roots_) {
@@ -217,6 +234,8 @@ std::vector<char> Read(const std::wstring& path) {
 
 int RunNetworkWatchRegressionTests() {
     using namespace pulse::index::testing;
+    Check(NetworkIndexAccess::StopSynchronizesWithSearchWait(),
+        L"shutdown synchronizes with the mutex used to enter the search wait");
     const auto directory = std::filesystem::absolute(std::filesystem::path(L"bench_data")) /
         (L"pulse-network-watch-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
          std::to_wstring(GetTickCount64()));

@@ -23,6 +23,7 @@
 #ifndef BuildDir
   #define BuildDir "build"
 #endif
+#define BridgeFileName "Pulse.DialogBridge.dll"
 
 [Setup]
 AppId={{A3F47C2E-9D1B-4E58-8C6A-2B5D0F9E1734}
@@ -104,7 +105,7 @@ Source: "{#BuildDir}\Pulse.Document.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\Pulse.Preview.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\Pulse.Shell.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\Pulse.Integration.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\Pulse.DialogBridge.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "{#BuildDir}\{#BridgeFileName}"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 
 [InstallDelete]
 ; The Shell helper was renamed; remove only the superseded app-local binary.
@@ -130,6 +131,7 @@ Root: HKCU; Subkey: "Software\Classes\Pulse.Archive\DefaultIcon"; ValueType: str
 Root: HKCU; Subkey: "Software\Classes\Pulse.Archive\shell\open\command"; ValueType: string; ValueData: """{app}\Pulse.exe"" ""%1"""
 Root: HKCU; Subkey: "Software\Classes\.zip\OpenWithProgids"; ValueType: string; ValueName: "Pulse.Archive"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\.7z\OpenWithProgids"; ValueType: string; ValueName: "Pulse.Archive"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.001\OpenWithProgids"; ValueType: string; ValueName: "Pulse.Archive"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\.rar\OpenWithProgids"; ValueType: string; ValueName: "Pulse.Archive"; ValueData: ""; Flags: uninsdeletevalue
 ; Same key the in-app preference manages (src/app/app_prefs.cpp).
 ; Note: with an elevated install this lands in the installing user's hive.
@@ -146,6 +148,8 @@ Filename: "{cmd}"; Parameters: "/c net stop PulseIndex >nul 2>&1 & exit /b 0"; F
 Filename: "{app}\Pulse.Index.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemovePulseIndex"
 
 [Code]
+#include "close_bridge.iss"
+
 var
   IndexDirPage: TInputDirWizardPage;
   CleanupUserData: Boolean;
@@ -712,6 +716,12 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   PreviousUninstallError: String;
 begin
+  if BridgeCloseRescanPending then
+  begin
+    BridgeCloseRescanPending := False;
+    Result := '';
+    Exit;
+  end;
   { Called before CloseApplications scans. Stopping only the Windows service
     leaves the user-mode network agent holding Pulse.Index.exe. }
   StopPulseApps;

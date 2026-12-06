@@ -604,8 +604,6 @@ int IconResource(command_icons::Icon icon) {
     case I::LayoutStacked: return IDR_FILES_PANE_HORIZONTAL_SVG;
     case I::Panel: return IDR_FILES_PANEL_RIGHT_SVG;
     case I::PanelClose: return IDR_FILES_PANEL_RIGHT_FILLED_SVG;
-    case I::SelectAll: return IDR_FILES_SELECT_ALL_SVG;
-    case I::InvertSelection: return IDR_FILES_SELECT_INVERT_SVG;
     case I::File: return IDR_FILES_TOOLBAR_FILE_SVG;
     case I::Folder: return IDR_FILES_TOOLBAR_FOLDER_SVG;
     case I::NewFolder: return IDR_FILES_TOOLBAR_NEW_FOLDER_SVG;
@@ -1469,7 +1467,13 @@ void Painter::DrawMenuItem(const MenuItemSpec& spec) {
     const float hover = HoverProgress(spec.bounds, spec.state);
     const float selection = high_contrast_ || spec.selection_progress < 0.0f
         ? (spec.state.selected ? 1.0f : 0.0f) : Clamp01(spec.selection_progress);
-    if (spec.state.enabled &&
+    const bool active_choice = spec.state.enabled && spec.active_choice;
+    if (active_choice) {
+        FillRoundedRect(item, Px(5.0f), theme_->fill_selected);
+        if (high_contrast_)
+            StrokeRoundedRect(Inset(item, Px(1.0f)), Px(4.0f), theme_->text_selected);
+    }
+    if (spec.state.enabled && (!active_choice || !high_contrast_) &&
         (hover > 0.0f || selection > 0.0f)) {
         D2D1_COLOR_F interaction;
         if (high_contrast_) {
@@ -1487,11 +1491,12 @@ void Painter::DrawMenuItem(const MenuItemSpec& spec) {
         FillRoundedRect(item, Px(5.0f), interaction);
     }
     const bool highlighted = high_contrast_ && spec.state.enabled &&
-        (spec.state.hovered || spec.state.selected || spec.state.pressed);
+        (active_choice || spec.state.hovered || spec.state.selected || spec.state.pressed);
     D2D1_COLOR_F foreground = highlighted ? theme_->text_selected : spec.state.enabled ? theme_->text
                                                   : dark_ ? RgbaF(0xFFFFFF, 0.40f)
                                                           : Rgba(0x000000, 112);
     if (high_contrast_ && !spec.state.enabled) foreground = theme_->text_disabled;
+    if (active_choice && !high_contrast_) foreground = theme_->accent_ink;
     if (spec.state.enabled && spec.state.pressed && !high_contrast_) {
         foreground = MultiplyAlpha(foreground, 0.70f);
     }
@@ -1561,7 +1566,8 @@ void Painter::DrawMenuItem(const MenuItemSpec& spec) {
     } else {
         draw_glyph();
     }
-    content.left += icon_width + Px(8.0f);
+    if (!spec.toggle || !spec.glyph.empty() || spec.pictogram != MenuPictogram::None)
+        content.left += icon_width + Px(8.0f);
     if (spec.has_submenu) {
         // 16px Fluent chevron in a 22px column — the old shortcut-column "›"
         // was caption-sized and looked like a punctuation mark.

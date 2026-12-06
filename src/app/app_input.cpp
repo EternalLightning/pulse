@@ -34,6 +34,7 @@
 #include "../common/localization.h"
 #include "../common/text_format.h"
 #include "../common/path_utils.h"
+#include "../fs/drive_kind.h"
 #include "../common/diagnostics_exporter.h"
 #include "snapshot_patch.h"
 #include "session.h"
@@ -764,7 +765,7 @@ void ApplyMarqueeSelection(AppState& s) {
         const D2D1_RECT_F marquee = D2D1::RectF(clipL, clipT, clipR, clipB);
         for (int view = first; view >= 0 && view <= last; ++view) {
             const D2D1_RECT_F item = s.renderer.ItemRectInPane(pane, FocusedPaneRect(s), view);
-            if (item.right <= marquee.left || item.left >= marquee.right ||
+            if (item.bottom <= item.top || item.right <= marquee.left || item.left >= marquee.right ||
                 item.bottom <= marquee.top || item.top >= marquee.bottom) continue;
             const int source = pane.SourceIndex(view);
             if (source >= 0) tab->selected.insert(source);
@@ -1259,20 +1260,20 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                         ? columns.right + static_cast<float>(mx) - s->columnResizeLastX
                         : static_cast<float>(mx);
                     s->columnResizeLastX = static_cast<float>(mx);
-                    if (resizeTab->details_columns.configured && !paneVm.is_search) {
+                    if (resizeTab->details_columns.configured && !paneVm.HasPathColumn()) {
                         auto configured = paneVm;
                         s->renderer.ResizeConfiguredColumn(paneRect, configured, s->columnResizeIndex, cursor);
                         resizeTab->details_columns = std::move(configured.details_columns);
-                    } else if (paneVm.is_search) {
-                        resizeTab->search_column_dividers =
+                    } else if (paneVm.HasPathColumn()) {
+                        resizeTab->PathColumnDividers() =
                             s->renderer.ResizeSearchColumnDivider(
-                                paneRect, resizeTab->search_column_dividers,
-                                s->columnResizeIndex, cursor, paneVm.cloud_status_column);
+                                paneRect, resizeTab->PathColumnDividers(),
+                                s->columnResizeIndex, cursor, paneVm.ShowStatusColumn());
                     } else {
                         resizeTab->details_column_dividers =
                             s->renderer.ResizeDetailsColumnDivider(
                                 paneRect, resizeTab->details_column_dividers,
-                                s->columnResizeIndex, cursor, paneVm.cloud_status_column);
+                                s->columnResizeIndex, cursor, paneVm.ShowStatusColumn());
                     }
                 }
                 s->hoverRegion = static_cast<int>(ui::HitTestResult::ColumnDivider);
@@ -2350,10 +2351,10 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         const K kind = columns.kinds[i];
                         const int stored = kind == K::Date ? 0 : kind == K::Type ? 1 : kind == K::Size ? 2 : kind == K::Cloud ? 3 : -1;
                         if (stored >= 0) {
-                            if (slot.pane.is_search) tab->search_column_dividers[stored + 1] = columns.widths[i] / s->scale;
+                            if (slot.pane.HasPathColumn()) tab->PathColumnDividers()[stored + 1] = columns.widths[i] / s->scale;
                             else tab->details_column_dividers[stored] = columns.widths[i] / s->scale;
-                        } else if (slot.pane.is_search && kind == K::Name && columns.Has(K::Path)) {
-                            tab->search_column_dividers[0] = columns.widths[i] / s->scale;
+                        } else if (slot.pane.HasPathColumn() && kind == K::Name && columns.Has(K::Path)) {
+                            tab->PathColumnDividers()[0] = columns.widths[i] / s->scale;
                         }
                     }
                 }
@@ -2495,6 +2496,8 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
             OpenSettingsTab(*s, 11);
         } else if (hit.region == ui::HitTestResult::HomeCard) {
             if (app::Pane* pane = PaneAtSlot(*s, hit.pane_index)) FocusPane(*s, pane);
+        } else if (hit.region == ui::HitTestResult::FileGroupHeader) {
+            ToggleFileGroup(*s, hit.index);
         } else if (hit.region == ui::HitTestResult::HomeGroup && hit.index >= 0 && hit.index < 3) {
             if (app::Pane* pane = PaneAtSlot(*s, hit.pane_index)) FocusPane(*s, pane);
             if (auto* tab = ActiveTab(*s)) {
@@ -2943,7 +2946,7 @@ LRESULT HandleLButtonDblClk(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPA
         if (hit.region == ui::HitTestResult::TrayPrev || hit.region == ui::HitTestResult::TrayNext ||
             hit.region == ui::HitTestResult::NavBack || hit.region == ui::HitTestResult::NavForward ||
             hit.region == ui::HitTestResult::NavUp || hit.region == ui::HitTestResult::NavRefresh ||
-            hit.region == ui::HitTestResult::NewButton ||
+            hit.region == ui::HitTestResult::NewButton || hit.region == ui::HitTestResult::FileGroupHeader ||
             hit.region == ui::HitTestResult::TabClose) {
             return HandleLButtonDown(s, hwnd, WM_LBUTTONDOWN, wParam, lParam);
         }
@@ -2980,7 +2983,7 @@ LRESULT HandleLButtonDblClk(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPA
             if (fitTab && hit.pane_index >= 0 &&
                 hit.pane_index < static_cast<int>(vm.pane_slots.size())) {
                 if (fitTab->details_columns.configured &&
-                    !vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane.is_search) {
+                    !vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane.HasPathColumn()) {
                     auto configured = vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane;
                     s->renderer.AutoFitConfiguredColumn(configured,
                         s->renderer.PaneBodyBounds(configured, vm.pane_slots[static_cast<size_t>(hit.pane_index)].rect), hit.index);
@@ -2989,9 +2992,9 @@ LRESULT HandleLButtonDblClk(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPA
                     s->renderer.PaneBodyBounds(vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane,
                         vm.pane_slots[static_cast<size_t>(hit.pane_index)].rect),
                     fitTab->details_column_dividers,
-                    vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane.is_search,
-                    fitTab->search_column_dividers, hit.index,
-                    vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane.cloud_status_column);
+                    vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane.HasPathColumn(),
+                    fitTab->PathColumnDividers(), hit.index,
+                    vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane.ShowStatusColumn());
                 RememberFolderColumns(*s, *fitTab);
                 if (s->renameIndex >= 0) LayoutRenameOverlay(*s);
             }
@@ -3670,6 +3673,11 @@ LRESULT HandleRButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             ShowRecyclePlaceMenu(*s, sp);
             shown = true;
         } else if (hit.region == ui::HitTestResult::SidebarItem) {
+            if (hit.sidebar_section == static_cast<int>(app::SidebarSectionId::Drives) &&
+                fs::IsOpticalDriveRoot(hit.path)) {
+                ShowBreadcrumbMenu(*s, hit.path, sp);
+                return 0;
+            }
             if (s->places.FindNetwork(hit.path) >= 0) {
                 ShowPinnedNetworkMenu(*s, hit.path, sp);
                 s->context_menu.Close();
@@ -3698,6 +3706,7 @@ LRESULT HandleRButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             shown = true;
         } else if (!IsSettingsTab(ActiveTab(*s)) &&
                    (hit.region == ui::HitTestResult::Pane ||
+                   hit.region == ui::HitTestResult::FileGroupHeader ||
                    hit.region == ui::HitTestResult::PaneHeader ||
                    hit.region == ui::HitTestResult::FilterBox ||
                    hit.region == ui::HitTestResult::ColumnHeader ||
@@ -3815,7 +3824,7 @@ LRESULT HandleMouseWheel(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 const int steps = accumulated / WHEEL_DELTA;
                 s->viewWheelAccum = accumulated % WHEEL_DELTA;
                 if (steps) {
-                    const int next = std::clamp(ui::ViewModeIndex(wheelTab->view_mode) - steps, 0, 7);
+                    const int next = std::clamp(ui::ViewModeIndex(wheelTab->EffectiveViewMode()) - steps, 0, 7);
                     SetViewMode(*s, ui::ViewModeFromIndex(next), true);
                 }
             }
@@ -3823,7 +3832,7 @@ LRESULT HandleMouseWheel(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
         s->viewWheelAccum = 0;
         s->viewWheelTab = nullptr;
-        if (wheelTab && (wheelTab->view_mode == ui::ViewMode::List || msg == WM_MOUSEHWHEEL)) {
+        if (wheelTab && (wheelTab->EffectiveViewMode() == ui::ViewMode::List || msg == WM_MOUSEHWHEEL)) {
             if (s->keyboardScroll) CancelScrollAnimation(*s);
             ui::PaneViewModel pane;
             FillAppPaneViewModel(*s, pane, *s->pane);
@@ -3981,7 +3990,7 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 ResetMarquee(*s);
                 s->clickCollapseIndex = -1;
             }
-        } else if (vm.pane.file_groups_collapsed && (wParam == VK_UP || wParam == VK_DOWN ||
+        } else if (vm.pane.file_group_positions && vm.pane.EntryCount() == 0 && (wParam == VK_UP || wParam == VK_DOWN ||
                    wParam == VK_PRIOR || wParam == VK_NEXT || wParam == VK_HOME || wParam == VK_END)) {
             const auto list = ListRect(*s);
             const float page = std::max(ui::kDateGroupHeaderDip * s->scale, list.bottom - list.top);

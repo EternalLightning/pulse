@@ -1086,10 +1086,9 @@ DWORD WINAPI CtxSessionThreadImpl(LPVOID param) {
                elapsed, items.size(), workers.size(), data->background ? 1 : 0);
     HostLog(timing);
     if (elapsed >= 500) {
-        wchar_t slow[192];
-        swprintf_s(slow, L"slow handler %ums path=%ls", elapsed,
-                   data->paths.front().c_str());
-        HostLog(slow);
+        const std::wstring slow = L"slow handler " + std::to_wstring(elapsed) +
+            L"ms path=" + data->paths.front();
+        HostLog(slow.c_str());
     }
     SendCtxItems(sid, items, 0, collect_slow());
 

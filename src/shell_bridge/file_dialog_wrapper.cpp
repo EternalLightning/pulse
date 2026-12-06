@@ -6,6 +6,7 @@
 
 #include "file_dialog_client_state.h"
 #include "file_dialog_events.h"
+#include "file_dialog_selection_view.h"
 #include "file_dialog_validation.h"
 #include "picker_shell_results.h"
 #include "../common/file_dialog_bridge_bypass.h"
@@ -17,7 +18,10 @@
 #include <iterator>
 #include <memory>
 #include <new>
+#include <servprov.h>
+#include <shlguid.h>
 #include <shlobj.h>
+#include <string_view>
 #include <wrl/client.h>
 
 namespace pulse::shell_bridge {
@@ -47,8 +51,21 @@ bool FilesystemFolder(IShellItem* folder, std::u16string& path) {
     return SUCCEEDED(hr) && CopyText(raw, path);
 }
 
+bool IsQqDialogClient() noexcept {
+    static const bool is_qq = [] {
+        wchar_t path[32768]{};
+        const DWORD length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+        if (!length || length >= std::size(path)) return false;
+        const std::wstring_view executable(path, length);
+        const auto name = executable.substr(executable.find_last_of(L"\\/") + 1);
+        return CompareStringOrdinal(name.data(), static_cast<int>(name.size()), L"QQ.exe", -1, TRUE) == CSTR_EQUAL;
+    }();
+    return is_qq;
+}
+
 class FileDialog final : public IFileOpenDialog, public IFileSaveDialog, public IFileDialog2,
-                         public IFileDialogCustomize, public IOleWindow, public IObjectWithSite {
+                         public IFileDialogCustomize, public IOleWindow, public IObjectWithSite,
+                         public IServiceProvider {
 public:
     FileDialog(DialogFactory factory, ComPtr<IFileDialog> native, const FileDialogBridgeServices& services)
         : factory_(factory), native_(std::move(native)), services_(services), client_state_(factory == DialogFactory::Save) {
@@ -72,6 +89,8 @@ public:
             *output = static_cast<IOleWindow*>(this);
         else if (iid == IID_IObjectWithSite && NativeSupports(iid))
             *output = static_cast<IObjectWithSite*>(this);
+        else if (iid == IID_IServiceProvider && NativeSupports(iid))
+            *output = static_cast<IServiceProvider*>(this);
         else return E_NOINTERFACE;
         AddRef();
         return S_OK;
@@ -104,7 +123,7 @@ public:
             if (GetKeyState(VK_SHIFT) & 0x8000) return ShowNativeWithoutTakeover(owner);
             if ((services_.enabled && !services_.enabled()) ||
                 (!services_.run_bridge && services_.executable.empty())) return native_->Show(owner);
-            if (native_only_) return ShowNative(owner);
+            if (native_only_ || native_services_requested_) return ShowNative(owner);
             if (!services_.run_bridge && GetFileAttributesW(services_.executable.c_str()) == INVALID_FILE_ATTRIBUTES)
                 return ShowNative(owner);
             if (owner) {
@@ -137,6 +156,10 @@ public:
                 wire::RunPickerClient(services_.executable, *request, owner, cancel_.Get(), on_event);
             cancel_.Reset();
             if (close_requested_) return close_result_;
+            if (native_services_requested_) {
+                bridge_result_ = false;
+                return ShowNative(owner);
+            }
             if (!wire::ValidateResponse(*request, response)) return E_UNEXPECTED;
             const auto& result = std::get<wire::Response>(response.body);
             if (result.status == wire::Status::Cancelled) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
@@ -434,6 +457,8 @@ public:
         *window = nullptr;
         if (!OnThread()) return RPC_E_WRONG_THREAD;
         if (bridge_result_) {
+            // QQ subclasses the returned HWND, which is not possible across processes.
+            if (selection_view_) return E_NOTIMPL;
             if (!event_ || !IsWindow(EventWindow())) return E_FAIL;
             *window = EventWindow();
             return S_OK;
@@ -451,6 +476,26 @@ public:
         *output = nullptr;
         if (!OnThread()) return RPC_E_WRONG_THREAD;
         return NativeCall<IObjectWithSite>([&](auto* dialog) { return dialog->GetSite(iid, output); });
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryService(REFGUID service, REFIID iid, void** output) override {
+        if (!output) return E_POINTER;
+        *output = nullptr;
+        if (!OnThread()) return RPC_E_WRONG_THREAD;
+        if (showing_ && bridge_result_ && cancel_) {
+            if (factory_ == DialogFactory::Open && event_ && service == SID_STopLevelBrowser &&
+                iid == IID_IShellBrowser && IsQqDialogClient()) {
+                if (!selection_view_) selection_view_.Attach(new (std::nothrow) FileDialogSelectionView);
+                if (!selection_view_) return E_OUTOFMEMORY;
+                selection_view_->SetSelection(items_.Get());
+                return selection_view_->QueryInterface(iid, output);
+            }
+            // The bridge picker has no native Shell view. Resume with the original dialog.
+            if (!SetEvent(cancel_.Get())) return HRESULT_FROM_WIN32(GetLastError());
+            native_services_requested_ = true;
+            return E_NOINTERFACE;
+        }
+        return NativeCall<IServiceProvider>([&](auto* dialog) { return dialog->QueryService(service, iid, output); });
     }
 
 private:
@@ -581,7 +626,11 @@ private:
         event_ = &event;
         struct Reset {
             FileDialog& self;
-            ~Reset() { self.event_ = nullptr; self.ClearResult(); }
+            ~Reset() {
+                if (self.selection_view_) self.selection_view_->SetSelection(nullptr);
+                self.event_ = nullptr;
+                self.ClearResult();
+            }
         } reset{*this};
         ComPtr<IShellItem> target;
         HRESULT hr = S_OK;
@@ -590,6 +639,7 @@ private:
         else if (event.kind == FolderChanging) hr = EventFolder(event.target, &target);
         else if (event.kind == Overwrite) hr = EventItem(event.target, &target);
         if (FAILED(hr)) { reply.result = static_cast<uint32_t>(hr); return reply; }
+        if (selection_view_ && event.kind == FileOk) selection_view_->SetSelection(items_.Get());
         const auto subscriptions = subscriptions_;
         for (const auto& sub : subscriptions) {
             if (close_requested_) break;
@@ -724,6 +774,7 @@ private:
     const DWORD thread_ = GetCurrentThreadId();
     std::atomic<ULONG> references_{1};
     bool showing_ = false, native_only_ = false, bridge_result_ = false, close_requested_ = false;
+    bool native_services_requested_ = false;
     HRESULT close_result_ = S_OK;
     wire::PipeHandle cancel_;
     std::vector<SetterCall> calls_;
@@ -733,6 +784,7 @@ private:
     std::optional<Button> button_;
     bool group_open_ = false, had_group_ = false;
     const wire::DialogEvent* event_ = nullptr;
+    ComPtr<FileDialogSelectionView> selection_view_;
     ComPtr<IShellItem> item_;
     ComPtr<IShellItemArray> items_;
     std::wstring filename_;

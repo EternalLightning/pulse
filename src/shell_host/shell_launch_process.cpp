@@ -57,6 +57,22 @@ bool WriteFrame(HANDLE pipe, uint32_t type, uint32_t id,
     return ipc::PipeWrite(pipe, &header, sizeof(header), options) &&
         ipc::PipeWrite(pipe, payload.data(), header.payload_size, options);
 }
+
+bool IsSystemOpenWithWindow(HWND window) {
+    wchar_t expected[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(expected, ARRAYSIZE(expected));
+    constexpr wchar_t suffix[] = L"\\OpenWith.exe";
+    if (!length || length + ARRAYSIZE(suffix) > ARRAYSIZE(expected)) return false;
+    wcscat_s(expected, suffix);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    Handle process;
+    process.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    wchar_t executable[MAX_PATH]{};
+    DWORD capacity = ARRAYSIZE(executable);
+    return process.value && QueryFullProcessImageNameW(process.value, 0, executable, &capacity) &&
+        _wcsicmp(executable, expected) == 0;
+}
 }
 
 struct ShellLaunchProcesses::Core : std::enable_shared_from_this<Core> {
@@ -76,6 +92,7 @@ struct ShellLaunchProcesses::Core : std::enable_shared_from_this<Core> {
         DWORD owner_pid = 0;
         uint64_t owner_created = 0;
         ipc::ShellLaunchKind kind = ipc::ShellLaunchKind::Execute;
+        HWND owner_window = nullptr;
     };
     std::wstring executable;
     Reply reply;
@@ -113,12 +130,14 @@ struct ShellLaunchProcesses::Core : std::enable_shared_from_this<Core> {
     }
 
     void Run(uint32_t id, std::shared_ptr<Session> session, std::vector<uint8_t> payload,
-             DWORD owner_pid, uint64_t owner_created, ipc::ShellLaunchKind kind) {
+             DWORD owner_pid, uint64_t owner_created, ipc::ShellLaunchKind kind, HWND owner_window) {
         const bool picker = kind == ipc::ShellLaunchKind::PickFile ||
             kind == ipc::ShellLaunchKind::PickFolder;
         // Consent runs on a separate desktop. Preserve waiting for the user's
         // answer; process death, explicit cancellation and shutdown still end it.
         const DWORD idle_timeout = kind == ipc::ShellLaunchKind::ElevatedWait ? INFINITE : kNoWindowTimeoutMs;
+        bool chooser_pending = false;
+        bool chooser_started = false;
         WorkerProcess process(retirements, session->retirement_pending);
         Handle pipe;
         pipe.value = INVALID_HANDLE_VALUE;
@@ -131,8 +150,13 @@ struct ShellLaunchProcesses::Core : std::enable_shared_from_this<Core> {
         if (!stopped() && job.value && CreateProcessW(executable.c_str(), command.data(), nullptr,
                 nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child)) {
             process.value = child.hProcess;
-            if (AssignProcessToJobObject(job.value, child.hProcess)) ResumeThread(child.hThread);
-            else TerminateProcess(process.value, ERROR_NOT_READY);
+            if (AssignProcessToJobObject(job.value, child.hProcess)) {
+                // Forward the foreground grant from the window that requested this launch.
+                AllowSetForegroundWindow(child.dwProcessId);
+                ResumeThread(child.hThread);
+            } else {
+                TerminateProcess(process.value, ERROR_NOT_READY);
+            }
             CloseHandle(child.hThread);
             const auto name = ShellLaunchPipeName(GetCurrentProcessId(), id);
             const auto connect_deadline = GetTickCount64() + 8000;
@@ -155,6 +179,10 @@ struct ShellLaunchProcesses::Core : std::enable_shared_from_this<Core> {
             auto work = envelope.data();
             work.insert(work.end(), payload.begin(), payload.end());
             bool sent = false;
+            DWORD window_pid = 0;
+            const DWORD owner_thread = GetWindowThreadProcessId(owner_window, &window_pid);
+            bool follow_chooser = owner_thread && window_pid == owner_pid &&
+                GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == owner_window;
             if (pipe.value != INVALID_HANDLE_VALUE && !stopped()) {
                 // A failed write may have reached the peer; never replay or claim no launch.
                 dispatched = true;
@@ -184,13 +212,36 @@ struct ShellLaunchProcesses::Core : std::enable_shared_from_this<Core> {
                         completed = true;
                         session->completed.store(true);
                         Send(id, result);
+                    } else if (header.type == kShellLaunchChooserPending && !completed &&
+                               result.size() == 1 && result[0] <= 1) {
+                        // Windows owns the chooser process. It can stay open without a worker window.
+                        chooser_pending = result[0] != 0;
+                        chooser_started |= chooser_pending;
                     } else if (header.type != kShellLaunchHeartbeat || header.payload_size != 0) break;
                     last_activity = GetTickCount64();
+                }
+                if (follow_chooser) {
+                    const HWND foreground = GetForegroundWindow();
+                    if (foreground && GetAncestor(foreground, GA_ROOTOWNER) != owner_window) {
+                        follow_chooser = false;
+                        if (chooser_started && IsSystemOpenWithWindow(foreground) &&
+                            GetWindowThreadProcessId(owner_window, &window_pid) == owner_thread &&
+                            window_pid == owner_pid && IsWindowVisible(owner_window) &&
+                            IsWindowEnabled(owner_window) && !IsIconic(owner_window) &&
+                            GetForegroundWindow() == foreground) {
+                            // When the chooser closes, keep Pulse ahead of the previous app.
+                            const bool same_band = ((GetWindowLongPtrW(owner_window, GWL_EXSTYLE) ^
+                                GetWindowLongPtrW(foreground, GWL_EXSTYLE)) & WS_EX_TOPMOST) == 0;
+                            SetWindowPos(owner_window, same_band ? foreground : HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE |
+                                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+                        }
+                    }
                 }
                 if (WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) break;
                 // Modal UI can run without our message loop; never time out a visible dialog.
                 if (ContextProcessHasVisibleWindows(child.dwProcessId, picker)) last_activity = GetTickCount64();
-                if (idle_timeout != INFINITE && GetTickCount64() - last_activity >= idle_timeout) break;
+                if ((!chooser_pending || completed) && idle_timeout != INFINITE &&
+                    GetTickCount64() - last_activity >= idle_timeout) break;
                 const HANDLE events[]{session->stop.value, process.value};
                 WaitForMultipleObjects(2, events, FALSE, 50);
             }
@@ -223,7 +274,8 @@ struct ShellLaunchProcesses::Core : std::enable_shared_from_this<Core> {
                 ++active_count;
             }
             try {
-                Run(work.id, work.session, std::move(work.payload), work.owner_pid, work.owner_created, work.kind);
+                Run(work.id, work.session, std::move(work.payload), work.owner_pid, work.owner_created,
+                    work.kind, work.owner_window);
             } catch (...) {
                 // Run's process guard reaps the worker before stack unwinding reaches here.
                 try {
@@ -288,7 +340,8 @@ void ShellLaunchProcesses::Submit(uint32_t id, std::vector<uint8_t> payload) {
         } else if (!core_->stopping && core_->job.value && session->stop.value && !core_->runners.empty()) {
             try {
                 core_->sessions.emplace(id, session);
-                core_->waiting.push_back(Core::Work{id, session, std::move(payload), core_->ui_pid, core_->ui_created, request.kind});
+                core_->waiting.push_back(Core::Work{id, session, std::move(payload), core_->ui_pid,
+                    core_->ui_created, request.kind, reinterpret_cast<HWND>(static_cast<uintptr_t>(request.owner_hwnd))});
                 admitted = true;
             } catch (...) {
                 core_->sessions.erase(id);

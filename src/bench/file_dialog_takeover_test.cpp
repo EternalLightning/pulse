@@ -20,6 +20,8 @@
 #include "../shell_bridge/file_dialog_wrapper.h"
 
 #include <ole2.h>
+#include <servprov.h>
+#include <shlguid.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 #include <wrl/implements.h>
@@ -41,10 +43,11 @@ constexpr wchar_t kNativeSaveTitle[] = L"Pulse fixture - native save takeover";
 constexpr wchar_t kNativeCancelTitle[] = L"Pulse fixture - native save cancel takeover";
 constexpr wchar_t kNativeOverwriteTitle[] = L"Pulse fixture - native save overwrite";
 constexpr wchar_t kFallbackTitle[] = L"Pulse fixture - native fallback";
+constexpr wchar_t kShellServiceTitle[] = L"Pulse fixture - native Shell service";
 constexpr wchar_t kCustomConfirmTitle[] = L"Pulse fixture - custom open confirmation";
 constexpr wchar_t kFocusOwnerTitle[] = L"Pulse fixture - picker owner";
 
-enum class NativeCase { Open, OpenFocus, Save, SaveFocus, Overwrite, ExplicitFallback, CustomConfirm, StopActive, SwitchToWindows, TerminateWatcher, CancelFocus };
+enum class NativeCase { Open, OpenFocus, Save, SaveFocus, Overwrite, ExplicitFallback, ShellService, CustomConfirm, StopActive, SwitchToWindows, TerminateWatcher, CancelFocus };
 enum class CancelInput { None, Escape, Close, Button };
 
 const wchar_t* NativeTitle(NativeCase test) {
@@ -54,6 +57,7 @@ const wchar_t* NativeTitle(NativeCase test) {
     case NativeCase::CancelFocus: return kNativeCancelTitle;
     case NativeCase::Overwrite: return kNativeOverwriteTitle;
     case NativeCase::ExplicitFallback: return kFallbackTitle;
+    case NativeCase::ShellService: return kShellServiceTitle;
     case NativeCase::CustomConfirm: return kCustomConfirmTitle;
     default: return kOpenTitle;
     }
@@ -455,6 +459,7 @@ bool WatcherCase(const std::wstring& folder, NativeCase test, CancelInput cancel
     const wchar_t* argument = test == NativeCase::OpenFocus ? L"--native-open-focus" :
         test == NativeCase::SaveFocus ? L"--native-save-focus" :
         test == NativeCase::ExplicitFallback ? L"--native-fallback" :
+        test == NativeCase::ShellService ? L"--shell-service-caller" :
         test == NativeCase::Save ? L"--native-save" :
         test == NativeCase::Overwrite ? L"--native-overwrite" :
         test == NativeCase::CustomConfirm ? L"--native-custom-confirm" :
@@ -657,12 +662,34 @@ class DialogEventProbe final : public Microsoft::WRL::RuntimeClass<
 public:
     ComPtr<IShellItem> expected_native_folder;
     bool reached_native_folder = false;
+    bool request_shell_service = false, requested_in_bridge = false, received_native_service = false;
+    ComPtr<IFolderView2> qq_selection_view;
+    std::wstring qq_expected_path;
     bool Candidate() const { return candidate_; }
     bool OnCallerThread() const { return caller_thread_; }
     unsigned Attempts() const { return attempts_; }
     unsigned FolderChanges() const { return folder_changes_; }
     HRESULT STDMETHODCALLTYPE OnFileOk(IFileDialog* dialog) override {
         caller_thread_ &= GetCurrentThreadId() == thread_;
+        if (!qq_expected_path.empty()) {
+            ComPtr<IShellItemArray> items;
+            ComPtr<IShellItem> item;
+            DWORD count = 0;
+            PWSTR path = nullptr;
+            candidate_ &= qq_selection_view && qq_selection_view->GetSelection(FALSE, &items) == S_OK &&
+                items->GetCount(&count) == S_OK && count == 1 &&
+                items->GetItemAt(0, &item) == S_OK && item->GetDisplayName(SIGDN_FILESYSPATH, &path) == S_OK &&
+                path && _wcsicmp(path, qq_expected_path.c_str()) == 0;
+            CoTaskMemFree(path);
+            return ++attempts_ == 1 ? S_FALSE : S_OK;
+        }
+        if (request_shell_service) {
+            ComPtr<IServiceProvider> provider;
+            ComPtr<IUnknown> browser;
+            received_native_service = SUCCEEDED(dialog->QueryInterface(IID_PPV_ARGS(&provider))) &&
+                SUCCEEDED(provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser)));
+            return S_OK;
+        }
         ComPtr<IOleWindow> window;
         ComPtr<IFileOpenDialog> open;
         ComPtr<IShellItem> result;
@@ -681,6 +708,20 @@ public:
     HRESULT STDMETHODCALLTYPE OnFolderChange(IFileDialog* dialog) override {
         caller_thread_ &= GetCurrentThreadId() == thread_;
         ++folder_changes_;
+        if (!qq_expected_path.empty()) {
+            ComPtr<IServiceProvider> provider;
+            ComPtr<IShellBrowser> browser;
+            ComPtr<IShellView> view;
+            candidate_ &= dialog->QueryInterface(IID_PPV_ARGS(&provider)) == S_OK &&
+                provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser)) == S_OK &&
+                browser->QueryActiveShellView(&view) == S_OK && view.As(&qq_selection_view) == S_OK;
+        }
+        if (request_shell_service && !requested_in_bridge) {
+            ComPtr<IServiceProvider> provider;
+            ComPtr<IUnknown> browser;
+            requested_in_bridge = SUCCEEDED(dialog->QueryInterface(IID_PPV_ARGS(&provider))) &&
+                provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser)) == E_NOINTERFACE;
+        }
         if (expected_native_folder) {
             ComPtr<IShellItem> folder;
             int order = 1;
@@ -769,9 +810,14 @@ int PortableHandoffCase(const std::filesystem::path& directory, const std::files
     return passed ? 0 : 1;
 }
 
+enum class BridgeEventTest { Veto, HostExit, ShellService, ShellServiceTakeover, QqSelection };
+
 bool BridgeEventCase(const std::filesystem::path& directory, const std::filesystem::path& pulse,
-                     bool expect_fallback = false) {
-    const auto* title = expect_fallback ? L"Pulse fixture - bridge host exit" : L"Pulse fixture - bridge callback veto";
+                     BridgeEventTest test = BridgeEventTest::Veto) {
+    const bool request_shell_service = test == BridgeEventTest::ShellService || test == BridgeEventTest::ShellServiceTakeover;
+    const auto* title = test == BridgeEventTest::QqSelection ? L"Pulse fixture - QQ Shell selection" :
+        request_shell_service ? kShellServiceTitle :
+        test == BridgeEventTest::HostExit ? L"Pulse fixture - bridge host exit" : L"Pulse fixture - bridge callback veto";
     const HMODULE system = LoadLibraryExW(L"comdlg32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     using Entry = HRESULT (WINAPI*)(REFCLSID, REFIID, void**);
     const auto entry = system ? std::bit_cast<Entry>(GetProcAddress(system, "DllGetClassObject")) : nullptr;
@@ -783,7 +829,8 @@ bool BridgeEventCase(const std::filesystem::path& directory, const std::filesyst
     services.executable = pulse.wstring();
     DWORD cookie = 0;
     const COMDLG_FILTERSPEC filters[] = {{L"Text files", L"*.txt"}};
-    constexpr auto options = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT;
+    const auto options = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT |
+        (test == BridgeEventTest::QqSelection ? FOS_ALLOWMULTISELECT : 0);
     if (!entry || !sink || FAILED(entry(CLSID_FileOpenDialog, IID_PPV_ARGS(&factory))) ||
         FAILED(factory->CreateInstance(nullptr, IID_PPV_ARGS(&native))) ||
         FAILED(pulse::shell_bridge::WrapNativeFileDialog(pulse::shell_bridge::DialogFactory::Open,
@@ -791,7 +838,10 @@ bool BridgeEventCase(const std::filesystem::path& directory, const std::filesyst
         FAILED(SHCreateItemFromParsingName(directory.c_str(), nullptr, IID_PPV_ARGS(&folder))) ||
         FAILED(dialog->SetOptions(options)) || FAILED(dialog->SetFolder(folder.Get())) ||
         FAILED(dialog->SetFileTypes(1, filters)) || FAILED(dialog->SetTitle(title)) ||
+        (request_shell_service && FAILED(dialog->SetOkButtonLabel(L"确认"))) ||
         FAILED(dialog->SetFileName(L"sample.txt")) || FAILED(dialog->Advise(sink.Get(), &cookie))) return false;
+    sink->request_shell_service = request_shell_service;
+    if (test == BridgeEventTest::QqSelection) sink->qq_expected_path = (directory / L"sample.txt").wstring();
     const HWND owner = CreateFocusOwner();
     if (!owner) return false;
     SetForegroundWindow(owner);
@@ -802,11 +852,16 @@ bool BridgeEventCase(const std::filesystem::path& directory, const std::filesyst
             if (finished) return true;
             if (const HWND native_picker = Find(L"#32770", title, GetCurrentProcessId())) {
                 saw_native = true;
-                PostMessageW(native_picker, WM_CLOSE, 0, 0);
+                if (test == BridgeEventTest::ShellService) {
+                    if (const auto button = GetDlgItem(native_picker, IDOK); button && IsWindowEnabled(button))
+                        PostMessageW(native_picker, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED),
+                            reinterpret_cast<LPARAM>(button));
+                } else if (!request_shell_service) PostMessageW(native_picker, WM_CLOSE, 0, 0);
             }
             if (const HWND picker = Find(L"PulseFilePicker", title)) {
                 saw_picker = true;
-                if (const HWND edit = FindFilename(picker, L"sample.txt"); edit && IsWindowEnabled(edit))
+                if (const HWND edit = FindFilename(picker, L"sample.txt");
+                    !request_shell_service && edit && IsWindowEnabled(edit))
                     PostMessageW(edit, WM_KEYDOWN, VK_RETURN, 1);
             }
             return false;
@@ -820,10 +875,22 @@ bool BridgeEventCase(const std::filesystem::path& directory, const std::filesyst
     finished = true;
     input.join();
     ComPtr<IShellItem> result;
-    const bool completed = expect_fallback ?
+    bool completed = request_shell_service ? shown == S_OK && saw_native && sink->requested_in_bridge &&
+        sink->received_native_service && SUCCEEDED(dialog->GetResult(&result)) :
+        test == BridgeEventTest::HostExit ?
         shown == HRESULT_FROM_WIN32(ERROR_CANCELLED) && saw_native && !saw_picker :
         shown == S_OK && saw_picker && !saw_native && sink->Attempts() == 2 && sink->Candidate() &&
             sink->OnCallerThread() && sink->FolderChanges() && SUCCEEDED(dialog->GetResult(&result));
+    if (request_shell_service && completed) {
+        PWSTR path = nullptr;
+        completed = result->GetDisplayName(SIGDN_FILESYSPATH, &path) == S_OK &&
+            path && _wcsicmp(path, (directory / L"sample.txt").c_str()) == 0;
+        CoTaskMemFree(path);
+    }
+    if (test == BridgeEventTest::QqSelection && completed) {
+        ComPtr<IShellItemArray> stale;
+        completed = sink->qq_selection_view && FAILED(sink->qq_selection_view->GetSelection(FALSE, &stale)) && !stale;
+    }
     const bool passed = completed && SUCCEEDED(dialog->Unadvise(cookie)) && IsWindowEnabled(owner);
     DestroyWindow(owner);
     if (!passed) std::printf("[DIAG] show=%08lx picker=%d native=%d attempts=%u candidate=%d caller=%d folders=%u\n",
@@ -952,6 +1019,103 @@ bool ProviderDialog(const std::filesystem::path& directory, const std::filesyste
     dialog->ClearClientData();
     if (!passed) std::printf("[DIAG] provider %s hr=%08lx clicked=%d native=%d confirmed=%d returned=%d\n",
         open ? "open" : "save", static_cast<unsigned long>(hr), picker_clicked, saw_native, confirmed, returned);
+    return passed;
+}
+
+bool BridgeSelectionBasket(const std::filesystem::path& first, const std::filesystem::path& second,
+                           const std::filesystem::path& executable) {
+    using namespace pulse::shell_bridge;
+    constexpr wchar_t title[] = L"Pulse fixture - cross-folder selection";
+    constexpr wchar_t name[] = L"sample.txt";
+    const HMODULE system = LoadLibraryExW(L"comdlg32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using Entry = HRESULT (WINAPI*)(REFCLSID, REFIID, void**);
+    const auto entry = system ? std::bit_cast<Entry>(GetProcAddress(system, "DllGetClassObject")) : nullptr;
+    ComPtr<IClassFactory> factory;
+    ComPtr<IFileOpenDialog> native, dialog;
+    ComPtr<IShellItem> initial;
+    GUID client{};
+    FileDialogBridgeServices services;
+    services.executable = executable.wstring();
+    constexpr auto options = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT |
+        FOS_NOCHANGEDIR | FOS_DONTADDTORECENT;
+    if (!entry || FAILED(entry(CLSID_FileOpenDialog, IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateInstance(nullptr, IID_PPV_ARGS(&native))) ||
+        FAILED(WrapNativeFileDialog(DialogFactory::Open, native.Get(), services, IID_PPV_ARGS(&dialog))) ||
+        FAILED(SHCreateItemFromParsingName(first.c_str(), nullptr, IID_PPV_ARGS(&initial))) ||
+        FAILED(CoCreateGuid(&client)) || FAILED(dialog->SetClientGuid(client)) ||
+        FAILED(dialog->SetFolder(initial.Get())) || FAILED(dialog->SetTitle(title)) || FAILED(dialog->SetOptions(options))) return false;
+
+    std::atomic_bool finished = false;
+    HWND picker = nullptr;
+    int step = 0;
+    std::jthread input([&] {
+        HWND filename = nullptr, address = nullptr;
+        LONG empty_edit_left = 0;
+        const auto edit_has_pill = [&] {
+            RECT edit{};
+            return filename && IsWindowVisible(filename) && GetWindowRect(filename, &edit) && edit.left > empty_edit_left;
+        };
+        WaitFor([&] {
+            if (finished) return true;
+            if (const HWND fallback = Find(L"#32770", title, GetCurrentProcessId())) {
+                PostMessageW(fallback, WM_CLOSE, 0, 0);
+                return false;
+            }
+            if (!picker) picker = Find(L"PulseFilePicker", title);
+            if (!picker || !IsWindowEnabled(picker)) return false;
+            switch (step) {
+            case 0: {
+                address = FindFilename(picker, first.c_str());
+                filename = PickerFilenameField(picker);
+                RECT edit{}, client{};
+                if (!address || !filename || !GetWindowRect(filename, &edit) || !GetClientRect(picker, &client)) return false;
+                empty_edit_left = edit.left;
+                const LPARAM point = MAKELPARAM(client.right - 60, client.bottom / 2);
+                PostMessageW(picker, WM_LBUTTONDOWN, MK_LBUTTON, point);
+                PostMessageW(picker, WM_LBUTTONUP, 0, point);
+                PostMessageW(picker, WM_KEYDOWN, VK_HOME, 1);
+                if (WaitFor(edit_has_pill, 120)) ++step;
+                break;
+            }
+            case 1:
+                if (PostMessageW(picker, WM_KEYDOWN, VK_F4, 1)) ++step;
+                break;
+            case 2:
+                if (IsWindowVisible(address) && SendMessageW(address, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(second.c_str())) &&
+                    PostMessageW(address, WM_KEYDOWN, VK_RETURN, 1)) ++step;
+                break;
+            case 3:
+                if (!IsWindowVisible(address) && edit_has_pill() && IsWindowEnabled(filename) &&
+                    FindFilename(picker, second.c_str()) == address &&
+                    SendMessageW(filename, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(name)) &&
+                    PostMessageW(filename, WM_KEYDOWN, VK_RETURN, 1)) ++step;
+                break;
+            }
+            return false;
+        }, 10000);
+        if (!finished && picker) PostMessageW(picker, WM_CLOSE, 0, 0);
+    });
+    const HRESULT shown = dialog->Show(nullptr);
+    finished = true;
+    input.join();
+    ComPtr<IShellItemArray> items;
+    DWORD count = 0;
+    bool from_first = false, from_second = false;
+    if (shown == S_OK && dialog->GetResults(&items) == S_OK && items->GetCount(&count) == S_OK && count == 2) {
+        for (DWORD i = 0; i < count; ++i) {
+            ComPtr<IShellItem> item;
+            PWSTR path = nullptr;
+            if (items->GetItemAt(i, &item) == S_OK && item->GetDisplayName(SIGDN_FILESYSPATH, &path) == S_OK) {
+                from_first |= path && _wcsicmp(path, (first / name).c_str()) == 0;
+                from_second |= path && _wcsicmp(path, (second / name).c_str()) == 0;
+            }
+            CoTaskMemFree(path);
+        }
+    }
+    dialog->ClearClientData();
+    const bool passed = step == 4 && from_first && from_second;
+    if (!passed) std::printf("[DIAG] basket step=%d Show=%08lx count=%lu first=%d second=%d\n", step,
+        static_cast<unsigned long>(shown), static_cast<unsigned long>(count), from_first, from_second);
     return passed;
 }
 
@@ -1355,6 +1519,23 @@ int wmain(int argc, wchar_t** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const std::wstring_view mode = argc == 4 ? argv[1] : L"";
     if (mode == L"--portable-handoff") return PortableHandoffCase(argv[3], argv[2]);
+    if (mode == L"--selection-basket") {
+        const auto root = std::filesystem::absolute(argv[3]) /
+            (L"basket-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+        const auto first = root / L"First", second = root / L"Second";
+        if (!std::filesystem::create_directories(first) || !std::filesystem::create_directory(second)) return 2;
+        std::ofstream(first / L"sample.txt") << "first";
+        std::ofstream(second / L"sample.txt") << "second";
+        const auto ole = OleInitialize(nullptr);
+        const bool passed = SUCCEEDED(ole) && BridgeSelectionBasket(first, second, std::filesystem::absolute(argv[2]));
+        if (SUCCEEDED(ole)) OleUninitialize();
+        std::error_code error;
+        for (const auto& path : {first / L"sample.txt", second / L"sample.txt", first, second, root})
+            std::filesystem::remove(path, error);
+        std::printf("[%s] File name retains a pill while typing and returns the two same-name files through GetResults\n",
+            passed ? "PASS" : "FAIL");
+        return passed ? 0 : 1;
+    }
     if (mode == L"--read-picker-tabs") {
         const auto source = reinterpret_cast<HWND>(static_cast<UINT_PTR>(std::wcstoull(argv[2], nullptr, 10)));
         const auto tabs = pulse::app::ReadPickerTabs(source);
@@ -1387,6 +1568,13 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 3) {
         const std::wstring_view argument = argv[1];
+        if (argument == L"--shell-service-caller") {
+            const auto ole = OleInitialize(nullptr);
+            const auto pulse = std::filesystem::absolute(argv[0]).parent_path() / L"Pulse.exe";
+            const bool passed = SUCCEEDED(ole) && BridgeEventCase(argv[2], pulse, BridgeEventTest::ShellServiceTakeover);
+            if (SUCCEEDED(ole)) OleUninitialize();
+            return passed ? 0 : 1;
+        }
         if (argument == L"--native") return NativeFixture(argv[2], NativeCase::Open);
         if (argument == L"--native-open-focus") return NativeFixture(argv[2], NativeCase::OpenFocus);
         if (argument == L"--native-save-focus") return NativeFixture(argv[2], NativeCase::SaveFocus);
@@ -1414,6 +1602,9 @@ int wmain(int argc, wchar_t** argv) {
     const bool custom_open_only = argc == 3 && wcscmp(argv[2], L"--custom-open-only") == 0;
     const bool host_only = argc == 3 && wcscmp(argv[2], L"--host-only") == 0;
     const bool events_only = argc == 3 && wcscmp(argv[2], L"--events-only") == 0;
+    const bool shell_service_only = argc == 3 && wcscmp(argv[2], L"--shell-service-only") == 0;
+    const bool shell_service_takeover = argc == 3 && wcscmp(argv[2], L"--shell-service-takeover") == 0;
+    const bool qq_selection = argc == 3 && wcscmp(argv[2], L"--qq-selection-service") == 0;
     const bool local_only = argc == 3 && wcscmp(argv[2], L"--local-only") == 0;
     const bool memory_only = argc == 3 && wcscmp(argv[2], L"--client-state-only") == 0;
     const bool sidebar_only = argc == 3 && wcscmp(argv[2], L"--sidebar-only") == 0;
@@ -1427,7 +1618,8 @@ int wmain(int argc, wchar_t** argv) {
     if (argc != 2 && !watcher_only && !save_only && !overwrite_only && !stop_only && !switch_only && !terminate_only && !fallback_only &&
         !custom_open_only && !host_only && !sidebar_only && !local_only && !focus_only &&
         !accept_focus_only && !save_focus_only && !bridge_focus_only &&
-        !shortcut_location_only && !events_only && !memory_only) return 2;
+        !shortcut_location_only && !events_only && !shell_service_only && !shell_service_takeover && !qq_selection &&
+        !memory_only) return 2;
     pulse::l10n::Initialize(GetModuleHandleW(nullptr), L"en-US");
     const auto folder = std::filesystem::absolute(argv[1]) /
         (L"picker-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
@@ -1440,12 +1632,29 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("[%s] Fresh dialogs restore the accepted directory and honor an explicit folder override\n", passed ? "PASS" : "FAIL");
         return passed ? 0 : 1;
     }
+    if (shell_service_only || qq_selection) {
+        const auto ole = OleInitialize(nullptr);
+        const auto pulse = std::filesystem::absolute(argv[0]).parent_path() / L"Pulse.exe";
+        const bool passed = SUCCEEDED(ole) && BridgeEventCase(folder, pulse,
+            qq_selection ? BridgeEventTest::QqSelection : BridgeEventTest::ShellService);
+        if (SUCCEEDED(ole)) OleUninitialize();
+        std::printf("[%s] %s\n", passed ? "PASS" : "FAIL", qq_selection
+            ? "QQ Shell view returns the confirmed selection in OnFileOk without native fallback"
+            : "The wrapper returns the native Shell service and selected file after switching to Windows");
+        return passed ? 0 : 1;
+    }
+    if (shell_service_takeover) {
+        const bool passed = WatcherCase(folder.wstring(), NativeCase::ShellService);
+        std::printf("[%s] Compatibility picker submits a file to the caller that needs a native Shell service\n",
+            passed ? "PASS" : "FAIL");
+        return passed ? 0 : 1;
+    }
     if (events_only) {
         const auto ole = OleInitialize(nullptr);
         const auto executable = std::filesystem::absolute(argv[0]);
         const auto pulse = executable.parent_path() / L"Pulse.exe";
         const bool events = SUCCEEDED(ole) && BridgeEventCase(folder, pulse);
-        const bool fallback = SUCCEEDED(ole) && BridgeEventCase(folder, executable, true);
+        const bool fallback = SUCCEEDED(ole) && BridgeEventCase(folder, executable, BridgeEventTest::HostExit);
         if (SUCCEEDED(ole)) OleUninitialize();
         std::printf("[%s] Caller-thread OnFileOk reads the candidate, vetoes once and accepts on retry\n", events ? "PASS" : "FAIL");
         std::printf("[%s] Host exit before handshake restores the caller and shows the native picker\n", fallback ? "PASS" : "FAIL");

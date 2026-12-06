@@ -22,6 +22,7 @@ struct NotificationToastTestPeer {
 };
 struct FileOperationFailureProbe {
     static HWND Window(const FileOperationWindow& window) { return window.hwnd_; }
+    static bool Polling(const FileOperationWindow& window) { return window.render_timer_active_; }
     static const FileOperationProgressInspection& Inspect(FileOperationWindow& window) {
         window.Render(false);
         return window.progress_inspection_;
@@ -77,6 +78,7 @@ void Snapshot(HWND dialog, const std::filesystem::path& output) {
 int wmain(int argc, wchar_t** argv) {
     const bool title_only = argc == 2 && std::wcscmp(argv[1], L"--title-style-only") == 0;
     const bool conflict_only = argc == 2 && std::wcscmp(argv[1], L"--conflict-only") == 0;
+    const bool rename_only = argc == 2 && std::wcscmp(argv[1], L"--rename-conflict-only") == 0;
     compat::EnableDpiAwareness();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     l10n::Initialize(GetModuleHandleW(nullptr), L"en-US");
@@ -91,6 +93,64 @@ int wmain(int argc, wchar_t** argv) {
     if (!owner) { CoUninitialize(); return 1; }
     const std::filesystem::path output = L"bench_data/popup-operation-style";
     if (!bench::StreamSnapshots()) std::filesystem::create_directories(output);
+    if (rename_only) {
+        {
+            ui::FileOperationWindow window;
+            Check(window.Create(owner, {}), "create progress polling fixture");
+            ops::OpStatus status;
+            status.phase = ops::OpPhase::Failed;
+            window.Update(status);
+            window.Show(false);
+            Check(!ui::FileOperationFailureProbe::Polling(window), "static visible progress window starts without polling");
+            status.type = ops::OpType::Copy;
+            status.active = true;
+            status.phase = ops::OpPhase::Running;
+            window.Update(status);
+            Check(ui::FileOperationFailureProbe::Polling(window), "active copy starts speed polling");
+            status.phase = ops::OpPhase::Paused;
+            window.Update(status);
+            Check(!ui::FileOperationFailureProbe::Polling(window), "paused copy stops progress timer wakeups");
+            status.phase = ops::OpPhase::Running;
+            window.Update(status);
+            Check(ui::FileOperationFailureProbe::Polling(window), "resuming restarts speed polling");
+            window.Hide();
+            Check(!ui::FileOperationFailureProbe::Polling(window), "hiding progress stops timer wakeups");
+        }
+        for (const bool dark : {false, true}) {
+            for (const int dpi : {96, 144}) {
+                l10n::SetLanguage(dark ? L"zh-CN" : L"en-US");
+                ops::ConflictItemInfo conflict;
+                conflict.rename = true;
+                conflict.source = L"E:\\fixture\\source.txt";
+                conflict.destination = L"E:\\fixture\\existing.txt";
+                for (const auto choice : {ops::ConflictChoice::Cancel, ops::ConflictChoice::Replace, ops::ConflictChoice::KeepBoth}) {
+                    const auto timer = ArmModal(L"PulseFileConflictWindow", [&](HWND dialog) {
+                        RECT rect{};
+                        GetWindowRect(dialog, &rect);
+                        SendMessageW(dialog, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&rect));
+                        RECT client{};
+                        GetClientRect(dialog, &client);
+                        Check(client.bottom == MulDiv(362, dpi, 96), "rename conflict fits two choices plus Cancel at current DPI");
+                        if (choice == ops::ConflictChoice::KeepBoth) {
+                            Snapshot(dialog, output / ((dark ? std::wstring(L"rename-conflict-dark-") : L"rename-conflict-light-") +
+                                std::to_wstring(dpi) + L".png"));
+                            SendMessageW(dialog, WM_KEYDOWN, VK_TAB, 0);
+                            SendMessageW(dialog, WM_KEYDOWN, VK_TAB, 0);
+                        } else if (choice == ops::ConflictChoice::Replace) {
+                            SendMessageW(dialog, WM_KEYDOWN, VK_TAB, 0);
+                        }
+                        SendMessageW(dialog, WM_KEYDOWN, VK_RETURN, 0);
+                    });
+                    const auto result = ui::ShowFileConflictDialog(owner, conflict, dark, ui::HexColor(0x0078D4));
+                    KillTimer(nullptr, timer);
+                    Check(modal_seen && result.choice == choice, "rename conflict keyboard choice matches visible actions");
+                }
+            }
+        }
+        DestroyWindow(owner);
+        CoUninitialize();
+        return failures ? 1 : 0;
+    }
     for (const wchar_t* language : {L"en-US", L"zh-CN"}) {
         l10n::SetLanguage(language);
         for (const bool dark : {false, true}) {

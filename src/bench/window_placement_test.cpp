@@ -8,13 +8,52 @@
 #include <limits>
 
 static int failures = 0;
-static void Check(const RECT& saved, const RECT& work, const RECT& expected, const char* name) {
-    const auto actual = pulse::app::ConstrainRestoredWindowRect(saved, work);
+static void CheckRect(const RECT& actual, const RECT& expected, const char* name) {
     const bool pass = EqualRect(&actual, &expected) != FALSE;
     std::cout << (pass ? "[PASS] " : "[FAIL] ") << name << std::endl;
     if (!pass) ++failures;
 }
+static void Check(const RECT& saved, const RECT& work, const RECT& expected, const char* name) {
+    CheckRect(pulse::app::ConstrainRestoredWindowRect(saved, work), expected, name);
+}
+
+static void CheckRemoteResize() {
+    const HWND hwnd = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW,
+        100, 100, 900, 700, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!hwnd) {
+        std::cout << "[FAIL] create a window for the remote resize test" << std::endl;
+        ++failures;
+        return;
+    }
+    pulse::app::LocalWindowPlacement placement;
+    placement.Remember(hwnd, true);
+    const RECT local = placement.rect;
+    SetWindowPos(hwnd, nullptr, 0, 0, 540, 420, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    placement.Remember(hwnd, false);
+    CheckRect(placement.rect, local, "remote resize leaves the remembered local placement intact");
+    placement.Remember(hwnd, true);
+    CheckRect(placement.rect, {local.left, local.top, local.left + 540, local.top + 420},
+        "local resize replaces the remembered placement");
+    DestroyWindow(hwnd);
+}
+
 int main() {
+    CheckRemoteResize();
+    using pulse::app::InitialWindowRect;
+    CheckRect(InitialWindowRect({0, 40, 2560, 1440}, 120), {280, 140, 2280, 1340},
+        "first launch centers a DPI-scaled window inside the taskbar-adjusted work area");
+    CheckRect(InitialWindowRect({0, 0, 1366, 728}, 144), {0, 0, 1366, 728},
+        "first launch fits high-DPI defaults inside a smaller work area");
+    CheckRect(InitialWindowRect({-1920, 48, 0, 1080}, 96), {-1760, 84, -160, 1044},
+        "initial placement keeps the coordinates of a left-hand work area");
+    RECT initial{};
+    MONITORINFO primary{sizeof(primary)};
+    GetMonitorInfoW(MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY), &primary);
+    const bool initial_ok = pulse::app::PrimaryInitialWindowRect(initial) &&
+        initial.left >= primary.rcWork.left && initial.top >= primary.rcWork.top &&
+        initial.right <= primary.rcWork.right && initial.bottom <= primary.rcWork.bottom;
+    std::cout << (initial_ok ? "[PASS] " : "[FAIL] ") << "initial placement fits the actual primary monitor" << std::endl;
+    if (!initial_ok) ++failures;
     const RECT work{0, 0, 1920, 1040};
     Check({100, 100, 1100, 800}, work, {100, 100, 1100, 800}, "visible rectangle preserved");
     Check({2500, 200, 3500, 900}, work, {920, 200, 1920, 900}, "removed right monitor");

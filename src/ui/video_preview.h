@@ -32,6 +32,7 @@ public:
         uint32_t stepped_frames = 0; // successful steps since the last seek/play
         HRESULT error = S_OK;
         HRESULT control_error = S_OK;
+        bool operator==(const State&) const = default;
     };
     VideoPreview() = default;
     ~VideoPreview();

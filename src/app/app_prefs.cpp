@@ -5,6 +5,7 @@
 
 // app_prefs.cpp — Persist general settings; sync 开机自启 with the Run key.
 #include "app_prefs.h"
+#include "context_menu.h"
 #include "default_file_manager.h"
 #include "session.h"
 #include "startup_launch.h"
@@ -178,6 +179,7 @@ void AppPrefs::ResetToDefaults() {
     global_search_key = 32;
     command_shortcuts.clear();
     toolbar_order.assign(ui::kDefaultToolbarOrder.begin(), ui::kDefaultToolbarOrder.end());
+    toolbar_programs.clear();
     show_hidden_files = false;
     show_protected_os_files = false;
     blank_click_go_back = false;
@@ -211,7 +213,7 @@ std::wstring AppPrefs::ToJson() const {
     pulse::json::Escape(window_effect, escaped_effect);
     pulse::json::Escape(background_image, escaped_image);
     pulse::json::Escape(language, escaped_language);
-    std::wstring out = L"{\n  \"version\":6,\n  \"launch_on_startup\":";
+    std::wstring out = L"{\n  \"version\":7,\n  \"launch_on_startup\":";
     out += launch_on_startup ? L"true" : L"false";
     out += L",\n  \"terminal_shell\":" + std::to_wstring(static_cast<int>(terminal_shell));
     out += L",\n  \"terminal_pwsh_path\":\"";
@@ -280,6 +282,14 @@ std::wstring AppPrefs::ToJson() const {
     for (size_t i = 0; i < toolbar_order.size(); ++i) {
         if (i) out += L",";
         out += std::to_wstring(toolbar_order[i]);
+    }
+    out += L"],\n  \"toolbar_programs\":[";
+    for (size_t i = 0; i < toolbar_programs.size(); ++i) {
+        const auto& program = toolbar_programs[i];
+        if (i) out += L",";
+        out += L"{\"command\":" + std::to_wstring(program.command) + L",\"path\":\"";
+        pulse::json::Escape(program.path, out);
+        out += L"\"}";
     }
     out += L"]";
     out += L",\n  \"blank_click_go_back\":";
@@ -425,12 +435,24 @@ bool AppPrefs::FromJson(const std::wstring& json) {
             if (command_shortcuts.size() >= 256) break;
         }
     }
+    toolbar_programs.clear();
+    if (const auto* entries = doc.Find(L"toolbar_programs"); entries && entries->kind == pulse::json::Kind::Array) {
+        for (const auto& entry : entries->children) {
+            if (entry.kind != pulse::json::Kind::Object) continue;
+            const int command = pulse::json::Int(entry.Find(L"command"));
+            auto path = pulse::json::String(entry.Find(L"path"));
+            if (command < kToolbarProgramCommandFirst || command >= kToolbarProgramCommandEnd ||
+                !IsToolbarProgramPath(path) || FindToolbarProgram(toolbar_programs, command)) continue;
+            toolbar_programs.push_back({command, std::move(path)});
+            if (toolbar_programs.size() >= 64) break;
+        }
+    }
     toolbar_order.assign(ui::kDefaultToolbarOrder.begin(), ui::kDefaultToolbarOrder.end());
     if (const auto* entries = doc.Find(L"toolbar_order"); entries && entries->kind == pulse::json::Kind::Array) {
         toolbar_order.clear();
         for (const auto& entry : entries->children) {
             const int command = pulse::json::Int(&entry);
-            if (command > 0 && command < 6000 &&
+            if (((command > 0 && command < 6000) || FindToolbarProgram(toolbar_programs, command)) &&
                 std::find(toolbar_order.begin(), toolbar_order.end(), command) == toolbar_order.end())
                 toolbar_order.push_back(command);
             if (toolbar_order.size() >= 64) break;
@@ -438,12 +460,23 @@ bool AppPrefs::FromJson(const std::wstring& json) {
         constexpr std::array old_default{186, 2, 3, 4, 6, 5, 7, 306};
         constexpr std::array previous_default{186, 2, 3, 4, 6, 5750, 5, 7, 306};
         constexpr std::array previous_terminal_default{186, 2, 3, 4, 6, 5750, 5, 7, 306, 5800};
+        constexpr std::array recent_default{186, 5800, 2, 3, 4, 6, 5750, 5, 7, 306};
         const int version = pulse::json::Int(doc.Find(L"version"));
         if ((version < 5 && std::ranges::equal(toolbar_order, old_default)) ||
             (version < 6 && (std::ranges::equal(toolbar_order, previous_default) ||
-                std::ranges::equal(toolbar_order, previous_terminal_default))))
+                std::ranges::equal(toolbar_order, previous_terminal_default))) ||
+            (version < 7 && std::ranges::equal(toolbar_order, recent_default)))
             toolbar_order.assign(ui::kDefaultToolbarOrder.begin(), ui::kDefaultToolbarOrder.end());
+        if (version < 7 && toolbar_order.size() < 64 &&
+            std::ranges::find(toolbar_order, CmdDetailsPanel) == toolbar_order.end()) {
+            const auto create = std::ranges::find(toolbar_order, CmdNewMenu);
+            toolbar_order.insert(create == toolbar_order.end() ? toolbar_order.begin() : create + 1,
+                CmdDetailsPanel);
+        }
     }
+    std::erase_if(toolbar_programs, [&](const auto& program) {
+        return std::ranges::find(toolbar_order, program.command) == toolbar_order.end();
+    });
     show_hidden_files = pulse::json::ExtractBool(doc, L"show_hidden_files", false);
     show_protected_os_files = pulse::json::ExtractBool(doc, L"show_protected_os_files", false);
     blank_click_go_back = pulse::json::ExtractBool(doc, L"blank_click_go_back", false);

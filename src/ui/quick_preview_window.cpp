@@ -14,6 +14,7 @@
 #include "../ipc/preview_protocol.h"
 #include "../ops/clipboard.h"
 #include "fluent_components.h"
+#include "file_operation_dialog.h"
 #include "command_icons.h"
 #include "lumatext_renderer.h"
 #include "typography.h"
@@ -40,6 +41,7 @@ constexpr float kFindBarHeight = 44.0f;
 constexpr float kHudHeight = 28.0f;
 constexpr UINT_PTR kAnimationTimer = 7;
 constexpr UINT_PTR kTextScrollTimer = 10;
+constexpr UINT kDownloadNoticeMessage = WM_APP + 1;
 constexpr float kMaxDecodedZoom = 4.0f;
 constexpr size_t kFindQueryLimit = 256;
 constexpr wchar_t kSearchGlyph[] = L"\xE721";
@@ -256,6 +258,7 @@ void QuickPreviewWindow::Show(const QuickPreviewItem& item, bool dark, WindowEff
     handler_immediate_ = true;
     SetAppearance(dark, effect, accent_);
     ++generation_;
+    download_notice_ = PreviewHandlerHost::State::Idle;
     ResetView();
     ResetAnimation();
     BeginVideo();
@@ -280,6 +283,7 @@ void QuickPreviewWindow::Update(const QuickPreviewItem& item) {
     thumbnails_->Evict(ThumbnailCache::Consumer::QuickPreview);
     item_ = item;
     ++generation_;
+    download_notice_ = PreviewHandlerHost::State::Idle;
     handler_immediate_ = false;
     ResetView();
     ResetAnimation();
@@ -315,6 +319,40 @@ bool QuickPreviewWindow::visible() const noexcept {
 
 bool QuickPreviewWindow::OfflinePlaceholder() const noexcept {
     return pulse::fs::IsCloudPlaceholder(item_.attrs);
+}
+
+void QuickPreviewWindow::ShowDownloadNotice(uint64_t generation) {
+    using State = PreviewHandlerHost::State;
+    using l10n::StringId;
+    if (!visible() || generation != generation_ || item_.read_only ||
+        (download_notice_ != State::DownloadBlocked && download_notice_ != State::UnblockFailed) ||
+        handler_.state() != download_notice_) return;
+    if (GetForegroundWindow() != hwnd_) {
+        download_notice_ = State::Idle;
+        return;
+    }
+
+    ConfirmDialogSpec spec;
+    spec.title = l10n::Get(StringId::PreviewUnblockTitle);
+    if (download_notice_ == State::UnblockFailed) {
+        spec.message = l10n::Get(StringId::PreviewUnblockFailed);
+        spec.confirm_text = l10n::Get(StringId::Close);
+        spec.hide_cancel = true;
+        ShowConfirmDialog(hwnd_, spec, dark_, accent_);
+        return;
+    }
+
+    spec.message = l10n::Get(StringId::PreviewUnblockMessage);
+    spec.rows.push_back({item_.name, false});
+    spec.confirm_text = l10n::Get(StringId::PreviewUnblockConfirm);
+    spec.cancel_text = l10n::Get(StringId::PreviewUnblockCancel);
+    spec.cancel_is_default = true;
+    spec.still_valid = [this, owner = hwnd_, generation] {
+        return GetWindowLongPtrW(owner, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(this) &&
+            visible() && generation == generation_;
+    };
+    if (ShowConfirmDialog(hwnd_, spec, dark_, accent_) && spec.still_valid())
+        handler_.UnblockDownload();
 }
 
 void QuickPreviewWindow::Resize() {
@@ -1121,6 +1159,12 @@ bool QuickPreviewWindow::Render(const wchar_t* snapshot_path) {
                   item_.size, dark_, background, foreground, use_handler,
                   handler_immediate_);
     handler_immediate_ = false;
+    const auto handler_state = handler_.state();
+    const bool download_blocked = handler_state == PreviewHandlerHost::State::DownloadBlocked ||
+        handler_state == PreviewHandlerHost::State::UnblockFailed;
+    if (use_handler && download_blocked && !item_.read_only && handler_state != download_notice_ &&
+        GetForegroundWindow() == hwnd_ && PostMessageW(hwnd_, kDownloadNoticeMessage, generation_, 0))
+        download_notice_ = handler_state;
     std::wstring status;
     if (offline) {
         native_kind_ = NativeKind::None;
@@ -1136,13 +1180,12 @@ bool QuickPreviewWindow::Render(const wchar_t* snapshot_path) {
             status = pulse::l10n::Get(pulse::l10n::StringId::PreviewCannotRender);
         else if (!video.ready)
             status = pulse::l10n::Get(pulse::l10n::StringId::PreviewLoading);
-    } else if (use_handler) {
+    } else if (use_handler && !PreviewHandlerHost::UseNativeFallback(item_.path, handler_state)) {
         native_kind_ = NativeKind::None;
-        const auto state = handler_.state();
-        if (state == PreviewHandlerHost::State::Loading ||
-            state == PreviewHandlerHost::State::Idle)
+        if (handler_state == PreviewHandlerHost::State::Loading ||
+            handler_state == PreviewHandlerHost::State::Idle)
             status = pulse::l10n::Get(pulse::l10n::StringId::PreviewLoading);
-        else if (state == PreviewHandlerHost::State::Failed)
+        else if (handler_state == PreviewHandlerHost::State::Failed)
             status = pulse::l10n::Get(pulse::l10n::StringId::PreviewHostUnavailable);
     } else {
         std::wstring text;
@@ -1370,6 +1413,9 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
         EndPaint(hwnd_, &paint);
         return 0;
     }
+    case kDownloadNoticeMessage:
+        ShowDownloadNotice(wparam);
+        return 0;
     case WM_MOUSEWHEEL: {
         const float steps = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA;
         POINT cursor{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
@@ -1567,10 +1613,6 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
         }
         if (wparam == 9) {
             TickPlaybackSeek();
-            return 0;
-        }
-        if (wparam == 8 && video_.active()) {
-            if (visible() && !IsIconic(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
         if (wparam == kAnimationTimer && animation_active_ && visible()) {
@@ -1775,6 +1817,7 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
         } else if (find_open_) {
             LayoutFindEdit();
         }
+        if (active) InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
     case WM_SETTINGCHANGE:

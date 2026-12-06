@@ -9,9 +9,12 @@
 
 namespace pulse::ui {
 
+inline constexpr float kFilterRevealDurationMs = 140.0f;
+
 struct BinaryTransition {
     static constexpr float kHoverEnterMs = 110.0f;
     static constexpr float kHoverExitMs = 150.0f;
+    static constexpr float kDisclosureMs = 180.0f;
 
     float value = 0.0f;
     float from = 0.0f;

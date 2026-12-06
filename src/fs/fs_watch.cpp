@@ -399,7 +399,7 @@ void DirWatch::SetReadErrorForTest(DWORD error) {
 DirWatchSet::DirWatchSet() : callbacks_(std::make_shared<CallbackState>()) {}
 DirWatchSet::~DirWatchSet() { Stop(); }
 
-void DirWatchSet::Sync(const std::vector<std::wstring>& paths, Callback callback) {
+void DirWatchSet::Sync(const std::vector<std::wstring>& paths, Callback callback, bool subtree) {
     {
         std::lock_guard lock(callbacks_->mutex);
         callbacks_->callback = std::move(callback);
@@ -423,7 +423,7 @@ void DirWatchSet::Sync(const std::vector<std::wstring>& paths, Callback callback
         if (!watch->Start(path, [callbacks, key = path](bool overflow, std::vector<DirNotifyEvent> events) {
             std::lock_guard lock(callbacks->mutex);
             if (callbacks->callback) callbacks->callback(key, overflow, std::move(events));
-        })) continue;
+        }, subtree)) continue;
         watches_[path] = std::move(watch);
     }
 }

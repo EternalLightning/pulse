@@ -386,6 +386,7 @@ public:
                               bool dark, D2D1_COLOR_F accent) {
         owner_ = owner;
         conflict_ = conflict;
+        if (conflict_.rename) focus_ = 4;
         conflict_.source = path::FriendlyPathText(conflict_.source);
         conflict_.destination = path::FriendlyPathText(conflict_.destination);
         dark_ = dark;
@@ -404,7 +405,7 @@ public:
         const int height = Height();
         MONITORINFO monitor{sizeof(monitor)};
         GetMonitorInfoW(MonitorFromWindow(owner_, MONITOR_DEFAULTTOPRIMARY), &monitor);
-        hwnd_ = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, kConflictClass, l10n::Get(l10n::StringId::OpConflictTitle).c_str(),
+        hwnd_ = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, kConflictClass, Title(),
             WS_POPUP | WS_SYSMENU,
             monitor.rcWork.left, monitor.rcWork.top, width, height, owner, nullptr,
             wc.hInstance, this);
@@ -427,8 +428,13 @@ public:
     }
 
 private:
+    const wchar_t* Title() const {
+        return conflict_.rename ? l10n::Pick(L"重命名冲突", L"Rename conflict")
+            : l10n::Get(l10n::StringId::OpConflictTitle).c_str();
+    }
     int Width() const { return static_cast<int>(std::ceil(480.0f * scale_)); }
-    int Height() const { return static_cast<int>(std::ceil((details_ ? 538.0f : 428.0f) * scale_)); }
+    float RenameInset() const { return conflict_.rename ? 66.0f : 0.0f; }
+    int Height() const { return static_cast<int>(std::ceil(((details_ ? 538.0f : 428.0f) - RenameInset()) * scale_)); }
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
         auto* self = reinterpret_cast<ConflictWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -444,20 +450,23 @@ private:
 
     D2D1_RECT_F CloseRect() const { return Rect(scale_, 480 - dialog_style::kCloseWidth, 0,
         dialog_style::kCloseWidth, dialog_style::kTitleHeight); }
-    D2D1_RECT_F CardRect(int index) const { return Rect(scale_, 20, 121 + index * 66.0f, 440, 58); }
+    D2D1_RECT_F CardRect(int index) const {
+        return Rect(scale_, 20, 121 + index * 66.0f - (index == 2 ? RenameInset() : 0.0f), 440, 58);
+    }
     D2D1_RECT_F CheckRect() const { return Rect(scale_, 20, details_ ? 438.0f : 326.0f, 350, 30); }
     D2D1_RECT_F DetailRect() const { return painter_.FitButtonBounds(
-        Rect(scale_, 20, details_ ? 490.0f : 380.0f, 0, dialog_style::kControlHeight),
+        Rect(scale_, 20, (details_ ? 490.0f : 380.0f) - RenameInset(), 0, dialog_style::kControlHeight),
         l10n::Get(details_ ? l10n::StringId::OpBrief : l10n::StringId::OpMore), L"\xE70D"); }
     D2D1_RECT_F CancelRect() const {
         const float width = std::max(ScaleDip(scale_, 80.0f), painter_.MeasureButtonWidth(l10n::Get(l10n::StringId::Cancel)));
-        return D2D1::RectF(460 * scale_ - width, (details_ ? 490 : 380) * scale_,
-            460 * scale_, (details_ ? 522 : 412) * scale_);
+        return D2D1::RectF(460 * scale_ - width, ((details_ ? 490 : 380) - RenameInset()) * scale_,
+            460 * scale_, ((details_ ? 522 : 412) - RenameInset()) * scale_);
     }
 
     int Hit(float x, float y) const {
         if (pulse::ui::ContainsRect(CloseRect(), x, y)) return 7;
-        for (int i = 0; i < 3; ++i) if (pulse::ui::ContainsRect(CardRect(i), x, y)) return i + 1;
+        for (int i = 0; i < 3; ++i)
+            if ((!conflict_.rename || i != 1) && pulse::ui::ContainsRect(CardRect(i), x, y)) return i + 1;
         if (conflict_.remaining > 1 && pulse::ui::ContainsRect(CheckRect(), x, y)) return 4;
         if (pulse::ui::ContainsRect(DetailRect(), x, y)) return 5;
         if (pulse::ui::ContainsRect(CancelRect(), x, y)) return 6;
@@ -495,15 +504,16 @@ private:
         painter_.StrokeRoundedRect(bounds, 10 * scale_,
             high_contrast ? (highlighted ? theme.accent : theme.text) : theme.stroke_card,
             high_contrast && state.focused ? 1.5f : 1.0f);
-        const auto icon = Rect(scale_, 32, 133 + index * 66.0f, 34, 34);
+        const float top = bounds.top / scale_;
+        const auto icon = Rect(scale_, 32, top + 12, 34, 34);
         painter_.FillRoundedRect(icon, 17 * scale_, high_contrast ? theme.fill_input : icon_color);
         if (high_contrast) painter_.StrokeRoundedRect(icon, 17 * scale_, theme.text, scale_);
         painter_.DrawGlyph(glyph, icon, high_contrast ? theme.text : HexColor(0xFFFFFF));
-        painter_.DrawText(title, Rect(scale_, 78, 126 + index * 66.0f, 272, 25),
+        painter_.DrawText(title, Rect(scale_, 78, top + 5, 272, 25),
                           compositor_.TextFormat(), theme.text);
-        painter_.DrawText(subtitle, Rect(scale_, 78, 150 + index * 66.0f, 300, 20),
+        painter_.DrawText(subtitle, Rect(scale_, 78, top + 29, 300, 20),
                           compositor_.SmallFormat(), theme.text_secondary);
-        fluent::BadgeSpec badge{ Rect(scale_, 382, 139 + index * 66.0f, 58, 22), shortcut,
+        fluent::BadgeSpec badge{ Rect(scale_, 382, top + 18, 58, 22), shortcut,
                                  fluent::BadgeKind::Keycap };
         painter_.DrawBadge(badge);
     }
@@ -524,11 +534,11 @@ private:
         fluent::ControlState close_state{};
         close_state.hovered = hover_ == 7;
         close_state.pressed = pressed_ == 7;
-        DrawDialogHeader(compositor_, painter_, theme, scale_, l10n::Get(l10n::StringId::OpConflictTitle), L"\xE8C8", close_state);
+        DrawDialogHeader(compositor_, painter_, theme, scale_, Title(), L"\xE8C8", close_state);
         DrawDialogFooter(compositor_, painter_, theme, compositor_.Height() - dialog_style::kFooterHeight * scale_);
 
-        const std::wstring route = ParentName(conflict_.source) + L"  →  "
-                                 + ParentName(conflict_.destination);
+        const std::wstring route = conflict_.rename ? LeafName(conflict_.source) + L"  →  " + LeafName(conflict_.destination)
+            : ParentName(conflict_.source) + L"  →  " + ParentName(conflict_.destination);
         painter_.DrawBadge({ Rect(scale_, 20, 58, 250, 24), route,
                              fluent::BadgeKind::Neutral });
         const std::wstring headline = l10n::Get(l10n::StringId::OpConflictLead).c_str() + LeafName(conflict_.destination) + L"”";
@@ -537,9 +547,12 @@ private:
 
         DrawCard(theme, 0, l10n::Get(l10n::StringId::OpReplaceFile).c_str(), l10n::Get(l10n::StringId::OpReplaceDesc).c_str(),
                  L"\xE73E", HexColor(0x107C10), L"Alt+R");
-        DrawCard(theme, 1, l10n::Get(l10n::StringId::OpSkipFile).c_str(), l10n::Get(l10n::StringId::OpSkipDesc).c_str(),
-                 L"\xE72A", HexColor(0x0078D4), L"Alt+S");
-        DrawCard(theme, 2, l10n::Get(l10n::StringId::OpKeepBoth).c_str(), l10n::Get(l10n::StringId::OpKeepBothDesc).c_str(),
+        if (!conflict_.rename)
+            DrawCard(theme, 1, l10n::Get(l10n::StringId::OpSkipFile).c_str(), l10n::Get(l10n::StringId::OpSkipDesc).c_str(),
+                     L"\xE72A", HexColor(0x0078D4), L"Alt+S");
+        const auto keep_both = conflict_.rename ? l10n::Pick(L"为当前文件自动选择可用名称", L"Choose an available name for this file")
+            : l10n::Get(l10n::StringId::OpKeepBothDesc);
+        DrawCard(theme, 2, l10n::Get(l10n::StringId::OpKeepBoth).c_str(), keep_both.c_str(),
                  L"\xE8C8", HexColor(0x6B69D6), L"Alt+K");
 
         if (conflict_.remaining > 1) {
@@ -551,7 +564,7 @@ private:
                                      + l10n::Get(l10n::StringId::OpApplyEnd).c_str();
             painter_.DrawCheckBox(CheckRect(), label, check);
         }
-        painter_.FillRoundedRect(Rect(scale_, 0, details_ ? 474.0f : 364.0f, 480, 1), 0,
+        painter_.FillRoundedRect(Rect(scale_, 0, (details_ ? 474.0f : 364.0f) - RenameInset(), 480, 1), 0,
                                  theme.stroke_divider);
         fluent::ControlState detail_state{};
         detail_state.hovered = hover_ == 5;
@@ -567,7 +580,7 @@ private:
                               cancel_state });
 
         if (details_) {
-            const float top = 326.0f;
+            const float top = 326.0f - RenameInset();
             const std::wstring source_meta = pulse::format::ByteSize(conflict_.source_size) + L"  "
                                            + pulse::format::LocalFileTime(conflict_.source_modified, l10n::Get(l10n::StringId::OpUnknown).c_str());
             const std::wstring target_meta = pulse::format::ByteSize(conflict_.destination_size) + L"  "
@@ -681,13 +694,15 @@ private:
         case WM_KEYDOWN:
             if (GetKeyState(VK_MENU) < 0) {
                 if (wparam == 'R') { Complete(ops::ConflictChoice::Replace); return 0; }
-                if (wparam == 'S') { Complete(ops::ConflictChoice::Skip); return 0; }
+                if (wparam == 'S' && !conflict_.rename) { Complete(ops::ConflictChoice::Skip); return 0; }
                 if (wparam == 'K') { Complete(ops::ConflictChoice::KeepBoth); return 0; }
             }
             if (wparam == VK_ESCAPE) { Complete(ops::ConflictChoice::Cancel); return 0; }
             if (wparam == VK_TAB) {
                 const int count = conflict_.remaining > 1 ? 6 : 5;
-                focus_ = (focus_ + (GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1)) % count;
+                const int step = GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1;
+                focus_ = (focus_ + step) % count;
+                if (conflict_.rename && focus_ == 1) focus_ = (focus_ + step) % count;
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
@@ -707,7 +722,7 @@ private:
             return 0;
         case WM_SYSKEYDOWN:
             if (wparam == 'R') { Complete(ops::ConflictChoice::Replace); return 0; }
-            if (wparam == 'S') { Complete(ops::ConflictChoice::Skip); return 0; }
+            if (wparam == 'S' && !conflict_.rename) { Complete(ops::ConflictChoice::Skip); return 0; }
             if (wparam == 'K') { Complete(ops::ConflictChoice::KeepBoth); return 0; }
             break;
         case WM_CLOSE:
@@ -1349,6 +1364,7 @@ void FileOperationWindow::Update(const ops::OpStatus& status) {
         if (options_.use_summary_title && title_changed) SetWindowTextW(hwnd_, status_.summary.c_str());
         if (entering_failure || detail_changed) ResizeForDetails(false);
         if (presentation_changed) InvalidateRect(hwnd_, nullptr, FALSE);
+        SyncRenderTimer();
     }
 }
 
@@ -1365,7 +1381,7 @@ void FileOperationWindow::Show(bool activate) {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER |
                  (activate ? 0 : SWP_NOACTIVATE));
     ShowDialogWithFade(hwnd_, activate ? SW_SHOW : SW_SHOWNOACTIVATE);
-    if (IsVisible() && !IsIconic(hwnd_)) SetTimer(hwnd_, kRenderTimer, 100, nullptr);
+    SyncRenderTimer();
     if (activate) SetForegroundWindow(hwnd_);
 }
 
@@ -1374,9 +1390,9 @@ void FileOperationWindow::Hide() {
     failure_scroll_animation_.Tick(failure_scroll_, failure_scroll_max_, AnimationTimeMs(), false);
     if (hwnd_) {
         KillTimer(hwnd_, kScrollTimer);
-        KillTimer(hwnd_, kRenderTimer);
+        HideComposedDialog(hwnd_, options_.modal_owner ? owner_ : nullptr);
+        SyncRenderTimer();
     }
-    if (hwnd_) HideComposedDialog(hwnd_, options_.modal_owner ? owner_ : nullptr);
     options_.modal_owner = false;
 }
 
@@ -1462,6 +1478,18 @@ bool FileOperationWindow::NeedsAnimationFrame() const {
     if (!animations_enabled_ || !IsVisible() || IsIconic(hwnd_)) return false;
     return completion_reveal_.pending || (TransferStatisticsActive(status_) && status_.percent < 0.0f &&
         (status_.phase == ops::OpPhase::Scanning || status_.type == ops::OpType::EmptyRecycle));
+}
+
+void FileOperationWindow::SyncRenderTimer() {
+    const bool needed = IsVisible() && !IsIconic(hwnd_) &&
+        (TransferStatisticsActive(status_) || (status_.active && callbacks_.refresh_progress) ||
+         NeedsAnimationFrame() || compositor_.NeedsRecovery());
+    if (needed == render_timer_active_) return;
+    if (needed) render_timer_active_ = SetTimer(hwnd_, kRenderTimer, 100, nullptr) != 0;
+    else {
+        KillTimer(hwnd_, kRenderTimer);
+        render_timer_active_ = false;
+    }
 }
 
 void FileOperationWindow::Render(bool present) {
@@ -1897,10 +1925,8 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
     case WM_SIZE:
         if (wparam == SIZE_MINIMIZED) {
             completion_reveal_.Sample(AnimationTimeMs(), false);
-            KillTimer(hwnd_, kRenderTimer);
-        } else if (IsVisible()) {
-            SetTimer(hwnd_, kRenderTimer, 100, nullptr);
         }
+        SyncRenderTimer();
         failure_scroll_animation_.Tick(failure_scroll_, failure_scroll_max_, AnimationTimeMs(), false);
         KillTimer(hwnd_, kScrollTimer);
         if (compositor_.Dc() && wparam != SIZE_MINIMIZED)
@@ -1920,7 +1946,8 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
             failure_scroll_animation_.Tick(failure_scroll_, failure_scroll_max_, AnimationTimeMs(), false);
             KillTimer(hwnd_, kScrollTimer);
             KillTimer(hwnd_, kRenderTimer);
-        } else if (!IsIconic(hwnd_)) SetTimer(hwnd_, kRenderTimer, 100, nullptr);
+            render_timer_active_ = false;
+        }
         break;
     case WM_MOVE:
         compositor_.UpdateTextRenderingParams(
@@ -1944,7 +1971,7 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
-        if (wparam == kRenderTimer && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
+        if (wparam == kRenderTimer && render_timer_active_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
             if (callbacks_.refresh_progress) callbacks_.refresh_progress();
             bool dirty = NeedsAnimationFrame() || compositor_.NeedsRecovery();
             if (TransferStatisticsActive(status_)) {
@@ -2036,6 +2063,7 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
         BeginPaint(hwnd_, &paint);
         Render();
         EndPaint(hwnd_, &paint);
+        SyncRenderTimer();
         if (NeedsAnimationFrame() && compositor_.CanScheduleAnimationFrame() &&
             IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
             const HWND painted = hwnd_;
@@ -2053,6 +2081,7 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
         return 1;
     case WM_DESTROY:
         KillTimer(hwnd_, kRenderTimer);
+        render_timer_active_ = false;
         KillTimer(hwnd_, kScrollTimer);
         failure_scroll_animation_.Reset();
         compositor_.Shutdown();

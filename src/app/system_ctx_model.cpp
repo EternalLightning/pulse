@@ -198,9 +198,10 @@ bool IsWindowsFile(const std::wstring& path) {
     static const std::wstring windows = [] {
         wchar_t dir[MAX_PATH];
         const UINT n = GetWindowsDirectoryW(dir, MAX_PATH);
-        return n > 0 && n < MAX_PATH ? std::wstring(dir, n) + L"\\" : std::wstring(L"C:\\Windows\\");
+        return n > 0 && n < MAX_PATH ? std::wstring(dir, n) + L"\\" : std::wstring{};
     }();
-    return path.size() > windows.size() && _wcsnicmp(path.c_str(), windows.c_str(), windows.size()) == 0;
+    return !windows.empty() && path.size() > windows.size() &&
+           _wcsnicmp(path.c_str(), windows.c_str(), windows.size()) == 0;
 }
 
 bool IsMicrosoft(const std::wstring& publisher, const std::wstring& file) {
@@ -1031,7 +1032,8 @@ std::shared_ptr<const ui::SysCtxView> SystemCtxModel::View() {
     };
     auto default_hidden = [&](const Entry& e) {
         return !e.item.enabled && !e.item.dash_marker && e.item.root == Root::Machine &&
-               (e.item.kind == Kind::Verb) && IsMicrosoft(e.publisher, e.item.file.empty() ? L"C:\\Windows\\x" : e.item.file);
+               e.item.kind == Kind::Verb && ((e.item.file.empty() && e.publisher.empty()) ||
+                                            IsMicrosoft(e.publisher, e.item.file));
     };
     auto third_party = [&](const Entry& e) {
         return !e.publisher.empty() ? !ContainsNoCase(e.publisher, L"Microsoft")

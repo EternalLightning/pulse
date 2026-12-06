@@ -58,6 +58,19 @@ inline int RunSmoothScrollChecks() {
     const float reset = value;
     motion.Tick(value, 1000, 10032, true);
     check(value == reset && !motion.Pending(), "explicit cancellation leaves the last presented offset stable");
+    value = 40;
+    motion.ScrollBy(value, 80, 100, 300, 10500, true);
+    motion.Tick(value, 100, 10532, true);
+    const float before_rebase = value;
+    motion.Rebase(value, 88, 200);
+    check(std::abs(value - before_rebase - 88) < 0.01f && motion.Pending(),
+        "rebasing for the same row in a growing list shifts the offset without ending momentum");
+    motion.Tick(value, 200, 10800, false);
+    check(value == 200 && !motion.Pending(),
+        "rebased scrolling still clamps and stops at the updated boundary");
+    motion.ScrollBy(value, -50, 200, 300, 10900, true);
+    motion.Rebase(value, 0, 100);
+    check(value == 100 && !motion.Pending(), "rebasing still cancels momentum when content shrinks");
     pulse::ui::SmoothScroll fast, slow;
     float a = 0, b = 0;
     fast.ScrollBy(a, 72, 1000, 300, 11000, true);

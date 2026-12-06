@@ -53,6 +53,7 @@ MainRenderer::~MainRenderer() {
 void MainRenderer::ResetSurfaceTransitions() {
     details_open_motion_ = {};
     terminal_mode_motion_ = {};
+    details_section_motion_ = {};
     details_motion_window_width_ = 0;
     details_exit_commands_.reset();
     page_surface_.Reset();
@@ -141,6 +142,7 @@ void MainRenderer::SetIconNotifyWindow(HWND hwnd) {
 void MainRenderer::SetScale(float scale) {
     if (scale_ != scale) {
         details_open_motion_ = {};
+        details_section_motion_ = {};
         details_exit_commands_.reset();
         details_scroll_x_.Reset();
         details_scroll_y_.Reset();
@@ -372,9 +374,12 @@ void MainRenderer::Render(const WindowViewModel& vm, const D2D1_RECT_F& rect,
     }
     ++settings_switch_frame_;
     settings_switch_now_ = AnimationTimeMs();
-    if (!vm.details_motion_sampled)
+    if (!vm.details_motion_sampled) {
         TickDetailsPanelAnimation(settings_switch_now_, rect.right, motion_enabled_ && !IsHighContrast());
+        TickDetailsSections(vm, settings_switch_now_, rect.right, motion_enabled_ && !IsHighContrast());
+    }
     surface_animating_ |= details_open_motion_.Pending() || terminal_mode_motion_.Pending();
+    surface_animating_ |= std::ranges::any_of(details_section_motion_, &BinaryTransition::Pending);
     if (vm.settings_open || !vm.details_visible) details_content_reveal_.Reset();
     ThumbnailCache::FrameScope thumbnail_frame(thumbnail_cache_);
     if (vm.settings_open) for (auto& names : painted_name_truncation_) names.clear();

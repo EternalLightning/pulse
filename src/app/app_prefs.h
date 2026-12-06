@@ -7,6 +7,7 @@
 #pragma once
 #include "folder_view_prefs.h"
 #include "command_shortcut.h"
+#include "toolbar_program.h"
 #include "../model/home_quick_access.h"
 #include "../ui/toolbar_layout.h"
 #include "../ops/terminal_shell.h"
@@ -56,6 +57,7 @@ struct AppPrefs {
     std::vector<CommandShortcutOverride> command_shortcuts;
     // Stable command IDs: New menu, Cut, Copy, Paste, Rename, Delete, Properties.
     std::vector<int> toolbar_order{ui::kDefaultToolbarOrder.begin(), ui::kDefaultToolbarOrder.end()};
+    std::vector<ToolbarProgram> toolbar_programs;
     bool show_hidden_files = false;
     // Hidden + system attributes; File Explorer keeps these behind a separate option.
     bool show_protected_os_files = false;

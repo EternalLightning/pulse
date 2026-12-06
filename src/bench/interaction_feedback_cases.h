@@ -32,7 +32,10 @@ struct InteractionFeedbackUiTest {
                 auto* dc = s.compositor.Dc(); dc->BeginDraw(); dc->Clear(theme.bg);
                 r.UpdateBrushes(theme);
                 const auto bounds = D2D1::RectF(0, 0, 1200 * scale, 600 * scale);
-                if (widget == 1) r.DrawDetailsPanel(vm, bounds, theme);
+                if (widget == 1) {
+                    r.TickDetailsSections(vm, now, bounds.right, r.MotionEnabled() && !IsHighContrast());
+                    r.DrawAnimatedDetailsPanel(vm, bounds, theme);
+                }
                 else if (widget == 2) r.DrawSettingsCore(vm, bounds, theme);
                 else r.DrawSidebar(vm, bounds, theme);
                 D2D1_MATRIX_3X2_F transform; dc->GetTransform(&transform);
@@ -74,15 +77,48 @@ struct InteractionFeedbackUiTest {
             r.motion_enabled_ = true;
             widget = 1; r.SetDetailsPanelVisible(true);
             r.TickDetailsPanelAnimation(1700, 1200 * scale, false);
+            vm.details_visible = true;
             vm.details.has_selection = true; vm.details.name = L"Disclosure sample.txt";
             vm.details.preview_enabled = false; vm.details.collapsed_mask = 31;
+            vm.details.preset_tags.push_back({L"Preset", HexColor(0x0078D4), 0});
+            const auto bounds = D2D1::RectF(0, 0, 1200 * scale, 600 * scale);
+            const auto panel = r.DetailsPanelRect(bounds.right, bounds.bottom);
             draw(1800, L"details-closed");
-            vm.details.collapsed_mask = 30; draw(1900, nullptr); draw(1960, L"details-middle");
-            check(r.hover_tracks_.contains(L"details-disclosure:0") &&
-                r.hover_tracks_.at(L"details-disclosure:0").animation.value > 0 &&
-                r.hover_tracks_.at(L"details-disclosure:0").animation.value < 1,
-                "details section draws an intermediate disclosure angle");
-            draw(2100, L"details-open");
+            const auto closed = r.DetailsLayout(vm.details, panel);
+            vm.details.collapsed_mask &= ~(1u << 2);
+            draw(1900, nullptr);
+            draw(1910, nullptr);
+            const auto revealing = r.DetailsLayout(vm.details, panel);
+            const auto& tag = revealing.tag_add;
+            check(r.HitTest(vm, bounds, tag.left + 10 * scale, tag.top + 3 * scale).region ==
+                HitTestResult::DetailsTagAdd &&
+                r.HitTest(vm, bounds, tag.left + 10 * scale, tag.bottom - 2 * scale).region !=
+                HitTestResult::DetailsTagAdd, "details controls hit only within their current reveal clip");
+            draw(1960, L"details-middle");
+            const auto opening = r.DetailsLayout(vm.details, panel);
+            const auto& next_header = opening.sections[1].header;
+            const auto next_hit = r.HitTest(vm, bounds, next_header.left + 20 * scale,
+                (next_header.top + next_header.bottom) * 0.5f);
+            check(opening.sections[2].expansion > 0 && opening.sections[2].expansion < 1 &&
+                next_header.top > closed.sections[1].header.top &&
+                opening.content_height_dip > closed.content_height_dip &&
+                next_hit.region == HitTestResult::DetailsSection && next_hit.index == 1,
+                "details rotation, content height and following header hit share one sample");
+            vm.details.collapsed_mask |= 1u << 2;
+            draw(1960, nullptr);
+            const auto reversing = r.DetailsLayout(vm.details, panel);
+            check(reversing.sections[2].expansion == opening.sections[2].expansion &&
+                reversing.sections[1].header.top == next_header.top,
+                "rapid details reversal preserves the angle and following header position");
+            draw(2100, L"details-closing");
+            r.motion_enabled_ = false;
+            draw(2110, nullptr);
+            check(!r.details_section_motion_[2].Pending() &&
+                r.DetailsLayout(vm.details, panel).content_height_dip == closed.content_height_dip,
+                "disabled details motion settles the clip and scroll extent immediately");
+            vm.details.collapsed_mask &= ~(1u << 2);
+            draw(2120, L"details-open");
+            r.motion_enabled_ = true;
             vm.details.preview_enabled = true; vm.details.preview_only = true; vm.details.preview_expansion = 0.5f;
             draw(2150, L"preview-middle");
             vm.details.preview_enabled = false; vm.details.preview_only = false; vm.details.preview_expansion = 0.0f;

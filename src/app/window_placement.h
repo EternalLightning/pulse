@@ -4,11 +4,38 @@
 // Existing third-party notices and license terms remain applicable.
 
 #pragma once
-#include <windows.h>
+#include "../common/windows_compat.h"
 #include <algorithm>
 #include <cstdint>
 
 namespace pulse::app {
+
+inline bool WindowPlacementRestoresMaximized(const WINDOWPLACEMENT& placement) {
+    return placement.showCmd == SW_SHOWMAXIMIZED ||
+        ((placement.flags & WPF_RESTORETOMAXIMIZED) != 0 &&
+         (placement.showCmd == SW_SHOWMINIMIZED || placement.showCmd == SW_MINIMIZE ||
+          placement.showCmd == SW_SHOWMINNOACTIVE));
+}
+
+inline bool IsLocalDesktopSession() {
+    DWORD session_id = 0;
+    return GetSystemMetrics(SM_REMOTESESSION) == 0 &&
+        ProcessIdToSessionId(GetCurrentProcessId(), &session_id) &&
+        session_id == WTSGetActiveConsoleSessionId();
+}
+
+struct LocalWindowPlacement {
+    RECT rect{};
+    bool maximized = false;
+
+    void Remember(HWND hwnd, bool local_session) {
+        if (!local_session) return;
+        WINDOWPLACEMENT placement{sizeof(placement)};
+        if (!GetWindowPlacement(hwnd, &placement) || IsRectEmpty(&placement.rcNormalPosition)) return;
+        rect = placement.rcNormalPosition;
+        maximized = IsZoomed(hwnd) || WindowPlacementRestoresMaximized(placement);
+    }
+};
 
 inline RECT ConstrainRestoredWindowRect(const RECT& saved, const RECT& work) {
     const int64_t work_width = static_cast<int64_t>(work.right) - work.left;
@@ -22,6 +49,24 @@ inline RECT ConstrainRestoredWindowRect(const RECT& saved, const RECT& work) {
     const auto top = std::clamp<int64_t>(saved.top, work.top, static_cast<int64_t>(work.bottom) - height);
     return {static_cast<LONG>(left), static_cast<LONG>(top),
         static_cast<LONG>(left + width), static_cast<LONG>(top + height)};
+}
+
+inline RECT InitialWindowRect(const RECT& work, UINT dpi) {
+    const int width = MulDiv(1600, static_cast<int>(dpi), 96);
+    const int height = MulDiv(960, static_cast<int>(dpi), 96);
+    const LONG x = work.left + std::max(0L, (work.right - work.left - width) / 2);
+    const LONG y = work.top + std::max(0L, (work.bottom - work.top - height) / 2);
+    return ConstrainRestoredWindowRect({x, y, x + width, y + height}, work);
+}
+
+inline bool PrimaryInitialWindowRect(RECT& rectangle) {
+    const HMONITOR monitor = MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(monitor, &info)) return false;
+    UINT x = 96, y = 96;
+    if (FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y)) || !x) x = 96;
+    rectangle = InitialWindowRect(info.rcWork, x);
+    return true;
 }
 
 inline RECT ConstrainRestoredWindowRect(const RECT& saved) {

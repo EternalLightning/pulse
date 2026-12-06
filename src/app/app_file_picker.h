@@ -12,5 +12,6 @@ void SetFilePickerFolderViews(ui::FilePickerSpec& spec, const AppPrefs& prefs);
 }
 
 bool PickPulsePath(AppState& state, HWND owner, ui::FilePickerSpec spec, std::wstring& path,
-                   const std::function<bool(const std::wstring&)>& validate = {});
+                   const std::function<bool(const std::wstring&)>& validate = {},
+                   bool resolve_shortcut = true);
 } // namespace pulse

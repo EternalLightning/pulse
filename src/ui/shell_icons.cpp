@@ -470,7 +470,17 @@ bool ShellIconCache::Draw(ID2D1DeviceContext* dc, const D2D1_RECT_F& dest,
     const float desired = std::max(dest.right - dest.left, dest.bottom - dest.top);
     ID2D1Bitmap* bitmap = BitmapFor(path, name, is_dir, attrs, desired);
     if (!bitmap) return false;
-    dc->DrawBitmap(bitmap, &dest, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    const auto size = bitmap->GetSize();
+    auto fitted = dest;
+    const float slot_width = dest.right - dest.left;
+    const float slot_height = dest.bottom - dest.top;
+    if (size.width * slot_height != size.height * slot_width) {
+        const float factor = std::min(slot_width / size.width, slot_height / size.height);
+        const float x = (slot_width - size.width * factor) * 0.5f;
+        const float y = (slot_height - size.height * factor) * 0.5f;
+        fitted = D2D1::RectF(dest.left + x, dest.top + y, dest.right - x, dest.bottom - y);
+    }
+    dc->DrawBitmap(bitmap, &fitted, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                    nullptr, nullptr);
     return true;
 }

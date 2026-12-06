@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "fluent_components.h"
+#include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -12,6 +14,7 @@ struct ToolbarCustomizationAction {
     int command = 0;
     std::wstring text, glyph, category;
     fluent::MenuPictogram pictogram = fluent::MenuPictogram::None;
+    std::wstring icon_path{};
 };
 
 struct ToolbarCustomizationSpec {
@@ -19,6 +22,8 @@ struct ToolbarCustomizationSpec {
     std::wstring add_text, remove_text, restore_text, save_text, cancel_text, up_text, down_text;
     std::vector<ToolbarCustomizationAction> actions;
     std::vector<int> order, default_order;
+    std::wstring add_program_text;
+    std::function<std::optional<ToolbarCustomizationAction>(HWND)> browse_program;
 };
 
 struct ToolbarCustomizationResult {
@@ -32,6 +37,7 @@ public:
     const std::vector<int>& Order() const { return order_; }
     bool Contains(int command) const;
     bool Add(int command);
+    bool AddProgram(int command);
     bool Remove(int command);
     // Move by stable ID. Zero means after the last action.
     bool Move(int command, int before_command);
@@ -48,7 +54,7 @@ inline constexpr UINT kToolbarCustomizationInspectMessage = WM_APP + 0x2E4;
 inline constexpr UINT kToolbarCustomizationSnapshotMessage = WM_APP + 0x2E5;
 struct ToolbarCustomizationInspection {
     float scale = 1.0f;
-    D2D1_RECT_F available{}, current{}, add{}, remove{}, up{}, down{}, restore{}, primary{}, cancel{}, close{};
+    D2D1_RECT_F available{}, current{}, add{}, remove{}, up{}, down{}, restore{}, primary{}, cancel{}, close{}, add_program{};
     int focus = 0, available_selection = 0, current_selection = 0, dragging_command = 0;
     bool add_enabled = false, remove_enabled = false, captured = false;
     float available_scroll = 0, current_scroll = 0;

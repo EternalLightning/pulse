@@ -16,6 +16,18 @@ public:
     void Reset() { pending_ = false; velocity_ = 0.0f; }
     bool Pending() const { return pending_; }
 
+    // A list update can move the same visible anchor in content coordinates.
+    void Rebase(float& value, float delta, float maximum) {
+        maximum = std::max(0.0f, maximum);
+        const float shifted = value + delta;
+        const float rebased = std::clamp(shifted, 0.0f, maximum);
+        if (pending_ && (std::abs(value - last_value_) > 0.01f || maximum < maximum_ - 0.01f ||
+            rebased != shifted || (rebased <= 0.0f && velocity_ < 0.0f) ||
+            (rebased >= maximum && velocity_ > 0.0f))) Reset();
+        value = last_value_ = rebased;
+        maximum_ = maximum;
+    }
+
     bool Tick(float& value, float maximum, uint64_t now, bool animate) {
         maximum = std::max(0.0f, maximum);
         const float before = value;

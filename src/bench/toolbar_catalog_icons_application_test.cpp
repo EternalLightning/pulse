@@ -119,8 +119,6 @@ int ExpectedRoundedArtwork(ui::command_icons::Icon icon) {
     case I::Split: return IDR_FILES_PANE_VERTICAL_SVG;
     case I::LayoutStacked: return IDR_FILES_PANE_HORIZONTAL_SVG;
     case I::Panel: return IDR_FILES_PANEL_RIGHT_SVG;
-    case I::SelectAll: return IDR_FILES_SELECT_ALL_SVG;
-    case I::InvertSelection: return IDR_FILES_SELECT_INVERT_SVG;
     case I::Copy: return IDR_FILES_COPY_SVG;
     case I::Cut: return IDR_FILES_CUT_SVG;
     case I::Rename: return IDR_FILES_RENAME_SVG;

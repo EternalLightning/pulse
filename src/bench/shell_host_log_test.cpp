@@ -26,5 +26,14 @@ int main() {
     const auto boundary_line = pulse::shell::FormatHostLogLine(123, std::wstring(504, L'x').c_str());
     check(boundary_line.length == 511 && boundary_line.bytes[510] == '\n' && boundary_line.bytes[511] == '\0',
         "exact-capacity diagnostic keeps its final newline without writing the terminator");
+    const std::wstring slow_message = L"slow handler 1000ms path=C:\\资料\\" +
+        std::wstring(178, L'文') + L".txt";
+    const auto unicode_line = pulse::shell::FormatHostLogLine(123, slow_message.c_str());
+    const std::string_view unicode_text(unicode_line.bytes.data(), unicode_line.length);
+    check(unicode_text.starts_with("[123] slow handler 1000ms path=C:\\资料\\") &&
+        unicode_line.length <= 511 && unicode_line.bytes[unicode_line.length] == '\0' &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, unicode_text.data(),
+            static_cast<int>(unicode_text.size()), nullptr, 0) > 0,
+        "slow context menu with a long Chinese path keeps a valid UTF-8 log");
     return failures ? 1 : 0;
 }

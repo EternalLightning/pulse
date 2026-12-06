@@ -143,7 +143,7 @@ struct ContentResultStore::Impl {
             " LIMIT ?2-?1+?4)) ORDER BY "+order+" LIMIT ?2-?1 OFFSET ?4";
     }
     template<class Read>
-    DWORD ScanSelection(const std::vector<int>& indices, Read selected) {
+    DWORD ScanSelection(const std::vector<int>& indices, const char* columns, Read selected) {
         const size_t total=count;
         std::vector<int> ordered;
         for (const int index : indices) {
@@ -160,9 +160,9 @@ struct ContentResultStore::Impl {
             const auto offset=[&](int index) { return reverse ? total-1-index : static_cast<size_t>(index); };
             const size_t first=offset(reverse ? positions.back() : positions.front());
             const size_t end=offset(reverse ? positions.front() : positions.back())+1;
-            Statement read(db,StreamRangeSql(dense ? kHitColumns : "seq",reverse).c_str());
+            Statement read(db,StreamRangeSql(dense ? columns : "seq",reverse).c_str());
             std::optional<Statement> body;
-            if (!dense) body.emplace(db,(std::string("SELECT ")+kHitColumns+" FROM hits WHERE seq=?1").c_str());
+            if (!dense) body.emplace(db,(std::string("SELECT ")+columns+" FROM hits WHERE seq=?1").c_str());
             if (!read.p || (body && !body->p)) return ERROR_DATABASE_FAILURE;
             read.Int(1,first); read.Int(2,end);
             size_t current=0;
@@ -532,10 +532,11 @@ void ContentResultStore::SetFilter(Filter filter) {
         {
             std::lock_guard lock(p->io);
             if(epoch!=p->filter_epoch || p->stopping) return;
-            if(!p->Open() || !p->Exec("BEGIN; DELETE FROM visible;")) { p->error=ERROR_DATABASE_FAILURE; p->filtering=false; p->Notify(); return; }
+            if(!p->Open() || !p->Exec("BEGIN")) { p->error=ERROR_DATABASE_FAILURE; p->filtering=false; p->Notify(); return; }
+            const bool cleared=p->Exec("DELETE FROM visible");
             Statement read(p->db,("SELECT name,path,size,mtime,line,snippet,file_id,seq FROM hits ORDER BY " + p->order).c_str());
             Statement write(p->db,"INSERT INTO visible VALUES(?1,?2)");
-            size_t count=0; int rc=SQLITE_DONE; bool ok=read.p && write.p;
+            size_t count=0; int rc=SQLITE_DONE; bool ok=cleared && read.p && write.p;
             while(ok && !p->stopping && epoch==p->filter_epoch && (rc=sqlite3_step(read.p))==SQLITE_ROW) {
                 const auto row=ReadRow(read.p);
                 if(!filter || filter(row.entry)) {
@@ -619,7 +620,7 @@ void ContentResultStore::Resolve(std::vector<int> indices,bool all,size_t count,
             if(p->stopping || epoch!=p->page_epoch || !p->Open()) result.error=ERROR_CANCELLED;
             else if (p->stream_order && !all) {
                 std::map<int,Row> found;
-                result.error=p->ScanSelection(indices,[&](int index,sqlite3_stmt* row){found.emplace(index,ReadRow(row));});
+                result.error=p->ScanSelection(indices,kHitColumns,[&](int index,sqlite3_stmt* row){found.emplace(index,ReadRow(row));});
                 for (int index:indices) {
                     if (index<0 || p->stopping) { result.error=ERROR_CANCELLED; break; }
                     const auto row=found.find(index);
@@ -718,8 +719,8 @@ void ContentResultStore::Sum(std::vector<int> indices,bool all,size_t count,std:
                 if (p->stream_order) {
                     if (!all) {
                         std::map<int,uint64_t> found;
-                        error=p->ScanSelection(indices,[&](int index,sqlite3_stmt* row) {
-                            found.emplace(index,static_cast<uint64_t>(sqlite3_column_int64(row,2)));
+                        error=p->ScanSelection(indices,"size",[&](int index,sqlite3_stmt* row) {
+                            found.emplace(index,static_cast<uint64_t>(sqlite3_column_int64(row,0)));
                         });
                         for (int index:indices) {
                             if (index<0 || p->stopping) { error=ERROR_CANCELLED; break; }
@@ -728,11 +729,11 @@ void ContentResultStore::Sum(std::vector<int> indices,bool all,size_t count,std:
                             else if (!error) error=ERROR_DATABASE_FAILURE;
                         }
                     } else {
-                        Statement read(p->db,p->RowsSql().c_str());
+                        Statement read(p->db,p->StreamRangeSql("size",false).c_str());
                         read.Int(1,0); read.Int(2,count);
                         size_t rows=0; int rc=SQLITE_DONE;
                         while (read.p && !p->stopping && (rc=sqlite3_step(read.p))==SQLITE_ROW) {
-                            bytes+=static_cast<uint64_t>(sqlite3_column_int64(read.p,2)); ++rows;
+                            bytes+=static_cast<uint64_t>(sqlite3_column_int64(read.p,0)); ++rows;
                         }
                         if (!read.p || p->stopping || rc!=SQLITE_DONE || rows!=count) error=ERROR_DATABASE_FAILURE;
                     }

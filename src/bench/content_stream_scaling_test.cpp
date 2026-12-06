@@ -202,6 +202,26 @@ void ResultStoreChecks() {
     Check(exact && visible==store.Count(),"sequential seeks retain filtered membership across page boundaries");
     Check(store.CachedRows()<=ContentResultStore::kCachePages*ContentResultStore::kPageSize,"seek pages retain the bounded display cache");
 }
+void FilterRollbackCheck() {
+    ContentResultStore store(nullptr,0);
+    const bool seeded=store.StreamUpsert({Hit(0),Hit(1)},ContentResultSort::Name,false);
+    sqlite3* probe=nullptr;
+    const bool blocked=seeded && sqlite3_open16(store.CachePath().c_str(),&probe)==SQLITE_OK &&
+        sqlite3_exec(probe,"CREATE TRIGGER reject_filter BEFORE DELETE ON visible BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+                     nullptr,nullptr,nullptr)==SQLITE_OK;
+    Check(blocked,"inject a failure while clearing previous filter membership");
+    if (blocked) {
+        store.SetFilter([](const pulse::fs::DirEntry&){return false;});
+        Check(Wait([&]{return !store.Filtering();}) && store.Count()==2 && store.Error()==ERROR_DATABASE_FAILURE,
+            "failed membership reset retains the previous results");
+        const bool unblocked=sqlite3_exec(probe,"DROP TRIGGER reject_filter",nullptr,nullptr,nullptr)==SQLITE_OK;
+        store.SetFilter([](const pulse::fs::DirEntry& entry){return entry.size==1;});
+        ContentResultStore::Row row;
+        Check(unblocked && Wait([&]{return !store.Filtering();}) && store.Count()==1 &&
+            WaitRow(store,0,row) && row.file_id==2,"a filter retry can commit after a failed membership reset");
+    }
+    sqlite3_close(probe);
+}
 void ResultStoreBenchmark(size_t count) {
     ContentResultStore store(nullptr,0);
     std::vector<ContentHit> hits; hits.reserve(count);
@@ -240,18 +260,27 @@ void ResultStoreBenchmark(size_t count) {
     const bool summed_ready=sum.wait_for(std::chrono::seconds(30))==std::future_status::ready;
     const auto total=summed_ready ? sum.get() : std::pair<uint64_t,DWORD>{0,ERROR_TIMEOUT};
     const auto sum_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+    auto all_summed=std::make_shared<std::promise<std::pair<uint64_t,DWORD>>>(); auto all_sum=all_summed->get_future();
+    begin=std::chrono::steady_clock::now();
+    store.Sum({},true,count,[all_summed](uint64_t bytes,DWORD error){all_summed->set_value({bytes,error});});
+    const auto all_total=all_sum.wait_for(std::chrono::seconds(30))==std::future_status::ready
+        ? all_sum.get() : std::pair<uint64_t,DWORD>{0,ERROR_TIMEOUT};
+    const auto all_sum_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     auto sparse_selected=std::make_shared<std::promise<ContentResultStore::Selection>>(); auto sparse_selection=sparse_selected->get_future();
     begin=std::chrono::steady_clock::now();
     store.Resolve({0,static_cast<int>(count)-1},false,count,[sparse_selected](auto value){sparse_selected->set_value(std::move(value));});
     const bool sparse_ready=sparse_selection.wait_for(std::chrono::seconds(30))==std::future_status::ready;
     auto sparse=sparse_ready ? sparse_selection.get() : ContentResultStore::Selection{};
     const auto sparse_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
-    printf("rows=%zu random_deep_page_ms=%.3f next_three_pages_ms=%.3f tail_100_resolve_ms=%.3f tail_100_sum_ms=%.3f sparse_endpoints_resolve_ms=%.3f\n",count,random_ms,seek_ms,resolve_ms,sum_ms,sparse_ms);
+    printf("rows=%zu random_deep_page_ms=%.3f next_three_pages_ms=%.3f tail_100_resolve_ms=%.3f tail_100_sum_ms=%.3f all_sum_ms=%.3f sparse_endpoints_resolve_ms=%.3f\n",
+        count,random_ms,seek_ms,resolve_ms,sum_ms,all_sum_ms,sparse_ms);
     Check(ok && resolved && !rows.error && rows.rows.size()==100 && rows.rows.front().second.file_id==count &&
         rows.rows.back().second.file_id==count-99 && !total.second && total.first==100*count-5050,
         "deep sequential pages and tail selections retain exact contents");
     Check(sparse_ready && !sparse.error && sparse.rows.size()==2 && sparse.rows.front().second.file_id==1 &&
         sparse.rows.back().second.file_id==count,"sparse endpoint benchmark retains both selected rows");
+    Check(!all_total.second && all_total.first==uint64_t{count}*(count-1)/2,
+        "select-all size sum includes every streamed row");
     for (int i=0;i<12;++i) {
         store.SetSort(ContentResultSort::Path,i%2==0); Sleep(1);
         store.SetSort(ContentResultSort::Size,i%2!=0); Sleep(1);
@@ -291,7 +320,9 @@ void ScopeChecks() {
 }
 }
 int main(int argc, char** argv) {
-    if (argc==2 && std::string_view(argv[1])=="--result-store-only") { ResultStoreChecks(); return failures ? 1 : 0; }
+    if (argc==2 && std::string_view(argv[1])=="--result-store-only") {
+        ResultStoreChecks(); FilterRollbackCheck(); return failures ? 1 : 0;
+    }
     if (argc==2 && std::string_view(argv[1])=="--result-store-bench") {
         for (size_t count:{10000u,100000u}) ResultStoreBenchmark(count);
         return failures ? 1 : 0;

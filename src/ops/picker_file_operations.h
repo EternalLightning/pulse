@@ -52,6 +52,7 @@ struct PickerFileOperation {
     std::atomic_bool ready{false};
     HRESULT result = E_FAIL;
     bool refresh = false;
+    std::wstring renamed_path;
 
 private:
     enum class Phase { Preparing, Running, Cancelled };

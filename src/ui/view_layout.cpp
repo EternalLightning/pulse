@@ -35,12 +35,14 @@ D2D1_RECT_F DetailsContentRect(D2D1_RECT_F bounds, float scale) noexcept {
 
 ViewLayout::ViewLayout(ViewMode mode, D2D1_RECT_F viewport, size_t item_count,
                        float scroll_x, float scroll_y, float scale,
-                       float row_height_dip, const std::vector<DateGroup>* date_groups)
+                       float row_height_dip, const std::vector<DateGroup>* date_groups,
+                       const FileGroupPositions* positions, bool paint_groups)
     : mode_(mode), viewport_(viewport), count_(item_count),
       scroll_x_(std::max(0.0f, scroll_x)), scroll_y_(std::max(0.0f, scroll_y)),
       scale_(std::max(0.5f, scale)),
       date_groups_(mode == ViewMode::Details && date_groups && !date_groups->empty()
-          ? date_groups : nullptr) {
+          ? date_groups : nullptr),
+      positions_(date_groups_ ? positions : nullptr), paint_groups_(paint_groups) {
     if (mode_ == ViewMode::Details) viewport_ = DetailsContentRect(viewport_, scale_);
     const float width = std::max(1.0f, viewport_.right - viewport_.left);
     const float height = std::max(1.0f, viewport_.bottom - viewport_.top);
@@ -81,7 +83,7 @@ ViewLayout::ViewLayout(ViewMode mode, D2D1_RECT_F viewport, size_t item_count,
         metrics_.cell_height = (row_height_dip > 0.0f ? row_height_dip : 28.0f) * scale_;
         metrics_.icon_size = 16.0f * scale_;
         content_width_ = width;
-        content_height_ = static_cast<float>(count_) * metrics_.cell_height +
+        content_height_ = (positions_ ? positions_->painted_rows : static_cast<float>(count_)) * metrics_.cell_height +
             (date_groups_ ? date_groups_->size() * kDateGroupHeaderDip * scale_ : 0.0f);
         break;
     case ViewMode::Content:
@@ -102,8 +104,40 @@ float ViewLayout::MaxScrollY() const noexcept {
     return std::max(0.0f, content_height_ - (viewport_.bottom - viewport_.top));
 }
 
+static size_t GroupForSourceRow(const std::vector<DateGroup>& source, int row) noexcept {
+    const auto end = std::upper_bound(source.begin(), source.end(), row,
+        [](int value, const DateGroup& group) { return value < group.first; });
+    return static_cast<size_t>(end - source.begin() - 1);
+}
+
+int FileGroupPositions::ToGroupedRow(const std::vector<DateGroup>& source, int row) const noexcept {
+    if (row < 0 || row >= visible_rows) return -1;
+    const auto group = std::upper_bound(groups.begin(), groups.end(), row,
+        [](int value, const Group& entry) { return value < entry.visible_end; });
+    const auto& range = source[static_cast<size_t>(group - groups.begin())];
+    return range.first + range.count - (group->visible_end - row);
+}
+
+int FileGroupPositions::ToVisibleRow(const std::vector<DateGroup>& source, int row) const noexcept {
+    if (row < 0) return -1;
+    const size_t index = GroupForSourceRow(source, row);
+    const auto& range = source[index];
+    return groups[index].collapsed ? -1 : groups[index].visible_end - range.count + row - range.first;
+}
+
+size_t ViewLayout::GroupForRow(int grouped_row) const noexcept {
+    return GroupForSourceRow(*date_groups_, grouped_row);
+}
+
 D2D1_RECT_F ViewLayout::ItemRect(int index) const noexcept {
     if (index < 0 || static_cast<size_t>(index) >= count_) return {};
+    if (positions_) {
+        const int grouped = paint_groups_ ? index : positions_->ToGroupedRow(*date_groups_, index);
+        const size_t group = GroupForRow(grouped);
+        const auto header = GroupHeaderRect(group);
+        const float top = header.bottom + (grouped - (*date_groups_)[group].first) * metrics_.cell_height;
+        return {header.left, top, header.right, top + metrics_.cell_height};
+    }
     int row = 0;
     int col = 0;
     if (metrics_.column_major) {
@@ -127,15 +161,76 @@ D2D1_RECT_F ViewLayout::GroupHeaderRect(size_t group_index) const noexcept {
     if (!date_groups_ || group_index >= date_groups_->size()) return {};
     const float header_height = kDateGroupHeaderDip * scale_;
     const float left = viewport_.left - scroll_x_;
+    const float preceding_rows = positions_ ? positions_->groups[group_index].preceding_rows :
+        count_ ? static_cast<float>((*date_groups_)[group_index].first) : 0.0f;
     const float top = viewport_.top - scroll_y_ + static_cast<float>(group_index) * header_height +
-        (count_ ? (*date_groups_)[group_index].first * metrics_.cell_height : 0.0f);
+        preceding_rows * metrics_.cell_height;
     return {left, top, left + metrics_.cell_width, top + header_height};
+}
+
+float ViewLayout::GroupExpansion(size_t group_index) const noexcept {
+    return positions_ ? positions_->groups[group_index].expansion : count_ ? 1.0f : 0.0f;
+}
+
+D2D1_RECT_F ViewLayout::GroupContentRect(size_t group_index) const noexcept {
+    auto rect = GroupHeaderRect(group_index);
+    rect.top = rect.bottom;
+    rect.bottom += (*date_groups_)[group_index].count * metrics_.cell_height * GroupExpansion(group_index);
+    return rect;
+}
+
+size_t ViewLayout::GroupAtY(float y) const noexcept {
+    size_t lo = 0, hi = date_groups_->size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (GroupHeaderRect(mid).top <= y) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+std::pair<size_t, size_t> ViewLayout::VisibleGroups() const noexcept {
+    if (!date_groups_) return {};
+    const size_t upper = GroupAtY(viewport_.top);
+    return {upper ? upper - 1 : 0, GroupAtY(viewport_.bottom)};
+}
+
+std::pair<int, int> ViewLayout::VisibleGroupRows(size_t group_index) const noexcept {
+    const auto clip = GroupContentRect(group_index);
+    const auto& group = (*date_groups_)[group_index];
+    const float top = std::max(clip.top, viewport_.top);
+    const float bottom = std::min(clip.bottom, viewport_.bottom);
+    if (bottom <= top) return {};
+    const int first = static_cast<int>((top - clip.top) / metrics_.cell_height);
+    const int end = std::min(group.count, static_cast<int>(std::ceil((bottom - clip.top) / metrics_.cell_height)));
+    return {group.first + first, group.first + end};
+}
+
+int ViewLayout::GroupHeaderHit(float x, float y) const noexcept {
+    if (!date_groups_ || x < viewport_.left || x >= viewport_.right || y < viewport_.top || y >= viewport_.bottom)
+        return -1;
+    const size_t after = GroupAtY(y);
+    return after && y < GroupHeaderRect(after - 1).bottom ? static_cast<int>(after - 1) : -1;
+}
+
+D2D1_RECT_F ViewLayout::ClippedItemRect(int row) const noexcept {
+    auto rect = ItemRect(row);
+    if (positions_) {
+        const int grouped = paint_groups_ ? row : positions_->ToGroupedRow(*date_groups_, row);
+        if (grouped < 0 || static_cast<size_t>(row) >= count_) return {};
+        rect.bottom = std::min(rect.bottom, GroupContentRect(GroupForRow(grouped)).bottom);
+        rect.top = std::min(rect.top, rect.bottom);
+    }
+    return rect;
 }
 
 bool ViewLayout::IsStripedRow(int index) const noexcept {
     if (index < 0 || static_cast<size_t>(index) >= count_) return false;
     int local = index;
-    if (date_groups_) {
+    if (positions_) {
+        const int grouped = paint_groups_ ? index : positions_->ToGroupedRow(*date_groups_, index);
+        local = grouped - (*date_groups_)[GroupForRow(grouped)].first;
+    } else if (date_groups_) {
         const auto end = std::upper_bound(date_groups_->begin(), date_groups_->end(), index,
             [](int value, const DateGroup& group) { return value < group.first; });
         if (end != date_groups_->begin()) local -= std::prev(end)->first;
@@ -197,11 +292,11 @@ int ViewLayout::HitTest(float x, float y) const noexcept {
         int lo = 0, hi = static_cast<int>(count_);
         while (lo < hi) {
             const int mid = lo + (hi - lo) / 2;
-            if (ItemRect(mid).bottom <= y) lo = mid + 1;
+            if (ClippedItemRect(mid).bottom <= y) lo = mid + 1;
             else hi = mid;
         }
         if (lo >= static_cast<int>(count_)) return -1;
-        const auto cell = ItemRect(lo);
+        const auto cell = ClippedItemRect(lo);
         return y >= cell.top && y < cell.bottom ? lo : -1;
     }
     const int row = std::max(0, static_cast<int>(local_y / metrics_.cell_height));
@@ -231,7 +326,7 @@ std::pair<int, int> ViewLayout::VisibleRange() const noexcept {
             int lo = 0, hi = static_cast<int>(count_);
             while (lo < hi) {
                 const int mid = lo + (hi - lo) / 2;
-                if (ItemRect(mid).bottom < y) lo = mid + 1;
+                if (ClippedItemRect(mid).bottom < y) lo = mid + 1;
                 else hi = mid;
             }
             return lo;

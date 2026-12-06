@@ -107,9 +107,9 @@ bool TakeoverActive(const std::shared_ptr<SystemIntegration::Shared>& shared, ui
         : shared->takeover.IsRequestActive(token);
 }
 void AcknowledgeTakeover(const std::shared_ptr<SystemIntegration::Shared>& shared,
-                         uint64_t token, bool delivered) {
+                         uint64_t token, bool delivered, HWND destination = nullptr) {
     if (shared->test_takeover.acknowledge) shared->test_takeover.acknowledge(token, delivered);
-    else shared->takeover.Acknowledge(token, delivered);
+    else shared->takeover.Acknowledge(token, delivered, destination);
 }
 DefaultManagerOptions Options(const AppPrefs& prefs) {
     return {prefs.open_folders_in_pulse, prefs.take_over_win_e, prefs.take_over_this_pc};
@@ -518,7 +518,7 @@ bool SystemIntegration::Tick(AppState& s) {
         if (finished) {
             if (it->token) {
                 RemovePendingTakeover(shared_, it->token);
-                AcknowledgeTakeover(shared_, it->token, delivered);
+                AcknowledgeTakeover(shared_, it->token, delivered, delivered ? located.window->hwnd : nullptr);
             }
             it = ui_->selections.erase(it);
         } else ++it;

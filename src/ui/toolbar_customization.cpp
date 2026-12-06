@@ -8,6 +8,7 @@
 #include "edit_frame_scheduler.h"
 #include "smooth_scroll.h"
 #include "toolbar_icons.h"
+#include "shell_icons.h"
 #include "../common/windows_compat.h"
 #include <windowsx.h>
 #include <algorithm>
@@ -34,6 +35,11 @@ bool ToolbarCustomizationModel::Add(int command) {
     order_.push_back(command);
     return true;
 }
+bool ToolbarCustomizationModel::AddProgram(int command) {
+    if (command <= 0 || order_.size() >= 64 || Contains(command)) return false;
+    if (std::ranges::find(allowed_, command) == allowed_.end()) allowed_.push_back(command);
+    return Add(command);
+}
 bool ToolbarCustomizationModel::Remove(int command) {
     return std::erase(order_, command) != 0;
 }
@@ -48,7 +54,7 @@ void ToolbarCustomizationModel::Reset() { order_ = defaults_; }
 
 namespace {
 constexpr int kAvailable = 100, kCurrent = 101, kAdd = 102, kRemove = 103,
-    kUp = 104, kDown = 105, kRestore = 106, kClose = 107;
+    kUp = 104, kDown = 105, kRestore = 106, kClose = 107, kAddProgram = 108;
 constexpr UINT_PTR kDragTimer = 1;
 constexpr UINT_PTR kFrameTimer = 2;
 struct AvailableRow { const ToolbarCustomizationAction* action = nullptr; std::wstring category; };
@@ -60,13 +66,15 @@ public:
     explicit ToolbarWindow(const ToolbarCustomizationSpec& spec) : spec_(spec), model_(spec) {
         std::vector<std::wstring> categories;
         for (const auto& action : spec_.actions)
-            if (std::find(categories.begin(), categories.end(), action.category) == categories.end())
+            if (action.icon_path.empty() && std::ranges::find(categories, action.category) == categories.end())
                 categories.push_back(action.category);
         for (const auto& category : categories) {
             if (!category.empty()) rows_.push_back({nullptr, category});
-            for (const auto& action : spec_.actions) if (action.category == category) rows_.push_back({&action, {}});
+            for (const auto& action : spec_.actions)
+                if (action.icon_path.empty() && action.category == category) rows_.push_back({&action, {}});
         }
-        if (!spec_.actions.empty()) available_selection_ = spec_.actions.front().command;
+        const auto first = std::ranges::find_if(rows_, [](const auto& row) { return row.action != nullptr; });
+        if (first != rows_.end()) available_selection_ = first->action->command;
         if (!model_.Order().empty()) current_selection_ = model_.Order().front();
     }
     ~ToolbarWindow() { if (IsWindow(hwnd_)) DestroyWindow(hwnd_); }
@@ -107,9 +115,11 @@ private:
     float Height() const { return static_cast<float>(compositor_.Height()); }
     float FooterTop() const { return Height()-dialog_style::kFooterHeight*scale_; }
     const ToolbarCustomizationAction* Action(int command) const {
-        const auto found = std::find_if(spec_.actions.begin(), spec_.actions.end(),
-            [=](const auto& action) { return action.command == command; });
-        return found == spec_.actions.end() ? nullptr : &*found;
+        const auto matches = [=](const auto& action) { return action.command == command; };
+        const auto saved = std::ranges::find_if(spec_.actions, matches);
+        if (saved != spec_.actions.end()) return &*saved;
+        const auto added = std::ranges::find_if(added_programs_, matches);
+        return added == added_programs_.end() ? nullptr : &*added;
     }
     D2D1_RECT_F RowRect(bool current, size_t index) const {
         const auto bounds = current ? current_ : available_;
@@ -204,6 +214,11 @@ private:
         if (!compositor_.Dc()) return;
         LayoutDialogActions(painter_, scale_, Width(), Height()-16*scale_, spec_.save_text, spec_.cancel_text, primary_, cancel_);
         const float margin = 20*scale_, gap = 12*scale_;
+        if (spec_.browse_program) {
+            const float width = painter_.MeasureButtonWidth(spec_.add_program_text);
+            add_program_ = {margin, primary_.top,
+                std::max(margin, std::min(margin+width, cancel_.left-gap)), primary_.bottom};
+        }
         const float center = std::max({88*scale_, painter_.MeasureButtonWidth(spec_.add_text), painter_.MeasureButtonWidth(spec_.remove_text)});
         const float column = std::max(24*scale_, (Width()-2*margin-2*gap-center)*0.5f);
         const float top = 96*scale_, bottom = std::max(top, FooterTop()-56*scale_);
@@ -224,6 +239,7 @@ private:
     }
     bool Enabled(int id) const {
         if (id == kAdd) return Action(available_selection_) && !model_.Contains(available_selection_) && model_.Order().size() < 64;
+        if (id == kAddProgram) return spec_.browse_program && model_.Order().size() < 64;
         if (id == kRemove) return model_.Contains(current_selection_);
         const auto found = std::find(model_.Order().begin(), model_.Order().end(), current_selection_);
         if (id == kUp) return found != model_.Order().end() && found != model_.Order().begin();
@@ -263,7 +279,17 @@ private:
         StopScroll();
         if (id == IDOK) { Complete(true); return; }
         if (id == IDCANCEL || id == kClose) { Complete(false); return; }
-        if (id == kAdd && model_.Add(available_selection_)) {
+        if (id == kAddProgram) {
+            auto program = spec_.browse_program(hwnd_);
+            if (!hwnd_ || !program || program->icon_path.empty()) return;
+            const int command = program->command;
+            if (model_.AddProgram(command) && !Action(command))
+                added_programs_.push_back(std::move(*program));
+            if (model_.Contains(command)) {
+                current_selection_ = command;
+                EnsureSelectionVisible(true);
+            }
+        } else if (id == kAdd && model_.Add(available_selection_)) {
             current_selection_ = available_selection_; EnsureSelectionVisible(true);
         } else if (id == kRemove) {
             const auto found = std::find(model_.Order().begin(), model_.Order().end(), current_selection_);
@@ -289,7 +315,8 @@ private:
     int Hit(float x, float y) const {
         const std::pair<int, D2D1_RECT_F> bounds[] = {{kClose, DialogCloseRect(Width(), scale_)},
             {IDOK, primary_}, {IDCANCEL, cancel_}, {kAdd, add_}, {kRemove, remove_},
-            {kUp, up_}, {kDown, down_}, {kRestore, restore_}, {kAvailable, available_}, {kCurrent, current_}};
+            {kUp, up_}, {kDown, down_}, {kRestore, restore_}, {kAddProgram, add_program_},
+            {kAvailable, available_}, {kCurrent, current_}};
         for (const auto& item : bounds) if (ContainsRect(item.second, x, y)) return item.first;
         return 0;
     }
@@ -319,6 +346,7 @@ private:
         targets.push_back({kCurrent}); targets.push_back({kRestore});
         if (Enabled(kUp)) targets.push_back({kUp});
         if (Enabled(kDown)) targets.push_back({kDown});
+        if (Enabled(kAddProgram)) targets.push_back({kAddProgram});
         targets.push_back({IDCANCEL}); targets.push_back({IDOK});
         MoveDialogFocus(hwnd_, focus_, targets, backwards);
     }
@@ -399,6 +427,9 @@ private:
             const auto color = high_contrast && (row.state.selected || row.state.hovered)
                 ? theme.text_selected : theme.text;
             const auto icon_bounds = D2D1::RectF(bounds.left+10*scale_,bounds.top,bounds.left+30*scale_,bounds.bottom);
+            if (!action->icon_path.empty() && !high_contrast &&
+                icon_cache_.Draw(dc, toolbar_icons::CenteredIconRect(icon_bounds, 16.0f*scale_),
+                    action->icon_path, action->icon_path, false, FILE_ATTRIBUTE_NORMAL)) continue;
             if (!icon_brush_.get()) dc->CreateSolidColorBrush(theme.text, &icon_brush_);
             if (!icon_stroke_.get()) command_icons::CreateStrokeStyle(dc, &icon_stroke_);
             if (icon_brush_.get()) {
@@ -423,6 +454,8 @@ private:
             compositor_.RecreateTextFormats(scale_); painter_.SetCompositor(&compositor_); painter_.SetScale(scale_); Layout();
         }
         if (!compositor_.Dc()) return false;
+        icon_cache_.SetDeviceContext(compositor_.Dc());
+        icon_cache_.SetScale(scale_);
         const bool high_contrast = IsHighContrast();
         const auto theme = high_contrast ? MakeHighContrastTheme() : MakeTheme(dark_, accent_);
         frame_now_ = AnimationTimeMs();
@@ -438,6 +471,8 @@ private:
         painter_.DrawButton({up_, spec_.up_text, {}, fluent::ButtonKind::Standard, State(kUp)});
         painter_.DrawButton({down_, spec_.down_text, {}, fluent::ButtonKind::Standard, State(kDown)});
         painter_.DrawButton({restore_, spec_.restore_text, {}, fluent::ButtonKind::Transparent, State(kRestore)});
+        if (spec_.browse_program)
+            painter_.DrawButton({add_program_, spec_.add_program_text, {}, fluent::ButtonKind::Standard, State(kAddProgram)});
         painter_.DrawButton({cancel_, spec_.cancel_text, {}, fluent::ButtonKind::Standard, State(IDCANCEL)});
         painter_.DrawButton({primary_, spec_.save_text, {}, fluent::ButtonKind::Primary, State(IDOK)});
         snap_motion_ = false;
@@ -467,6 +502,7 @@ private:
         switch (message) {
         case WM_CREATE:
             if (!compositor_.Init(hwnd_)) return -1;
+            icon_cache_.SetNotifyWindow(hwnd_);
             compositor_.RecreateTextFormats(scale_); painter_.SetCompositor(&compositor_); painter_.SetScale(scale_);
             backdrop_ = ApplyBackdrop(hwnd_, dark_); Layout(); RefreshMotion(); return 0;
         case WM_NCCALCSIZE: return 0;
@@ -609,6 +645,7 @@ private:
                 auto& info = *reinterpret_cast<ToolbarCustomizationInspection*>(lparam);
                 info = {}; info.scale = scale_; info.available = available_; info.current = current_;
                 info.add = add_; info.remove = remove_; info.up = up_; info.down = down_; info.restore = restore_;
+                info.add_program = add_program_;
                 info.primary = primary_; info.cancel = cancel_; info.close = DialogCloseRect(Width(), scale_);
                 info.focus = focus_; info.available_selection = available_selection_; info.current_selection = current_selection_;
                 info.dragging_command = dragging_ ? drag_command_ : 0; info.add_enabled = Enabled(kAdd); info.remove_enabled = Enabled(kRemove);
@@ -649,6 +686,7 @@ private:
             return lparam && Render(false) && compositor_.SaveSnapshot(reinterpret_cast<const wchar_t*>(lparam));
         case WM_ERASEBKGND: return 1;
         case WM_DESTROY:
+            icon_cache_.SetNotifyWindow(nullptr);
             done_ = true; StopMotion(); KillTimer(hwnd_, kDragTimer); compositor_.Shutdown();
             // A sent close can run inside GetMessage after the last animation callback is cancelled.
             PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
@@ -665,9 +703,11 @@ private:
     ToolbarCustomizationModel model_;
     ToolbarCustomizationResult result_;
     std::vector<AvailableRow> rows_;
+    std::vector<ToolbarCustomizationAction> added_programs_;
     HWND hwnd_ = nullptr, modal_owner_ = nullptr;
     Compositor compositor_;
     fluent::Painter painter_;
+    ShellIconCache icon_cache_;
     ComPtr<ID2D1SolidColorBrush> icon_brush_;
     ComPtr<ID2D1StrokeStyle> icon_stroke_;
     SmoothScroll available_motion_, current_motion_;
@@ -676,7 +716,7 @@ private:
     std::unordered_map<int, RowMotion> available_row_motion_, current_row_motion_;
     uint64_t frame_now_ = 0;
     D2D1_COLOR_F accent_{};
-    D2D1_RECT_F available_{}, current_{}, add_{}, remove_{}, up_{}, down_{}, restore_{}, primary_{}, cancel_{};
+    D2D1_RECT_F available_{}, current_{}, add_{}, remove_{}, up_{}, down_{}, restore_{}, primary_{}, cancel_{}, add_program_{};
     float scale_ = 1.0f, available_scroll_ = 0, current_scroll_ = 0;
     float pointer_x_ = 0.0f, pointer_y_ = 0.0f, scrollbar_grab_ = 0.0f;
     bool dark_ = false, backdrop_ = false, done_ = false, dragging_ = false, motion_enabled_ = true;

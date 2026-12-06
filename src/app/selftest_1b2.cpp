@@ -55,6 +55,7 @@
 #include "../fs/fs_snapshot.h"
 #include "../fs/fs_watch.h"
 #include "../fs/fs_net_cache.h"
+#include "../bench/git_status_cases.h"
 #include "../ui/fluent_menu.h"
 #include "../ui/advanced_search_dialog.h"
 #include "../ui/typography.h"
@@ -2015,10 +2016,10 @@ void TestMenuModel() {
     options.view_mode = ui::ViewMode::LargeIcons;
     options.sort_column = ui::SortColumn::Size;
     options.sort_direction = ui::SortDirection::Desc;
-    options.details_panel = true;
     AppendBackgroundViewCommands(bg, options);
-    Check(bg[0].children.size() == 9 && bg[0].children[1].radio &&
-          bg[0].children.back().checked, L"menu: background reflects view and details pane");
+    Check(bg[0].children.size() == 2 && bg[0].children[0].selected_choice == 3 &&
+          bg[0].children[1].choices.size() == 4 && bg[0].children[1].selected_choice == 2,
+          L"menu: background reflects the active grid and its slider value");
     const auto& sort = bg[1].children;
     Check(sort.size() == 9 && sort[3].command == CmdSortSize && sort[3].radio &&
           !sort[4].radio && sort[5].radio && sort[5].separator_after &&
@@ -4804,12 +4805,9 @@ void TestViewLayouts() {
     Check(list.MaxScrollX() > 0 && list.MaxScrollY() == 0,
           L"view: list is column-major with horizontal scrolling");
     auto menu = BuildViewMenu(ui::ViewMode::Details);
-    Check(menu.size() == 9 && menu[5].radio && !menu[0].radio &&
-          menu[8].command == CmdDetailsPanel,
-          L"view: menu has eight view choices plus details panel");
-    Check(menu[0].glyph_scale > menu[1].glyph_scale &&
-          menu[1].glyph_scale > menu[2].glyph_scale,
-          L"view: icon menu communicates extra-large, large, and medium scale");
+    Check(menu.size() == 2 && menu[0].choices.size() == 5 && menu[0].selected_choice == 0 && !menu[1].enabled &&
+          !menu[0].choices[0].glyph.empty() && menu[0].choices[2].glyph != menu[0].choices[3].glyph,
+          L"view: picker highlights the layout tile and keeps its icon");
 
     ui::MainRenderer columns;
     columns.SetScale(1.0f);
@@ -6173,6 +6171,12 @@ int RunSelfTest1B2() {
     g_skip_visual = GetEnvironmentVariableW(L"PULSE_SELFTEST_NO_SCREENSHOTS", skip_visual, ARRAYSIZE(skip_visual)) > 0;
     if (g_skip_visual) LogLine(L"[SKIP] Screenshot capture disabled\n");
     wchar_t test_case[64]{};
+    if (GetEnvironmentVariableW(L"PULSE_SELFTEST_CASE", test_case, ARRAYSIZE(test_case)) &&
+        wcscmp(test_case, L"git-status") == 0) {
+        bench::CheckGitStatusParsing(Check);
+        if (g_log) { fclose(g_log); g_log = nullptr; }
+        return g_fail ? 1 : 0;
+    }
     if (GetEnvironmentVariableW(L"PULSE_SELFTEST_CASE", test_case, ARRAYSIZE(test_case)) &&
         wcscmp(test_case, L"audit-test-contracts") == 0) {
         TestMenuModel();

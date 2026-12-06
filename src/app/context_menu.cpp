@@ -92,6 +92,7 @@ void OrganizeItemMenu(std::vector<ui::FluentMenuItem>& items) {
         case CmdPinWorkspace: return 41;
         case CmdPinNetwork: return 42;
         case CmdTags: return item.quick_swatches.empty() ? 44 : 43;
+        case CmdEjectDrive: return 59;
         case CmdProperties: return 60;
         default: return 50;
         }
@@ -150,6 +151,12 @@ void RestrictDriveItemMenu(std::vector<ui::FluentMenuItem>& items, bool single_d
         std::erase_if(item.quick_swatches, [&](const auto& swatch) { return blocked(swatch.command); });
         return blocked(item.command) || (had_swatches && item.quick_swatches.empty() && item.text.empty());
     });
+}
+
+void AppendEjectDriveCommand(std::vector<ui::FluentMenuItem>& items, bool optical_drive) {
+    if (optical_drive)
+        items.push_back(Item(CmdEjectDrive, l10n::Get(l10n::StringId::EjectDrive).c_str(),
+                             ui::command_icons::kEjectGlyph));
 }
 
 std::wstring TerminalMenuPath(const Tab& tab, bool background) {
@@ -295,7 +302,7 @@ std::vector<ui::FluentMenuItem> BuildHomeBackgroundMenu() {
     return {Item(CmdRefresh, l10n::Get(l10n::StringId::Refresh).c_str(), L"\xE72C", L"F5")};
 }
 
-std::vector<ui::FluentMenuItem> BuildBreadcrumbMenu(bool filesystem, bool drive) {
+std::vector<ui::FluentMenuItem> BuildBreadcrumbMenu(bool filesystem, bool drive, bool optical_drive) {
     std::vector<ui::FluentMenuItem> items;
     items.push_back(Item(CmdOpenInNewTab, l10n::Get(l10n::StringId::OpenNewTab).c_str(), kGlyphOpenInNewTab));
     items.push_back(Item(CmdOpen, l10n::Get(l10n::StringId::Open).c_str(), kGlyphOpen));
@@ -307,6 +314,7 @@ std::vector<ui::FluentMenuItem> BuildBreadcrumbMenu(bool filesystem, bool drive)
             items.back().separator_after = true;
         }
         items.push_back(Item(CmdOpenTerminal, l10n::Get(l10n::StringId::OpenTerminalHere).c_str(), kGlyphTerminal));
+        AppendEjectDriveCommand(items, drive && optical_drive);
         items.push_back(Item(CmdProperties, l10n::Get(l10n::StringId::Properties).c_str(), kGlyphProperties));
     }
     return items;
@@ -315,6 +323,12 @@ std::vector<ui::FluentMenuItem> BuildBreadcrumbMenu(bool filesystem, bool drive)
 std::vector<ui::FluentMenuItem> BuildSortMenu(const BackgroundViewOptions& options) {
     auto items = ui::BuildFileSortChoices(options.sort_column, options.sort_direction, CmdSortName,
                                           options.can_sort, options.show_path, options.indexed_search);
+    if (options.flat_view.value_or(false)) {
+        for (auto& item : items) {
+            if (item.command == CmdSortPath) item.text = l10n::Get(l10n::StringId::AdvSearchLocation);
+        }
+        return items;
+    }
     items.back().separator_after = true;
     struct FolderSortRow { int command; int value; l10n::StringId label; };
     constexpr FolderSortRow folder_rows[] = {
@@ -334,12 +348,12 @@ std::vector<ui::FluentMenuItem> BuildSortMenu(const BackgroundViewOptions& optio
 void AppendBackgroundViewCommands(std::vector<ui::FluentMenuItem>& items,
                                   const BackgroundViewOptions& options) {
     auto view = Item(CmdNone, l10n::Get(l10n::StringId::View).c_str(), L"\xE8A9");
-    view.children = BuildViewMenu(options.view_mode, options.details_panel);
+    view.children = BuildViewMenu(options.view_mode, options.flat_view);
     auto sort = Item(CmdNone, l10n::Get(l10n::StringId::SortBy).c_str(), L"\xE8CB", nullptr, options.can_sort);
     sort.children = BuildSortMenu(options);
     auto group = Item(CmdNone, l10n::Get(l10n::StringId::GroupBy).c_str(), L"\xF168", nullptr, options.can_sort);
     group.children = BuildGroupingMenu(options.group_mode, options.group_direction, options.can_sort,
-        options.file_groups_collapsed);
+        options.file_groups);
     auto refresh = Item(CmdRefresh, l10n::Get(l10n::StringId::Refresh).c_str(), L"\xE72C", L"F5");
     refresh.separator_after = true;
     items.insert(items.begin(), { std::move(view), std::move(sort), std::move(group), std::move(refresh) });
@@ -400,24 +414,38 @@ std::vector<ui::FluentMenuItem> BuildSplitMenu(int current_preset, const Command
 
 std::vector<ui::FluentMenuItem> BuildGroupingMenu(ui::GroupMode mode,
                                                 ui::SortDirection direction, bool enabled,
-                                                std::optional<bool> collapsed) {
+                                                std::optional<FileGroupsMenuState> state) {
     auto items = ui::BuildFileGroupingChoices(mode, direction, CmdGroupAuto, CmdGroupAscending, CmdGroupDescending, enabled);
-    if (collapsed) {
+    if (state) {
         items.back().separator_after = true;
         items.push_back(Item(CmdExpandFileGroups, l10n::Get(l10n::StringId::FileGroupsExpandAll).c_str(),
-            L"\xE70D", nullptr, enabled && *collapsed));
+            L"\xE70D", nullptr, enabled && *state != FileGroupsMenuState::Expanded));
         items.push_back(Item(CmdCollapseFileGroups, l10n::Get(l10n::StringId::FileGroupsCollapseAll).c_str(),
-            L"\xE70E", nullptr, enabled && !*collapsed));
+            L"\xE70E", nullptr, enabled && *state != FileGroupsMenuState::Collapsed));
     }
     return items;
 }
 
-std::vector<ui::FluentMenuItem> BuildViewMenu(ui::ViewMode current_mode, bool details_panel) {
+std::vector<ui::FluentMenuItem> BuildViewMenu(ui::ViewMode current_mode,
+                                            std::optional<bool> flat_view,
+                                            std::optional<bool> terminal_panel) {
     auto items = ui::BuildFileViewChoices(current_mode, CmdViewBase);
-    items.back().separator_after = true;
-    auto panel = Item(CmdDetailsPanel, l10n::Get(l10n::StringId::DetailsPane).c_str(), L"\xE700");
-    panel.checked = details_panel;
-    items.push_back(std::move(panel));
+    if (flat_view || terminal_panel) items.back().separator_after = true;
+    if (flat_view) {
+        auto item = Item(CmdFlatView, l10n::Get(l10n::StringId::FlatView).c_str(), L"");
+        item.checked = *flat_view;
+        item.toggle = true;
+        item.live_update = true;
+        items.push_back(std::move(item));
+    }
+    if (terminal_panel) {
+        auto item = BuildCommandMenuItem(CmdTerminalPanel, {.terminal_panel_open = *terminal_panel});
+        if (!item.shortcut.empty()) item.tooltip = item.text + L"  " + item.shortcut;
+        item.shortcut.clear();
+        item.glyph.clear();
+        item.live_update = true;
+        items.push_back(std::move(item));
+    }
     return items;
 }
 

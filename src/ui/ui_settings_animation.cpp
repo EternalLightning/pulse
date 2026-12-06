@@ -11,7 +11,8 @@ namespace pulse::ui {
 float MainRenderer::DisclosureProgress(const std::wstring& key, bool expanded) {
     auto& track = hover_tracks_[key];
     track.frame = settings_switch_frame_;
-    track.animation.Tick(expanded, settings_switch_now_, motion_enabled_ && !IsHighContrast(), 180.0f);
+    track.animation.Tick(expanded, settings_switch_now_, motion_enabled_ && !IsHighContrast(),
+                         BinaryTransition::kDisclosureMs);
     surface_animating_ |= track.animation.Pending();
     return track.animation.value;
 }

@@ -307,7 +307,7 @@ ArchiveResult ParseArchiveListingForTest(const std::wstring& output, DWORD exit_
 bool IsArchivePath(const std::wstring& path) {
     std::wstring extension = fs::path(path).extension().wstring();
     std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
-    return extension == L".zip" || extension == L".7z" || extension == L".rar" ||
+    return extension == L".zip" || extension == L".7z" || extension == L".rar" || extension == L".001" ||
         extension == L".tar" || extension == L".tgz" || extension == L".gz" ||
         extension == L".bz2" || extension == L".xz" || extension == L".cab" ||
         extension == L".tbz2" || extension == L".txz" || extension == L".zst";

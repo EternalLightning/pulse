@@ -124,6 +124,53 @@ int RunSidebarStarredUiTest() {
                 (dark ? L"-dark.png" : L"-light.png");
             Check(s.compositor.SaveSnapshot((output / (L"visible-" + suffix)).c_str()),
                 "capture actual sidebar typography at each theme and DPI");
+            if (scale == 1.0f && !dark) {
+                const auto disclosure = ui::SidebarExpandRect(star_bounds, scale);
+                const auto click = [&] {
+                    s.hitTestVmValid = false;
+                    HandleLButtonDown(&s, s.hwnd, WM_LBUTTONDOWN, MK_LBUTTON,
+                        MAKELPARAM(static_cast<int>((disclosure.left + disclosure.right) / 2),
+                                   static_cast<int>((disclosure.top + disclosure.bottom) / 2)));
+                };
+                const auto group = static_cast<size_t>(star->group);
+                const auto duration = static_cast<uint64_t>(ui::BinaryTransition::kDisclosureMs);
+                if (s.renderer.MotionEnabled() && !ui::IsHighContrast()) {
+                    click();
+                    BuildVm(s, false);
+                    s.sidebarStarredAnimation.started -= duration / 2;
+                    const auto collapsing = BuildVm(s, false);
+                    const auto& items = collapsing.sidebar[group].items;
+                    Check(!s.starredExpanded && items.size() == 2 && items[1].exiting &&
+                        items[1].presence > 0.0f && items[1].presence < 1.0f &&
+                        items[0].disclosure_progress == items[1].presence,
+                        "starred fold keeps the root chevron and exiting child on the same progress");
+                    const auto folding_slots = slots(collapsing);
+                    const auto child = std::find_if(folding_slots.begin(), folding_slots.end(), [&](const auto& slot) {
+                        return slot.group == star->group && slot.item == 1;
+                    });
+                    const auto hit = child == folding_slots.end() ? ui::HitTestResult{} : s.renderer.HitTest(
+                        collapsing, D2D1::RectF(0, 0, 960, 800), child->rc.left + 8, child->rc.top + 1);
+                    Check(child != folding_slots.end() && hit.path != L"C:\\fixture\\project",
+                        "an exiting starred child cannot be clicked through its visible pixels");
+                    click();
+                    const auto reversing = BuildVm(s, false);
+                    Check(s.starredExpanded && s.sidebarStarredAnimation.Pending() &&
+                        reversing.sidebar[group].items.size() == 2 && !reversing.sidebar[group].items[1].exiting,
+                        "quickly reopening reverses the fold and restores child hit eligibility");
+                    s.sidebarStarredAnimation.started -= duration;
+                    const auto expanded = BuildVm(s, false);
+                    Check(!s.sidebarStarredAnimation.Pending() && expanded.sidebar[group].items.size() == 2 &&
+                        expanded.sidebar[group].items[1].presence == 1.0f, "reopened starred section settles at full height");
+                }
+                s.shot_high_contrast = true;
+                click();
+                const auto collapsed = BuildVm(s, false);
+                Check(!s.sidebarStarredAnimation.Pending() && collapsed.sidebar[group].items.size() == 1,
+                    "high contrast folds starred children immediately and schedules no motion");
+                click();
+                BuildVm(s, false);
+                s.shot_high_contrast = false;
+            }
             // Alternate text and disclosure targets: both must open the section menu.
             const float x = dark ? star_bounds.right - 14 * scale : star_bounds.left + 50 * scale;
             RightClick(s, x, (star_bounds.top + star_bounds.bottom) * 0.5f, 0);

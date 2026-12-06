@@ -583,22 +583,26 @@ int wmain(int argc, wchar_t** argv) {
         pulse::ui::FluentMenuItem location;
         location.command = CmdOpenShortcutLocation;
         location.text = L"Open file location";
-        ShellMenuEntry native, localized, vendor;
+        ShellMenuEntry native, localized, registered, vendor;
         native.command = CmdShellComBase + 1;
         native.verb = L"opencontaining";
         native.text = location.text;
         localized.command = CmdShellComBase + 2;
         localized.text = L"打开文件所在的位置(&I)";
-        vendor.command = CmdShellComBase + 3;
-        vendor.text = L"Open source location in editor";
+        registered.command = CmdShellComBase + 3;
+        registered.clsid = L"{37EA3A21-7493-4208-A011-7F9EA79CE9F5}";
+        registered.text = L"Dateispeicherort öffnen";
+        vendor.command = CmdShellComBase + 4;
+        vendor.verb = L"vendor.openlocation";
+        vendor.text = location.text;
         std::vector<pulse::ui::FluentMenuItem> display{location};
-        AppendShellSection(display, {native, localized, vendor});
+        AppendShellSection(display, {native, localized, registered, vendor});
         const bool replaced = Report("resolved shortcut location keeps one Pulse command and unrelated shell commands",
             display.size() == 2 && display.front().command == CmdOpenShortcutLocation && display.back().command == vendor.command);
         display.clear();
-        AppendShellSection(display, {native});
+        AppendShellSection(display, {registered});
         const bool fallback = Report("shell location remains available when Pulse has no resolved shortcut target",
-            display.size() == 1 && display.front().command == native.command);
+            display.size() == 1 && display.front().command == registered.command);
         return replaced && fallback ? 0 : 1;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--context-menu-quick-access") {

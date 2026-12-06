@@ -130,6 +130,20 @@ int wmain() {
             std::string(33u * 1024 * 1024, 'x') + "</w:ignored></w:hdr>"}
     }, {}, {}, false);
 
+    const auto prefix = directory / L"prefix.docx";
+    const std::string first_run = "<w:p><w:r><w:t>" + std::string(15000, 'p') + "</w:t></w:r></w:p>";
+    const std::string tail = "<w:ignored>" + std::string(2u * 1024u * 1024u, 'x') + "</w:ignored>";
+    const HRESULT created_prefix = Package(prefix, {{L"/word/document.xml", kWord, Word(first_run + tail)}});
+    std::wstring prefix_output;
+    pulse::index::DocumentReadMetrics prefix_metrics;
+    const HRESULT prefix_hr = SUCCEEDED(created_prefix)
+        ? pulse::index::ExtractOfficeOpenXml(prefix.native(), prefix_output, {}, false, &prefix_metrics, 12000)
+        : created_prefix;
+    const bool prefix_pass = SUCCEEDED(prefix_hr) && prefix_output == std::wstring(12001, L'p') &&
+        prefix_metrics.stream_bytes < tail.size();
+    std::cout << (prefix_pass ? "[PASS] " : "[FAIL] ") << "preview prefix stops before the unused XML tail\n";
+    if (!prefix_pass) ++failed;
+
     const auto compound = directory / L"encrypted.docx";
     HANDLE compound_file = CreateFileW(compound.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     const BYTE compound_header[] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};

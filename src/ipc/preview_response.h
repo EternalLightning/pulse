@@ -19,10 +19,13 @@ inline bool ValidatePreviewResponse(const PreviewRequest& request, const Preview
         response.generation != request.generation || response.status < 0 || response.status > 2 ||
         response.mapping_chars > 512 || response.text_chars > 32768 || response.error_chars > 512 ||
         response.property_count > kPreviewMaxPropertyCount || (response.flags & ~kPreviewFlagTruncated) ||
-        !response.frame_count || response.frame_delay_ms > 2000 || response.bytes_read > 32768 ||
+        !response.frame_count || response.frame_delay_ms > 2000 ||
         (response.source_width == 0) != (response.source_height == 0)) return false;
     const bool bitmap = response.kind == PreviewContentKind::Bitmap;
     const bool text = response.kind == PreviewContentKind::Text || response.kind == PreviewContentKind::Hex;
+    // Document text previews can read more than 32 KiB of XML. Only text_chars sizes the payload.
+    if (response.bytes_read > 32768 && (request.kind != PreviewRequestKind::Content ||
+        response.kind != PreviewContentKind::Text)) return false;
     if (!bitmap && !text && response.kind != PreviewContentKind::None &&
         response.kind != PreviewContentKind::Unsupported) return false;
     if (request.kind == PreviewRequestKind::Properties) {

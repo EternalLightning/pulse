@@ -103,6 +103,7 @@ struct ConflictItemInfo {
     bool destination_is_directory = false;
     size_t remaining = 0;
     bool link_confirmation = false;
+    bool rename = false;
     std::vector<ConflictRowInfo> rows; // ordinary conflicts only; worker-created immutable snapshot
     DestinationLinkImpact link_impact;
     std::function<bool()> still_valid; // status/token only; never filesystem work
@@ -326,6 +327,8 @@ public:
     // Open `file` with a specific application (open-with MRU entry).
     void OpenWithApp(const std::wstring& app_exe, const std::wstring& file);
 
+    void LaunchProgram(const std::wstring& path, const std::wstring& directory);
+
     // Expand a registry command template (%1/%L) and launch it on the open thread.
     void ExecuteCommand(const std::wstring& command, const std::wstring& path);
 
@@ -478,6 +481,7 @@ private:
     void OnShellDone(uint32_t id, ShellCompletion result);
     bool WaitShellDone(uint32_t id, ShellCompletion& result);
     bool DispatchShellOperation(ipc::ShellOperationRequest request, ShellCompletion& result);
+    ConflictChoice WaitForRenameConflict(ConflictItemInfo info);
     void RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
         const FileIdentity* rename_identity = nullptr,
         const std::vector<FileIdentity>* continuation_identities = nullptr);

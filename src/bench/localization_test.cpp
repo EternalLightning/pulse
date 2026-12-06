@@ -22,6 +22,15 @@ bool Report(const char* name, bool passed) {
 int main(int argc, char** argv) {
     using namespace pulse::l10n;
     bool passed = true;
+    if (argc == 2 && std::string_view(argv[1]) == "--picker-selection-limit") {
+        Initialize(GetModuleHandleW(nullptr), L"zh-CN");
+        passed &= Report("picker selection limit in Chinese",
+            Get(StringId::PickerSelectionTooLarge) == L"选择的文件路径过长或过多，请减少所选文件。");
+        SetLanguage(L"en-US");
+        passed &= Report("picker selection limit in English",
+            Get(StringId::PickerSelectionTooLarge) == L"The selection is too large. Select fewer files.");
+        return passed ? 0 : 1;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--clear-filter") {
         for (const auto language : {L"zh-CN", L"en-US"}) {
             Initialize(GetModuleHandleW(nullptr), language);

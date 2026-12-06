@@ -50,22 +50,22 @@ void RevealPendingCreatedItem(AppState& s, app::Tab& tab) {
     if (tab.pending_created_name.empty() || tab.pending_generation != 0 || !tab.snapshot ||
         tab.snapshot_path != tab.current_path) return;
     const auto found = std::find_if(tab.snapshot->begin(), tab.snapshot->end(), [&](const auto& entry) {
-        return entry.name == tab.pending_created_name;
+        return tab.ListingKey(entry) == tab.pending_created_name;
     });
     if (found == tab.snapshot->end()) return;
     auto names = tab.pending_created_names;
-    if (names.empty()) names.push_back(found->name);
+    if (names.empty()) names.push_back(tab.ListingKey(*found));
     if (names.size() > 1) {
         std::unordered_set<std::wstring> remaining(names.begin(), names.end());
         std::vector<std::wstring> actual_names;
         for (const auto& entry : *tab.snapshot) {
-            if (remaining.erase(entry.name)) actual_names.push_back(entry.name);
+            if (remaining.erase(tab.ListingKey(entry))) actual_names.push_back(tab.ListingKey(entry));
         }
         if (!remaining.empty()) return;
         names = std::move(actual_names);
-    } else names.front() = found->name;
-    const std::wstring name = found->name;
-    tab.file_groups_collapsed = false;
+    } else names.front() = tab.ListingKey(*found);
+    const std::wstring name = tab.ListingKey(*found);
+    tab.file_groups.Reset();
     tab.RemapSelection(names, name);
     tab.pending_created_name.clear();
     tab.pending_created_names.clear();
@@ -86,8 +86,8 @@ void QueueCreatedItemReveal(AppState& s, const std::wstring& path) {
     ForEachPane(s, [&](app::Pane& pane) {
         auto* tab = pane.ActiveTab();
         if (!tab || _wcsicmp(tab->current_path.c_str(), parent.c_str()) != 0) return;
-        tab->pending_created_name = name;
-        tab->pending_created_names = {name};
+        tab->pending_created_name = tab->FlatView() ? fs::NormalizePath(path) : name;
+        tab->pending_created_names = {tab->pending_created_name};
         RevealPendingCreatedItem(s, *tab);
     });
 }
@@ -100,9 +100,10 @@ void QueueTransferredItemsReveal(AppState& s, const std::vector<std::wstring>& p
         std::vector<std::wstring> names;
         for (const auto& path : paths) {
             const auto parent = fs::ParentPath(path);
-            const std::wstring name = PathFindFileNameW(path.c_str());
-            if (!parent.empty() && !name.empty() &&
-                _wcsicmp(tab->current_path.c_str(), parent.c_str()) == 0 &&
+            const std::wstring name = tab->FlatView() ? fs::NormalizePath(path) : PathFindFileNameW(path.c_str());
+            const bool eligible = tab->FlatView() ? !pulse::path::RelativeDescendantPath(tab->current_path, name).empty()
+                : _wcsicmp(tab->current_path.c_str(), parent.c_str()) == 0;
+            if (!parent.empty() && !name.empty() && eligible &&
                 std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
         }
         if (names.empty()) return;
@@ -386,6 +387,7 @@ void ShowBatchRename(AppState& s) {
     s.ops.Submit(std::move(req));
 }
 void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
+    s.ui_schedule.operation_window_due = 0;
     UpdateOperationCenter(s);
     if (allow_conflict_dialog) PresentDeleteConfirmation(s);
     const auto pending_status = s.ops.Status();
@@ -393,6 +395,10 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
         EnsureOperationWindow(s);
     if (!s.operationWindow) return;
     const auto now = std::chrono::steady_clock::now();
+    const auto wake_at = [&](std::chrono::steady_clock::time_point deadline) {
+        s.ui_schedule.operation_window_due = GetTickCount64() + static_cast<uint64_t>(
+            std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
+    };
     const ops::OpStatus status = s.ops.Status();
     s.operationWindow->Update(status);
 
@@ -415,6 +421,22 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
         if (const auto conflict = s.ops.PendingConflict();
             conflict && conflict->token != s.conflictUiToken) {
             s.conflictUiToken = conflict->token;
+            if (conflict->rename) {
+                ForEachPane(s, [&](app::Pane& pane) {
+                    auto* tab = pane.ActiveTab();
+                    if (!tab) return;
+                    const auto source = tab->FlatView() ? fs::NormalizePath(conflict->source)
+                        : std::wstring(PathFindFileNameW(conflict->source.c_str()));
+                    const auto target = tab->FlatView() ? fs::NormalizePath(conflict->destination)
+                        : std::wstring(PathFindFileNameW(conflict->destination.c_str()));
+                    if (!tab->FlatView() && !path::EqualInsensitive(tab->current_path, fs::ParentPath(conflict->source)))
+                        return;
+                    // Only the confirmed result may redirect the current selection.
+                    if (std::erase_if(tab->held_renames, [&](const auto& hint) {
+                            return hint.old_name == source && hint.new_name == target;
+                        }) && tab->pending_selected_name == target) CaptureListingSelection(*tab);
+                });
+            }
             ui::ResolveFileConflict(s.hwnd, s.ops, *conflict, s.darkMode, s.accentColor);
         }
     }
@@ -433,11 +455,12 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
     if (status.active) {
         if (status.phase == ops::OpPhase::WaitingForConflict ||
             status.phase == ops::OpPhase::WaitingForDeleteConfirmation) return;
-        const bool show_now = status.type == ops::OpType::EmptyRecycle;
-        if (!s.operationAutoShown &&
-            (show_now || now - s.operationStartedAt >= std::chrono::milliseconds(2000))) {
-            s.operationWindow->Show(false);
-            s.operationAutoShown = true;
+        if (!s.operationAutoShown) {
+            const auto show_at = s.operationStartedAt + std::chrono::milliseconds(2000);
+            if (status.type == ops::OpType::EmptyRecycle || now >= show_at) {
+                s.operationWindow->Show(false);
+                s.operationAutoShown = true;
+            } else wake_at(show_at);
         }
         return;
     }
@@ -452,8 +475,9 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
         if (s.operationWindow->IsVisible()) {
             if (s.operationFinishedAt.time_since_epoch().count() == 0)
                 s.operationFinishedAt = now;
-            if (now - s.operationFinishedAt >= std::chrono::milliseconds(600))
-                s.operationWindow->Hide();
+            const auto hide_at = s.operationFinishedAt + std::chrono::milliseconds(600);
+            if (now >= hide_at) s.operationWindow->Hide();
+            else wake_at(hide_at);
         }
     } else if (status.phase == ops::OpPhase::Failed) {
         const bool simple = status.type == ops::OpType::CreateFolder

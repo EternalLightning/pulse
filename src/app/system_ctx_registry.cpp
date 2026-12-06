@@ -5,6 +5,7 @@
 
 #include "system_ctx_registry.h"
 #include "system_ctx_exchange.h"
+#include "../ipc/ctx_menu_util.h"
 
 #include <aclapi.h>
 #include <shellapi.h>
@@ -215,7 +216,7 @@ bool IsProtectedClsid(std::wstring_view clsid) {
     static const wchar_t* const kClsids[] = {
         L"{09799AFB-AD67-11d1-ABCD-00C04FC30936}",  // Open With
         L"{D969A300-E7FF-11d0-A93B-00A0C90F2719}",  // New
-        L"{37ea3a21-7493-4208-a011-7f9ea79ce9f5}",  // Open containing folder
+        ipc::kOpenContainingFolderClsid,
         L"{7BA4C740-9E81-11CF-99D3-00AA004AE837}",  // Send To
     };
     for (const auto* c : kClsids) if (IEquals(clsid, c)) return true;

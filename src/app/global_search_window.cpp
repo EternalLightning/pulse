@@ -4,16 +4,20 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "global_search_window.h"
+#include "global_search_result_order.h"
 #include "display_alias_search.h"
 #include "../index/live_filename_search.h"
 #include "resource.h"
 #include "../ui/empty_state_layout.h"
 #include "../ui/fluent_components.h"
+#include "../ui/fluent_menu.h"
 #include "../ui/typography.h"
 #include "../ui/svg_bitmap.h"
 #include "../ui/edit_host.h"
+#include "../ui/item_reflow_animation.h"
 #include "../ui/smooth_scroll.h"
 #include "../ui/animation_clock.h"
+#include "../ui/surface_transition.h"
 #include "../common/path_utils.h"
 #include <uxtheme.h>
 #include "../common/localization.h"
@@ -30,7 +34,8 @@
 #include <wincodec.h>
 #include <algorithm>
 #include <cmath>
-#include <cwctype>
+#include <optional>
+#include <string_view>
 
 #pragma comment(lib, "shcore.lib")
 
@@ -39,6 +44,9 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using l10n::StringId;
 using ui::typography::FontRole;
+using global_search::Group;
+using global_search::Row;
+using global_search::Sort;
 constexpr UINT kIndexStatus = WM_APP + 181, kIndexResult = WM_APP + 182, kContentResult = WM_APP + 183;
 constexpr UINT kNetworkResult = WM_APP + 184;
 constexpr UINT kDisplayAliasResult = WM_APP + 185;
@@ -46,16 +54,14 @@ constexpr UINT_PTR kDebounce = 1;
 constexpr UINT_PTR kConnectTimeout = 2;
 constexpr UINT_PTR kScopeTooltipTimer = 3;
 constexpr UINT_PTR kScrollTimer = 4;
+constexpr UINT_PTR kResultHoldTimer = 5;
+constexpr UINT kSearchDebounceMs = 180;
 constexpr uint64_t kSession = 0x50554c534547534full;
-constexpr float kHeader = 76, kTabs = 52, kFooter = 48, kRow = 88;
+constexpr float kHeader = 76, kResultsTop = 174, kFooter = 48, kRow = 88;
 constexpr float kEditCornerRadius = 4;
 constexpr float kEditLeft = 116, kEditRight = 72, kEditTextInset = 8;
 constexpr size_t kMaximumResults = 200;
 const std::wstring& Text(StringId id) { return l10n::Get(id); }
-std::wstring ParentPath(const std::wstring& path) {
-    const auto slash = path.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? path : path.substr(0, slash == 2 ? 3 : slash);
-}
 }
 
 struct GlobalSearchWindow::Impl {
@@ -67,13 +73,29 @@ struct GlobalSearchWindow::Impl {
     bool dark = true, content_mode = false, current_only = false, composing = false, busy = false, truncated = false, search_pinyin = true;
     float scale = 1, width = 780, height = 488;
     std::wstring current_folder, current_folder_tip, query, error;
-    struct Row { std::wstring name, path, snippet; bool directory = false; };
     std::vector<Row> rows;
-    enum class Focus { Edit, Name, Content, Everywhere, Current, Results };
+    std::vector<ui::DateGroup> groups;
+    struct PreviousResults {
+        std::vector<Row> rows;
+        std::vector<ui::DateGroup> groups;
+        std::wstring query;
+        float scroll_y;
+        uint64_t expires_at;
+    };
+    std::optional<PreviousResults> previous_results;
+    Sort sort = Sort::Relevance;
+    Group group = Group::None;
+    bool descending = false;
+    enum class Focus { Edit, Name, Content, Everywhere, Current, Sort, Group, Results, Count };
     Focus focus = Focus::Edit;
+    Focus order_hover = Focus::Edit, order_press = Focus::Edit, order_popup = Focus::Edit;
     int selected = 0;
     float scroll_y = 0;
     ui::SmoothScroll scroll_motion;
+    ui::EditFrameScheduler scroll_frames;
+    ui::ItemReflowAnimation result_reflow;
+    std::vector<ui::ItemReflowSlot> result_slots;
+    float reflow_scroll_origin = 0;
     int motion_override = -1; // Isolated fixture override; production follows Windows.
     uint32_t generation = 1;
     size_t total = 0;
@@ -100,6 +122,7 @@ struct GlobalSearchWindow::Impl {
     float empty_art_scale = 0;
     ui::Compositor compositor;
     ui::fluent::Painter painter;
+    ui::FluentMenu order_menu;
     ui::WindowMaterial material;
     ui::WindowEffect effect = ui::WindowEffect::None;
     std::wstring background_image;
@@ -133,13 +156,24 @@ struct GlobalSearchWindow::Impl {
     }
     D2D1_COLOR_F Color(UINT32 value) const { return D2D1::ColorF(value); }
     void Invalidate() { if (hwnd) InvalidateRect(hwnd, nullptr, FALSE); }
-    int PageSize() const { return std::max(1, static_cast<int>((height - kHeader - kTabs - kFooter) / kRow)); }
-    float ViewHeight() const { return std::max(1.0f, height - kFooter - 136); }
-    float MaxScroll() const { return std::max(0.0f, static_cast<float>(rows.size()) * kRow - ViewHeight()); }
+    ui::ViewLayout ResultLayout(size_t count, const std::vector<ui::DateGroup>& headers, float offset) const {
+        return {ui::ViewMode::Details, {0, kResultsTop, width, kResultsTop + ViewHeight()},
+            count, 0, offset, 1.0f, kRow, &headers};
+    }
+    ui::ViewLayout ResultLayout() const { return ResultLayout(rows.size(), groups, scroll_y); }
+    float ViewHeight() const { return std::max(1.0f, height - kFooter - kResultsTop); }
+    float MaxScroll() const { return ResultLayout().MaxScrollY(); }
     int ResultRowAt(float x, float y) const {
-        if (x < 0 || x >= width || y < 136 || y >= height - kFooter) return -1;
-        const int row = static_cast<int>((y - 136 + scroll_y) / kRow);
-        return row >= 0 && row < static_cast<int>(rows.size()) ? row : -1;
+        if (x < 0 || x >= width || y < kResultsTop || y >= height - kFooter) return -1;
+        if (result_reflow.Pending()) {
+            for (auto it = result_slots.rbegin(); it != result_slots.rend(); ++it) {
+                const auto visual = ResultVisual(*it);
+                if (visual.opacity > 0 && Contains(visual.bounds, x, y))
+                    return std::max(-1, visual.source);
+            }
+            return -1;
+        }
+        return ResultLayout().HitTest(width * 0.5f, y);
     }
     bool AnimationsEnabled() const {
         if (motion_override >= 0) return motion_override != 0;
@@ -149,32 +183,142 @@ struct GlobalSearchWindow::Impl {
     }
     void StopScroll() {
         scroll_motion.Reset();
-        if (hwnd) KillTimer(hwnd, kScrollTimer);
         scroll_y = std::clamp(scroll_y, 0.0f, MaxScroll());
+        ScheduleMotionFrame();
     }
-    void Scroll(float delta) {
-        scroll_motion.ScrollBy(scroll_y, delta, MaxScroll(), ViewHeight(), ui::AnimationTimeMs(), AnimationsEnabled());
-        if (scroll_motion.Pending() && !SetTimer(hwnd, kScrollTimer, USER_TIMER_MINIMUM, nullptr)) {
+    void CancelMotionFrame() {
+        scroll_frames.Cancel();
+        if (hwnd) KillTimer(hwnd, kScrollTimer);
+    }
+    void ScheduleMotionFrame() {
+        if (!scroll_motion.Pending() && !result_reflow.Pending()) CancelMotionFrame();
+        else if (scroll_frames.Request(hwnd)) KillTimer(hwnd, kScrollTimer);
+        else if (!SetTimer(hwnd, kScrollTimer, USER_TIMER_MINIMUM, nullptr)) {
             scroll_motion.Tick(scroll_y, MaxScroll(), ui::AnimationTimeMs(), false);
+            ResetResultReflow();
+            Invalidate();
         }
-        if (!scroll_motion.Pending()) KillTimer(hwnd, kScrollTimer);
+    }
+    void TickMotion(uint64_t now) {
+        const bool animate = AnimationsEnabled();
+        const bool reflowing = result_reflow.Pending();
+        if (reflowing) {
+            result_reflow.Update(result_slots, now, animate);
+            if (!result_reflow.Pending()) ResetResultReflow();
+        }
+        if (scroll_motion.Tick(scroll_y, MaxScroll(), now, animate) || reflowing) Invalidate();
+        if (!animate && previous_results) { ClearPreviousResults(); Invalidate(); }
+        ScheduleMotionFrame();
+    }
+    void Scroll(float delta, bool reveal_selection = false) {
+        const float viewport = ViewHeight();
+        if (reveal_selection) scroll_motion.Reset();
+        scroll_motion.ScrollBy(scroll_y, delta, MaxScroll(),
+            reveal_selection ? std::max(viewport, std::abs(delta)) : viewport, ui::AnimationTimeMs(), AnimationsEnabled());
+        ScheduleMotionFrame();
         Invalidate();
     }
-    void TickScroll(uint64_t now) {
-        if (scroll_motion.Tick(scroll_y, MaxScroll(), now, AnimationsEnabled())) Invalidate();
-        if (!scroll_motion.Pending()) KillTimer(hwnd, kScrollTimer);
+    float SelectionScroll() const {
+        if (rows.empty()) return scroll_y;
+        const auto rect = ResultLayout().ItemRect(selected);
+        const float bottom = kResultsTop + ViewHeight();
+        if (rect.top < kResultsTop || ViewHeight() < kRow) return scroll_y + rect.top - kResultsTop;
+        if (rect.bottom > bottom) return scroll_y + rect.bottom - bottom;
+        return scroll_y;
     }
     void ClampSelection(bool reveal_selection = true) {
         selected = std::clamp(selected, 0, std::max(0, static_cast<int>(rows.size()) - 1));
         StopScroll();
-        if (reveal_selection) {
-            const float top = static_cast<float>(selected) * kRow;
-            if (top < scroll_y) scroll_y = top;
-            if (top + kRow > scroll_y + ViewHeight()) scroll_y = top + kRow - ViewHeight();
+        if (reveal_selection) scroll_y = std::clamp(SelectionScroll(), 0.0f, MaxScroll());
+    }
+    void ResetResultReflow() {
+        result_reflow.Reset();
+        result_slots.clear();
+    }
+    void UpdateResultReflow(uint64_t now, bool reset = false) {
+        const auto layout = ResultLayout();
+        const auto to_animation = [&](D2D1_RECT_F bounds) {
+            bounds.top += scroll_y - reflow_scroll_origin;
+            bounds.bottom += scroll_y - reflow_scroll_origin;
+            return bounds;
+        };
+        result_slots.clear();
+        result_slots.reserve(rows.size() + groups.size());
+        const auto group_prefix = std::to_wstring(static_cast<int>(group)) + L":";
+        for (size_t i = 0; i < groups.size(); ++i)
+            result_slots.push_back({group_prefix + groups[i].label, to_animation(layout.GroupHeaderRect(i)), -1 - static_cast<int>(i)});
+        for (size_t i = 0; i < rows.size(); ++i) {
+            // Content ranks are stable as batches append, including multiple hits in one file.
+            auto key = content_mode ? L"hit:" + std::to_wstring(rows[i].rank) : L"file:" + rows[i].path;
+            result_slots.push_back({std::move(key), to_animation(layout.ItemRect(static_cast<int>(i))), static_cast<int>(i)});
         }
-        scroll_y = std::clamp(scroll_y, 0.0f, MaxScroll());
+        result_reflow.Update(result_slots, now, true, reset);
+    }
+    ui::ItemReflowVisual ResultVisual(const ui::ItemReflowSlot& slot) const {
+        auto visual = result_reflow.Visual(slot.key);
+        visual.bounds.top += reflow_scroll_origin - scroll_y;
+        visual.bounds.bottom += reflow_scroll_origin - scroll_y;
+        return visual;
+    }
+    struct RowIdentity { std::wstring path; uint32_t line = 0; int index = 0; };
+    struct ResultAnchor { RowIdentity selection, visible; float visible_top = 0; };
+    ResultAnchor AnchorResults() const {
+        if (rows.empty()) return {};
+        const auto layout = ResultLayout();
+        const auto identity = [&](int index) {
+            const auto& row = rows[static_cast<size_t>(index)];
+            return RowIdentity{row.path, row.line, index};
+        };
+        const int selection = std::clamp(selected, 0, static_cast<int>(rows.size()) - 1);
+        int anchor = selection;
+        auto bounds = layout.ItemRect(anchor);
+        if (bounds.bottom <= kResultsTop || bounds.top >= height - kFooter) {
+            const auto [first, last] = layout.VisibleRange();
+            anchor = first;
+            while (anchor < last && layout.ItemRect(anchor).bottom <= kResultsTop) ++anchor;
+            bounds = layout.ItemRect(anchor);
+        }
+        return {identity(selection), identity(anchor), bounds.top};
+    }
+    int FindRow(const RowIdentity& identity) const {
+        int matched = -1;
+        if (!identity.path.empty()) for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+            const auto& row = rows[static_cast<size_t>(i)];
+            if (row.line == identity.line && path::EqualInsensitive(row.path, identity.path) &&
+                (matched < 0 || std::abs(i - identity.index) < std::abs(matched - identity.index))) matched = i;
+        }
+        return matched;
+    }
+    void ReorderResults(const ResultAnchor& anchor, uint64_t now = ui::AnimationTimeMs()) {
+        global_search::OrderResults(rows, groups, sort, descending, group, display_aliases);
+        const int match = FindRow(anchor.selection);
+        selected = std::clamp(match >= 0 ? match : anchor.selection.index, 0,
+            std::max(0, static_cast<int>(rows.size()) - 1));
+        const int visible = FindRow(anchor.visible);
+        const float shift = visible >= 0 && (visible != 0 || scroll_y != 0) ?
+            ResultLayout().ItemRect(visible).top - anchor.visible_top : 0.0f;
+        const float before = scroll_y;
+        scroll_motion.Rebase(scroll_y, shift, MaxScroll());
+        if (!result_slots.empty() && AnimationsEnabled()) {
+            reflow_scroll_origin += scroll_y - before;
+            UpdateResultReflow(now);
+        } else ResetResultReflow();
+        if (!result_reflow.Pending()) ResetResultReflow();
+        ScheduleMotionFrame();
+        Invalidate();
+    }
+    int PageSelection(int direction) const {
+        const auto layout = ResultLayout();
+        const float origin = layout.ItemRect(selected).top;
+        int next = selected;
+        while (next + direction >= 0 && next + direction < static_cast<int>(rows.size())) {
+            if (next != selected && std::abs(layout.ItemRect(next + direction).top - origin) > ViewHeight()) break;
+            next += direction;
+        }
+        return next;
     }
     void Cancel() {
+        ResetResultReflow();
         StopScroll();
         generation = next_request ? ++*next_request : generation + 1;
         if (filenames) filenames->CancelSession(kSession);
@@ -187,19 +331,36 @@ struct GlobalSearchWindow::Impl {
     }
     void Hide() {
         Cancel();
+        ClearPreviousResults();
+        rows.clear(); groups.clear();
+        order_menu.Dismiss();
+        order_hover = order_press = Focus::Edit;
+        if (GetCapture() == hwnd) ReleaseCapture();
         HideScopeTooltip();
         if (hwnd) ShowWindow(hwnd, SW_HIDE);
     }
+    void ClearPreviousResults() {
+        previous_results.reset();
+        if (hwnd) KillTimer(hwnd, kResultHoldTimer);
+    }
     void Changed() {
-        Cancel();
         const int count = GetWindowTextLengthW(edit);
-        query.resize(static_cast<size_t>(count) + 1);
-        GetWindowTextW(edit, query.data(), count + 1);
-        query.resize(static_cast<size_t>(count));
-        rows.clear(); selected = 0; scroll_y = 0; total = 0; error.clear(); truncated = false;
+        std::wstring next_query(static_cast<size_t>(count) + 1, L'\0');
+        next_query.resize(static_cast<size_t>(GetWindowTextW(edit, next_query.data(), count + 1)));
+        Cancel();
+        if (next_query.empty() || !AnimationsEnabled()) ClearPreviousResults();
+        else if (!rows.empty()) {
+            constexpr UINT hold_ms = kSearchDebounceMs + static_cast<UINT>(ui::kLoadingSurfaceGraceMs);
+            const auto expires_at = ui::AnimationTimeMs() + hold_ms;
+            if (SetTimer(hwnd, kResultHoldTimer, hold_ms, nullptr))
+                previous_results = PreviousResults{std::move(rows), std::move(groups), std::move(query),
+                    scroll_y, expires_at};
+        }
+        query = std::move(next_query);
+        rows.clear(); groups.clear(); selected = 0; scroll_y = 0; total = 0; error.clear(); truncated = false;
         local_result = {}; network_result = {}; local_ready = network_ready = false;
         display_alias_hits.clear();
-        if (!query.empty() && !composing) { busy = true; SetTimer(hwnd, kDebounce, 180, nullptr); }
+        if (!query.empty() && !composing) { busy = true; SetTimer(hwnd, kDebounce, kSearchDebounceMs, nullptr); }
         Invalidate();
     }
     void Search() {
@@ -234,6 +395,7 @@ struct GlobalSearchWindow::Impl {
         }
     }
     void MergeFilenames() {
+        const auto anchor = AnchorResults();
         rows.clear();
         size_t duplicates = 0;
         index::SearchResult candidates;
@@ -258,12 +420,13 @@ struct GlobalSearchWindow::Impl {
         }
         for (auto& hit : candidates.hits) {
             if (rows.size() >= kMaximumResults) break;
-            rows.push_back({std::move(hit.name), std::move(hit.path), {}, hit.is_dir});
+            rows.push_back({std::move(hit.name), std::move(hit.path), {}, hit.is_dir, hit.size, hit.mtime, 0, rows.size()});
         }
         truncated = total > rows.size();
         busy = !(local_ready && network_ready) || network_result.scanning || display_alias_request;
         if (!busy) KillTimer(hwnd, kConnectTimeout);
-        ClampSelection(false); Invalidate();
+        if (!rows.empty() || !busy || !error.empty()) ClearPreviousResults();
+        ReorderResults(anchor);
     }
     void Open(bool location) {
         if (!open_callback || rows.empty() || selected < 0 || selected >= static_cast<int>(rows.size())) return;
@@ -279,7 +442,7 @@ struct GlobalSearchWindow::Impl {
     }
     void UpdateScopeHover(float x, float y) {
         const bool hovered = current_only && !current_folder_tip.empty() &&
-            x >= width - 126 && x < width - 12 && y >= 76 && y < 129;
+            Contains(ControlBounds(Focus::Current), x, y);
         scope_pointer_x = x;
         scope_pointer_y = y;
         if (hovered == scope_hover) {
@@ -296,11 +459,92 @@ struct GlobalSearchWindow::Impl {
         Invalidate();
     }
     void TraverseFocus(bool reverse) {
+        constexpr int count = static_cast<int>(Focus::Count);
         int next = static_cast<int>(focus);
         do {
-            next = (next + (reverse ? 5 : 1)) % 6;
+            next = (next + (reverse ? count - 1 : 1)) % count;
         } while (next == static_cast<int>(Focus::Current) && current_folder.empty());
         FocusControl(static_cast<Focus>(next));
+        if (focus == Focus::Results) Scroll(SelectionScroll() - scroll_y, true);
+    }
+    static bool Contains(D2D1_RECT_F rect, float x, float y) {
+        return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+    }
+    D2D1_RECT_F ControlBounds(Focus control) const {
+        if (control == Focus::Sort || control == Focus::Group) {
+            const float button_width = std::min(120.0f, std::max(0.0f, (width - 50) * 0.5f));
+            const float left = width - 22 - button_width * (control == Focus::Sort ? 2 : 1)
+                - (control == Focus::Sort ? 6 : 0);
+            return {left, 135, left + button_width, 167};
+        }
+        if (control == Focus::Results) return {3, kResultsTop - 2, width - 3, height - kFooter - 2};
+        if (width < 470) {
+            const float span = std::max(0.0f, (width - 32) * 0.25f);
+            const float left = 16 + (static_cast<int>(control) - static_cast<int>(Focus::Name)) * span;
+            return {left, 80, left + std::max(0.0f, span - 4), 122};
+        }
+        switch (control) {
+        case Focus::Name: return {24, 80, 114, 122};
+        case Focus::Content: return {120, 80, 212, 122};
+        case Focus::Everywhere: return {width - 234, 80, width - 126, 122};
+        case Focus::Current: return {width - 126, 80, width - 18, 122};
+        default: return {};
+        }
+    }
+    Focus OrderControlAt(float x, float y) const {
+        for (Focus control : {Focus::Sort, Focus::Group})
+            if (Contains(ControlBounds(control), x, y)) return control;
+        return Focus::Edit;
+    }
+    std::vector<ui::FluentMenuItem> OrderItems(Focus control) const {
+        std::vector<ui::FluentMenuItem> items;
+        const auto add = [&](StringId label, bool active, bool enabled = true) {
+            auto& item = items.emplace_back();
+            item.command = static_cast<int>(items.size());
+            item.text = Text(label);
+            item.radio_group = true;
+            item.radio = active;
+            item.enabled = enabled;
+        };
+        if (control == Focus::Sort) {
+            constexpr StringId labels[] = {StringId::SearchRelevance, StringId::ColumnName, StringId::ColumnModified,
+                StringId::ColumnSize, StringId::ColumnPath, StringId::ColumnType};
+            for (size_t i = 0; i < std::size(labels); ++i) add(labels[i], i == static_cast<size_t>(sort));
+            items.back().separator_after = true;
+            add(StringId::SortAscending, !descending && sort != Sort::Relevance, sort != Sort::Relevance);
+            add(StringId::SortDescending, descending && sort != Sort::Relevance, sort != Sort::Relevance);
+        } else {
+            constexpr StringId labels[] = {StringId::GroupNone, StringId::GroupType, StringId::Location, StringId::GroupDate};
+            for (size_t i = 0; i < std::size(labels); ++i) add(labels[i], i == static_cast<size_t>(group));
+        }
+        return items;
+    }
+    void ApplyOrderCommand(Focus control, int command, uint64_t now = ui::AnimationTimeMs()) {
+        if (command <= 0) return;
+        const auto anchor = AnchorResults();
+        const bool animate = !rows.empty() && AnimationsEnabled();
+        if (animate && !result_reflow.Pending()) {
+            reflow_scroll_origin = scroll_y;
+            UpdateResultReflow(now, true);
+        }
+        if (control == Focus::Group) group = static_cast<Group>(command - 1);
+        else if (command <= static_cast<int>(Sort::Type) + 1) sort = static_cast<Sort>(command - 1);
+        else descending = command == static_cast<int>(Sort::Type) + 3;
+        ReorderResults(anchor, now);
+    }
+    void OpenOrderMenu(Focus control) {
+        if (order_popup != Focus::Edit || !EnsureTarget() || !order_menu.Create(hwnd, &compositor, scale)) return;
+        const auto bounds = ControlBounds(control);
+        POINT points[] = {{Px(bounds.left), Px(bounds.top)}, {Px(bounds.right), Px(bounds.bottom)}};
+        MapWindowPoints(hwnd, nullptr, points, 2);
+        order_menu.SetTheme(dark, accent_color);
+        order_menu.SetTopmost(true);
+        order_popup = control;
+        Invalidate();
+        const int command = order_menu.TrackDropdown({points[0].x, points[0].y, points[1].x, points[1].y}, OrderItems(control));
+        order_popup = Focus::Edit;
+        if (IsWindowVisible(hwnd)) ApplyOrderCommand(control, command);
+        Invalidate();
     }
     void ActivateFocusedControl() {
         if (focus == Focus::Name || focus == Focus::Content) {
@@ -309,13 +553,21 @@ struct GlobalSearchWindow::Impl {
         } else if (focus == Focus::Everywhere || focus == Focus::Current) {
             const bool next = focus == Focus::Current && !current_folder.empty();
             if (current_only != next) { current_only = next; Changed(); }
-        }
+        } else if (focus == Focus::Sort || focus == Focus::Group) OpenOrderMenu(focus);
     }
     bool Key(WPARAM key) {
         if (composing) return false;
         if (key == VK_ESCAPE) { Hide(); return true; }
+        if (key == VK_TAB) {
+            if (order_popup != Focus::Edit) order_menu.RequestDismiss();
+            TraverseFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            return true;
+        }
+        if (focus == Focus::Sort || focus == Focus::Group) {
+            if (key == VK_SPACE || key == VK_RETURN || key == VK_DOWN) { ActivateFocusedControl(); return true; }
+            return false;
+        }
         if (key == VK_RETURN) { Open((GetKeyState(VK_CONTROL) & 0x8000) != 0); return true; }
-        if (key == VK_TAB) { TraverseFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0); return true; }
         if (focus != Focus::Edit && focus != Focus::Results) {
             if (key == VK_SPACE) { ActivateFocusedControl(); return true; }
             if (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN) {
@@ -328,15 +580,19 @@ struct GlobalSearchWindow::Impl {
             }
             return false;
         }
-        if (key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT) {
-            selected += key == VK_UP ? -1 : key == VK_DOWN ? 1 : key == VK_PRIOR ? -PageSize() : PageSize();
-            ClampSelection(); Invalidate(); return true;
-        }
-        return false;
+        const int last = std::max(0, static_cast<int>(rows.size()) - 1);
+        if (key == VK_UP) selected = std::max(0, selected - 1);
+        else if (key == VK_DOWN) selected = std::min(last, selected + 1);
+        else if (key == VK_PRIOR || key == VK_NEXT) selected = PageSelection(key == VK_PRIOR ? -1 : 1);
+        else if (key == VK_HOME && focus == Focus::Results) selected = 0;
+        else if (key == VK_END && focus == Focus::Results) selected = last;
+        else return false;
+        Scroll((key == VK_HOME ? 0.0f : SelectionScroll()) - scroll_y, true);
+        return true;
     }
     static LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
         auto* self = reinterpret_cast<Impl*>(data);
-        if (message == WM_IME_STARTCOMPOSITION) { self->composing = true; self->Cancel(); }
+        if (message == WM_IME_STARTCOMPOSITION) { self->composing = true; self->Changed(); }
         if (message == WM_IME_ENDCOMPOSITION) {
             self->composing = false;
             const auto result = self->DefaultEdit(window, message, wp, lp);
@@ -358,6 +614,7 @@ struct GlobalSearchWindow::Impl {
     void Layout() {
         RECT rect{}; GetClientRect(hwnd, &rect);
         width = static_cast<float>(rect.right) / scale; height = static_cast<float>(rect.bottom) / scale;
+        ResetResultReflow();
         StopScroll();
         if (target) {
             if (target.Get() == compositor.Dc()) compositor.Resize(rect.right, rect.bottom);
@@ -374,7 +631,7 @@ struct GlobalSearchWindow::Impl {
         edit_font = ui::typography::CreateEditFont(scale, 23);
         SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font), TRUE);
         const float edit_left = kEditLeft + kEditTextInset;
-        const float edit_width = width - kEditRight - edit_left;
+        const float edit_width = std::max(1.0f, width - kEditRight - edit_left);
         MoveWindow(edit, Px(edit_left), Px(23), Px(edit_width), Px(35), TRUE);
         // Clip the redirected child as well as its parent-painted background.
         const HRGN edit_region = CreateRoundRectRgn(0, 0, Px(edit_width) + 1, Px(35) + 1,
@@ -405,7 +662,7 @@ struct GlobalSearchWindow::Impl {
         if (radius) target->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush.Get());
         else target->FillRectangle(rect, brush.Get());
     }
-    void Label(const std::wstring& text, D2D1_RECT_F rect, float size, UINT32 color, bool bold = false, FontRole role = FontRole::Text, bool highlight = false, DWRITE_TEXT_ALIGNMENT alignment = DWRITE_TEXT_ALIGNMENT_LEADING) {
+    void Label(const std::wstring& text, D2D1_RECT_F rect, float size, UINT32 color, bool bold = false, FontRole role = FontRole::Text, std::wstring_view highlight = {}, DWRITE_TEXT_ALIGNMENT alignment = DWRITE_TEXT_ALIGNMENT_LEADING) {
         ComPtr<IDWriteTextFormat> format;
         if (FAILED(ui::typography::CreateTextFormat(compositor.DwriteFactory(),
             {role, size, bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL}, &format))) return;
@@ -421,12 +678,13 @@ struct GlobalSearchWindow::Impl {
         // Fluent icon glyphs keep their existing DirectWrite rendering.
         if (role != FontRole::Icon && SUCCEEDED(ui::typography::CreateTextLayout(write_factory.Get(), text.data(), static_cast<UINT32>(text.size()), format.Get(),
             std::max(0.0f, rect.right - rect.left), std::max(0.0f, rect.bottom - rect.top), &layout, scale))) {
-            if (highlight && !query.empty()) {
+            if (!highlight.empty()) {
                 ComPtr<ID2D1SolidColorBrush> accent;
                 if (SUCCEEDED(target->CreateSolidColorBrush(Theme().accent, &accent))) {
-                    for (size_t start = 0; start + query.size() <= text.size(); ++start) {
-                        if (CompareStringOrdinal(text.data() + start, static_cast<int>(query.size()), query.data(), static_cast<int>(query.size()), TRUE) == CSTR_EQUAL)
-                            layout->SetDrawingEffect(accent.Get(), {static_cast<UINT32>(start), static_cast<UINT32>(query.size())});
+                    const auto count = static_cast<int>(highlight.size());
+                    for (size_t start = 0; start + highlight.size() <= text.size(); ++start) {
+                        if (CompareStringOrdinal(text.data() + start, count, highlight.data(), count, TRUE) == CSTR_EQUAL)
+                            layout->SetDrawingEffect(accent.Get(), {static_cast<UINT32>(start), static_cast<UINT32>(count)});
                     }
                 }
             }
@@ -469,19 +727,20 @@ struct GlobalSearchWindow::Impl {
     void Keycap(const std::wstring& text, D2D1_RECT_F rect, UINT32 color) {
         brush->SetColor(Theme().fill_input);
         target->FillRoundedRectangle(D2D1::RoundedRect(rect, 4, 4), brush.Get());
-        Label(text, rect, 12, color, false, FontRole::Text, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        Label(text, rect, 12, color, false, FontRole::Text, {}, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
     void DrawKeys(float bottom, UINT32 color) {
         const std::wstring keys[] = {L"↑", L"↓", L"Enter", L"Ctrl + Enter"};
         const std::wstring actions[] = {L"", Text(StringId::GlobalSearchSelect), Text(StringId::Open), Text(StringId::OpenLocation)};
         float right = width - 22;
         for (int i = 3; i >= 0; --i) {
+            const float key_width = std::max(24.0f, TextWidth(keys[i]) + 14);
+            const float label_width = actions[i].empty() ? 0.0f : TextWidth(actions[i]);
+            if (right - key_width - label_width - 6 < 165) continue;
             if (!actions[i].empty()) {
-                const float label_width = TextWidth(actions[i]);
                 Label(actions[i], {right - label_width, bottom + 10, right, bottom + 38}, 12, color);
                 right -= label_width + 6;
             }
-            const float key_width = std::max(24.0f, TextWidth(keys[i]) + 14);
             Keycap(keys[i], {right - key_width, bottom + 12, right, bottom + 36}, color);
             right -= key_width + (i == 1 ? 4 : 16);
         }
@@ -521,6 +780,27 @@ struct GlobalSearchWindow::Impl {
         }
         target->SetDpi(96 * scale, 96 * scale);
     }
+    void DrawOrderControls(const ui::Theme& theme, bool high_contrast) {
+        if (target.Get() != compositor.Dc()) return;
+        target->SetDpi(96, 96);
+        painter.SetScale(scale);
+        if (painter.BeginFrame(theme, high_contrast)) {
+            const std::wstring sort_label = Text(StringId::SortBy) + L"…";
+            const std::wstring group_label = Text(StringId::GroupBy) + L"…";
+            for (Focus control : {Focus::Sort, Focus::Group}) {
+                const auto rect = ControlBounds(control);
+                ui::fluent::ButtonSpec button;
+                button.bounds = {rect.left * scale, rect.top * scale, rect.right * scale, rect.bottom * scale};
+                button.text = control == Focus::Sort ? sort_label : group_label;
+                button.drop_down = true;
+                button.state.hovered = order_hover == control;
+                button.state.pressed = order_popup == control || (order_press == control && order_hover == control);
+                button.state.keyboard_focus = GetFocus() == hwnd && focus == control;
+                painter.DrawButton(button);
+            }
+        }
+        target->SetDpi(96 * scale, 96 * scale);
+    }
     void Paint(bool present = true) {
         PAINTSTRUCT paint{}; BeginPaint(hwnd, &paint);
         if (EnsureTarget()) {
@@ -548,38 +828,44 @@ struct GlobalSearchWindow::Impl {
             Label(L"\xE721", {91, 22, 115, 57}, 21, muted, false, FontRole::Icon);
             Keycap(L"Esc", {width - 60, 23, width - 22, 53}, muted);
             Fill({0, kHeader, width, kHeader + 1}, line);
-            Label(Text(StringId::SearchModeName), {28, 83, 110, 120}, 16, content_mode ? muted : fg, !content_mode);
-            Label(Text(StringId::SearchModeContent), {124, 83, 208, 120}, 16, content_mode ? fg : muted, content_mode);
-            const float tab_center = (content_mode ? 124.0f : 28.0f) +
-                TextWidth(Text(content_mode ? StringId::SearchModeContent : StringId::SearchModeName), 16, true) * 0.5f;
-            Fill({tab_center - 12, 124, tab_center + 12, 127}, accent, 1.5f);
             const UINT32 disabled = Rgb(theme.text_disabled);
-            Label(Text(StringId::GlobalSearchEverywhere), {width - 230, 83, width - 130, 120}, 15,
-                current_only ? muted : fg, !current_only, FontRole::Text, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-            Label(Text(StringId::GlobalSearchCurrentFolder), {width - 122, 83, width - 22, 120}, 15,
-                current_folder.empty() ? disabled : current_only ? fg : muted,
-                current_only && !current_folder.empty(), FontRole::Text, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-            const float scope_center = current_only ? width - 72 : width - 180;
-            Fill({scope_center - 12, 124, scope_center + 12, 127}, accent, 1.5f);
-            Fill({0, 128, width, 129}, line);
-            if (GetFocus() == hwnd && focus != Focus::Edit) {
-                D2D1_RECT_F ring{};
-                switch (focus) {
-                case Focus::Name: ring = {24, 80, 114, 122}; break;
-                case Focus::Content: ring = {120, 80, 212, 122}; break;
-                case Focus::Everywhere: ring = {width - 234, 80, width - 126, 122}; break;
-                case Focus::Current: ring = {width - 126, 80, width - 18, 122}; break;
-                case Focus::Results: ring = {3, 133, width - 3, height - kFooter - 2}; break;
-                default: break;
+            const auto draw_tab = [&](Focus tab, StringId label, bool active, bool enabled = true) {
+                auto bounds = ControlBounds(tab);
+                bounds.left += 4; bounds.right -= 4;
+                const bool mode_tab = tab == Focus::Name || tab == Focus::Content;
+                const bool center = !mode_tab || width < 470;
+                const float font_size = mode_tab ? 16.0f : 15.0f;
+                Label(Text(label), bounds, font_size, enabled ? active ? fg : muted : disabled,
+                    active && enabled, FontRole::Text, {},
+                    center ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING);
+                if (active) {
+                    const float midpoint = center ? (bounds.left + bounds.right) * 0.5f :
+                        bounds.left + TextWidth(Text(label), font_size, true) * 0.5f;
+                    Fill({midpoint - 12, 124, midpoint + 12, 127}, accent, 1.5f);
                 }
+            };
+            draw_tab(Focus::Name, StringId::SearchModeName, !content_mode);
+            draw_tab(Focus::Content, StringId::SearchModeContent, content_mode);
+            draw_tab(Focus::Everywhere, StringId::GlobalSearchEverywhere, !current_only);
+            draw_tab(Focus::Current, StringId::GlobalSearchCurrentFolder, current_only, !current_folder.empty());
+            Fill({0, 128, width, 129}, line);
+            DrawOrderControls(theme, hc);
+            if (GetFocus() == hwnd && focus != Focus::Edit && focus != Focus::Sort && focus != Focus::Group) {
+                const auto ring = ControlBounds(focus);
                 brush->SetColor(theme.text);
                 target->DrawRoundedRectangle(D2D1::RoundedRect(ring, 4, 4), brush.Get(), 2);
             }
             const float bottom = height - kFooter;
-            target->PushAxisAlignedClip({0, 136, width, bottom}, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if (rows.empty()) {
+            const auto& painted_rows = previous_results ? previous_results->rows : rows;
+            const auto& painted_groups = previous_results ? previous_results->groups : groups;
+            const auto& painted_query = previous_results ? previous_results->query : query;
+            const auto highlight = hc ? std::wstring_view{} : std::wstring_view(painted_query);
+            const float painted_scroll = previous_results ? previous_results->scroll_y : scroll_y;
+            const auto list = ResultLayout(painted_rows.size(), painted_groups, painted_scroll);
+            target->PushAxisAlignedClip({0, kResultsTop, width, std::max(kResultsTop, bottom)}, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if (painted_rows.empty()) {
                 const auto& status = !error.empty() ? error : busy ? Text(StringId::GlobalSearchLoading) : query.empty() ? Text(StringId::GlobalSearchEmpty) : Text(StringId::GlobalSearchNoResults);
-                const D2D1_RECT_F bounds{16, 136, width - 16, bottom - 8};
+                const D2D1_RECT_F bounds{16, kResultsTop, width - 16, bottom - 8};
                 if (!busy && error.empty()) {
                     const auto layout = ui::MakePaneEmptyLayout(bounds, 1, false);
                     if (empty_art_target != target.Get() || empty_art_scale != scale) {
@@ -588,27 +874,28 @@ struct GlobalSearchWindow::Impl {
                             D2D1::SizeU(static_cast<UINT32>(Px(280)), static_cast<UINT32>(Px(280 * 360.0f / 512))), D2D1::SizeF(512, 360), &empty_art);
                     }
                     if (empty_art) target->DrawBitmap(empty_art.Get(), layout.art, dark ? 1.0f : 0.68f);
-                    Label(status, layout.title, 16, muted, false, FontRole::Text, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    Label(status, layout.title, 16, muted, false, FontRole::Text, {}, DWRITE_TEXT_ALIGNMENT_CENTER);
                 } else {
-                    Label(status, bounds, 16, muted, false, FontRole::Text, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    Label(status, bounds, 16, muted, false, FontRole::Text, {}, DWRITE_TEXT_ALIGNMENT_CENTER);
                 }
             }
-            const int first = static_cast<int>(scroll_y / kRow);
-            for (int i = first; i < static_cast<int>(rows.size()); ++i) {
-                const float y = 136 + static_cast<float>(i) * kRow - scroll_y;
-                if (y >= bottom) break;
-                const auto& row = rows[static_cast<size_t>(i)];
-                const bool selected_hc = hc && i == selected;
+            const auto paint_header = [&](size_t i, D2D1_RECT_F bounds) {
+                const auto& header = painted_groups[i];
+                Label(header.label, {25, bounds.top + 2, width - 26, bounds.bottom - 3}, 14, fg, true);
+                Fill({25, bounds.bottom - 1, width - 18, bounds.bottom}, line);
+            };
+            const auto paint_row = [&](int i, float y) {
+                const auto& row = painted_rows[static_cast<size_t>(i)];
+                const bool is_selected = !previous_results && i == selected;
+                const bool selected_hc = hc && is_selected;
                 const UINT32 row_fg = selected_hc ? Rgb(theme.text_selected) : fg;
                 const UINT32 row_muted = selected_hc ? row_fg : muted;
-                if (i == selected) {
+                if (is_selected) {
                     brush->SetColor(theme.fill_selected);
                     target->FillRoundedRectangle(D2D1::RoundedRect({5, y, width - 5, y + kRow - 3}, 6, 6), brush.Get());
                     Fill({5, y + 9, 8, y + kRow - 12}, accent, 2);
                 }
-                const auto dot = row.name.find_last_of(L'.');
-                std::wstring extension = dot == std::wstring::npos ? L"" : row.name.substr(dot);
-                for (auto& letter : extension) letter = static_cast<wchar_t>(towlower(letter));
+                const auto extension = global_search::Extension(row);
                 const bool excel = extension == L".xlsx" || extension == L".xls" || extension == L".csv";
                 const bool word = extension == L".docx" || extension == L".doc";
                 const bool pdf = extension == L".pdf", powerpoint = extension == L".pptx" || extension == L".ppt";
@@ -617,21 +904,44 @@ struct GlobalSearchWindow::Impl {
                 const UINT32 icon_fg = hc ? row_fg : 0xffffff;
                 if (excel || word || pdf || powerpoint) Label(excel ? L"X" : word ? L"W" : pdf ? L"PDF" : L"P", {33, y + 27, 58, y + 54}, pdf ? 11.0f : 19.0f, icon_fg, true);
                 else Label(row.directory ? L"\xE8B7" : L"\xE8A5", {34, y + 27, 58, y + 54}, 19, icon_fg, false, FontRole::Icon);
-                const auto alias = model::FindDisplayAlias(display_aliases, row.path);
-                Label(alias.empty() ? row.name : std::wstring(alias),
-                    {78, y + 8, width - 30, y + 35}, 17, row_fg, true, FontRole::Text, !hc);
-                Label(ParentPath(row.path), {78, y + 34, width - 30, y + 57}, 14, row_muted);
-                if (content_mode) Label(row.snippet, {78, y + 56, width - 30, y + 80}, 14, row_muted, false, FontRole::Text, !hc);
+                Label(std::wstring(global_search::DisplayName(row, display_aliases)),
+                    {78, y + 8, width - 30, y + 35}, 17, row_fg, true, FontRole::Text, highlight);
+                Label(global_search::Location(row), {78, y + 34, width - 30, y + 57}, 14, row_muted);
+                if (!row.snippet.empty()) Label(row.snippet, {78, y + 56, width - 30, y + 80}, 14, row_muted, false, FontRole::Text, highlight);
+            };
+            if (result_reflow.Pending()) {
+                for (const auto& slot : result_slots) {
+                    const auto visual = ResultVisual(slot);
+                    if (visual.opacity <= 0 || visual.bounds.bottom <= kResultsTop || visual.bounds.top >= bottom) continue;
+                    const bool fade = live && visual.opacity < 1;
+                    if (fade) compositor.Dc()->PushLayer(D2D1::LayerParameters1(visual.bounds, nullptr,
+                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), visual.opacity), nullptr);
+                    if (visual.source < 0) paint_header(static_cast<size_t>(-1 - visual.source), visual.bounds);
+                    else paint_row(visual.source, visual.bounds.top);
+                    if (fade) compositor.Dc()->PopLayer();
+                }
+            } else {
+                for (size_t i = 0; i < painted_groups.size(); ++i) {
+                    const auto bounds = list.GroupHeaderRect(i);
+                    if (bounds.top >= bottom) break;
+                    if (bounds.bottom > kResultsTop) paint_header(i, bounds);
+                }
+                const auto [first, last] = list.VisibleRange();
+                for (int i = first; i >= 0 && i <= last; ++i) {
+                    const auto bounds = list.ItemRect(i);
+                    if (bounds.top >= bottom) break;
+                    if (bounds.bottom > kResultsTop) paint_row(i, bounds.top);
+                }
             }
             target->PopAxisAlignedClip();
-            if (MaxScroll() > 0) {
-                const float track = bottom - 142, thumb = std::min(track, std::max(20.0f, track * ViewHeight() / (static_cast<float>(rows.size()) * kRow)));
-                const float top = 138 + (track - thumb) * scroll_y / MaxScroll();
+            if (list.MaxScrollY() > 0 && ViewHeight() > 6) {
+                const float track = ViewHeight() - 6, thumb = std::min(track, std::max(20.0f, track * ViewHeight() / list.ContentHeight()));
+                const float top = kResultsTop + 2 + (track - thumb) * std::clamp(painted_scroll, 0.0f, list.MaxScrollY()) / list.MaxScrollY();
                 Fill({width - 4, top, width - 1, top + thumb}, muted, 1.5f);
             }
             Fill({0, bottom, width, bottom + 1}, line);
             Label(!error.empty() ? error : busy ? Text(StringId::GlobalSearchLoading) : std::to_wstring(total) + Text(StringId::GlobalSearchResults), {25, bottom + 8, 155, height - 8}, 12, muted);
-            if (truncated) Label(Text(StringId::GlobalSearchTruncated), {165, bottom + 8, width - 22, height - 8}, 12, muted, false, FontRole::Text, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            if (truncated) Label(Text(StringId::GlobalSearchTruncated), {165, bottom + 8, width - 22, height - 8}, 12, muted, false, FontRole::Text, {}, DWRITE_TEXT_ALIGNMENT_TRAILING);
             else DrawKeys(bottom, muted);
             DrawScopeTooltip(theme);
             const HRESULT rendered = target->EndDraw();
@@ -641,6 +951,10 @@ struct GlobalSearchWindow::Impl {
         EndPaint(hwnd, &paint);
     }
     LRESULT Message(UINT message, WPARAM wp, LPARAM lp) {
+        if (message == ui::EditMotionFrameMessage()) {
+            if (scroll_frames.Consume(hwnd, wp)) TickMotion(ui::AnimationTimeMs());
+            return 0;
+        }
         if (message == ui::typography::TextBackendChangedMessage()) {
             compositor.UpdateTextRenderingParams(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
             Invalidate();
@@ -652,7 +966,7 @@ struct GlobalSearchWindow::Impl {
         case WM_THEMECHANGED:
         case WM_SETTINGCHANGE:
         case WM_DWMCOLORIZATIONCOLORCHANGED:
-            TickScroll(ui::AnimationTimeMs());
+            TickMotion(ui::AnimationTimeMs());
             ApplyAppearance(); return 0;
         case WM_SIZE: if (edit) Layout(); return 0;
         case WM_DPICHANGED: {
@@ -674,11 +988,18 @@ struct GlobalSearchWindow::Impl {
         }
         case WM_TIMER:
             if (wp == kScrollTimer) {
-                TickScroll(ui::AnimationTimeMs());
+                TickMotion(ui::AnimationTimeMs());
+            } else if (wp == kResultHoldTimer) {
+                if (previous_results && ui::AnimationTimeMs() >= previous_results->expires_at) {
+                    ClearPreviousResults(); Invalidate();
+                }
             } else if (wp == kDebounce) Search();
             else if (wp == kConnectTimeout) {
                 KillTimer(hwnd, kConnectTimeout);
-                if (busy && !content_mode) { busy = false; error = Text(StringId::GlobalSearchFailed); Invalidate(); }
+                if (busy && !content_mode) {
+                    busy = false; error = Text(StringId::GlobalSearchFailed);
+                    ClearPreviousResults(); Invalidate();
+                }
             } else if (wp == kScopeTooltipTimer) {
                 KillTimer(hwnd, kScopeTooltipTimer);
                 if (scope_hover && current_only && !current_folder_tip.empty()) {
@@ -692,31 +1013,55 @@ struct GlobalSearchWindow::Impl {
                 TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0};
                 tracking_mouse = TrackMouseEvent(&tracking) != FALSE;
             }
-            UpdateScopeHover(static_cast<float>(GET_X_LPARAM(lp)) / scale,
-                static_cast<float>(GET_Y_LPARAM(lp)) / scale);
+            const float x = static_cast<float>(GET_X_LPARAM(lp)) / scale;
+            const float y = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
+            const auto hovered = OrderControlAt(x, y);
+            if (order_hover != hovered) { order_hover = hovered; Invalidate(); }
+            UpdateScopeHover(x, y);
             return 0;
         }
         case WM_MOUSELEAVE:
             tracking_mouse = false;
+            if (order_hover != Focus::Edit) { order_hover = Focus::Edit; Invalidate(); }
             HideScopeTooltip();
             return 0;
         case WM_LBUTTONDOWN: {
             const float x = static_cast<float>(GET_X_LPARAM(lp)) / scale, y = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
             HideScopeTooltip();
-            if (y < 76 && x > width - 70) Hide();
-            else if (y >= 76 && y < 129) {
-                if (x < 220) { FocusControl(x >= 114 ? Focus::Content : Focus::Name); ActivateFocusedControl(); }
-                else if (x >= width - 230 && x < width - 126) {
-                    FocusControl(Focus::Everywhere); ActivateFocusedControl();
-                } else if (x >= width - 126 && x < width - 12 && !current_folder.empty()) {
-                    FocusControl(Focus::Current); ActivateFocusedControl();
+            const auto order_control = OrderControlAt(x, y);
+            if (order_control != Focus::Edit) {
+                order_hover = order_press = order_control;
+                FocusControl(order_control);
+                SetCapture(hwnd);
+            } else if (y < kHeader && x > width - 70) Hide();
+            else if (y >= kHeader && y < 129) {
+                for (Focus tab : {Focus::Name, Focus::Content, Focus::Everywhere, Focus::Current}) {
+                    if ((tab == Focus::Current && current_folder.empty()) || !Contains(ControlBounds(tab), x, y)) continue;
+                    FocusControl(tab);
+                    ActivateFocusedControl();
+                    break;
                 }
             } else if (const int row = ResultRowAt(x, y); row >= 0) {
                 FocusControl(Focus::Results);
                 selected = row; ClampSelection(false); Invalidate();
             }
-            if (IsWindowVisible(hwnd) && y < 76) FocusControl(Focus::Edit); return 0;
+            if (IsWindowVisible(hwnd) && y < kHeader) FocusControl(Focus::Edit);
+            return 0;
         }
+        case WM_LBUTTONUP: {
+            if (order_press == Focus::Edit) return 0;
+            const auto control = order_press;
+            order_press = Focus::Edit;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            const float x = static_cast<float>(GET_X_LPARAM(lp)) / scale;
+            const float y = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
+            if (OrderControlAt(x, y) == control) OpenOrderMenu(control);
+            Invalidate();
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            if (order_press != Focus::Edit) { order_press = Focus::Edit; Invalidate(); }
+            return 0;
         case WM_LBUTTONDBLCLK: {
             const int row = ResultRowAt(static_cast<float>(GET_X_LPARAM(lp)) / scale,
                 static_cast<float>(GET_Y_LPARAM(lp)) / scale);
@@ -726,7 +1071,7 @@ struct GlobalSearchWindow::Impl {
         case WM_MOUSEWHEEL:
             Scroll(-GET_WHEEL_DELTA_WPARAM(wp) / static_cast<float>(WHEEL_DELTA) * kRow * 3);
             return 0;
-        case WM_DESTROY: StopScroll(); return 0;
+        case WM_DESTROY: ResetResultReflow(); StopScroll(); ClearPreviousResults(); return 0;
         case kIndexStatus: Invalidate(); return 0;
         case kIndexResult: {
             index::SearchResult result;
@@ -756,14 +1101,19 @@ struct GlobalSearchWindow::Impl {
             index::ContentSearchUpdate update;
             while (contents.TakeUpdate(update)) {
                 if (update.progress.generation != generation || !content_mode || !IsWindowVisible(hwnd)) continue;
+                const bool changed = !update.hits.empty() && rows.size() < kMaximumResults;
+                const auto anchor = changed ? AnchorResults() : ResultAnchor{};
                 for (auto& hit : update.hits) {
                     if (rows.size() >= kMaximumResults) break;
-                    rows.push_back({std::move(hit.name), std::move(hit.path), std::move(hit.snippet), false});
+                    rows.push_back({std::move(hit.name), std::move(hit.path), std::move(hit.snippet), false,
+                        hit.size, hit.modified, hit.line, rows.size()});
                 }
                 total = rows.size(); truncated = update.progress.truncated;
                 busy = !update.progress.done;
                 if (update.progress.error && update.progress.error != ERROR_CANCELLED) error = Text(StringId::GlobalSearchFailed);
-                ClampSelection(false); Invalidate();
+                if (changed || !busy || !error.empty()) ClearPreviousResults();
+                if (changed) ReorderResults(anchor);
+                else Invalidate();
             }
             return 0;
         }

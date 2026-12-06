@@ -5,7 +5,9 @@
 
 #include "preview_handler_host.h"
 #include "../fs/cloud_state.h"
+#include "../fs/download_mark.h"
 #include "preview_handler_pan.h"
+#include "preview_server_lifetime.h"
 #include "../common/preview_extensions.h"
 #include "../common/path_utils.h"
 #include "../ipc/shell_query_client.h"
@@ -34,6 +36,9 @@ namespace {
 
 constexpr wchar_t kClassName[] = L"PulsePreviewHandlerHost";
 constexpr UINT kOpenDelayMs = 100;
+constexpr DWORD kIdleApartmentMs = 250;
+constexpr DWORD kWatchdogIntervalMs = 100;
+thread_local std::unordered_map<UINT_PTR, PreviewHandlerHost*> g_preview_watchdogs;
 constexpr wchar_t kPreviewHandlerIid[] = L"{8895b1c6-b41f-4c1c-a562-0d564250836f}";
 constexpr CLSID kQueryAssociations = {
     0xa07034fd, 0x6caa, 0x4954, {0xac, 0x3f, 0x97, 0xa2, 0x72, 0x16, 0xf9, 0x8a}
@@ -81,7 +86,7 @@ struct ApartmentPool {
 
     void ReapLocked() {
         for (auto& slot : slots) {
-            if (slot.retired && slot.thread && WaitForSingleObject(slot.thread, 0) == WAIT_OBJECT_0)
+            if (slot.thread && WaitForSingleObject(slot.thread, 0) == WAIT_OBJECT_0)
                 slot = {};
         }
     }
@@ -197,19 +202,6 @@ void DetachOverlay(HWND overlay) {
     SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, 0);
 }
 
-struct ClsidHash {
-    size_t operator()(const CLSID& c) const noexcept {
-        const auto* p = reinterpret_cast<const uint64_t*>(&c);
-        return static_cast<size_t>(p[0] ^ p[1]);
-    }
-};
-struct ClsidEq {
-    bool operator()(const CLSID& a, const CLSID& b) const noexcept {
-        return IsEqualCLSID(a, b);
-    }
-};
-
-thread_local std::unordered_map<CLSID, ComPtr<IClassFactory>, ClsidHash, ClsidEq> g_factories;
 std::mutex& g_association_mutex = *new std::mutex;
 std::once_flag g_register_class_once;
 #ifdef PULSE_PREVIEW_HANDLER_TESTING
@@ -287,37 +279,18 @@ bool FindPreviewHandlerClsid(const std::wstring& extension, CLSID& clsid,
     return true;
 }
 
-ComPtr<IClassFactory> FactoryFor(const CLSID& clsid) {
-    if (auto it = g_factories.find(clsid); it != g_factories.end()) {
-        return it->second;
-    }
-    ComPtr<IClassFactory> factory;
-    HRESULT hr = CoGetClassObject(clsid, CLSCTX_LOCAL_SERVER, nullptr,
-                                  IID_PPV_ARGS(&factory));
-    if (FAILED(hr) || !factory) return {};
-    g_factories[clsid] = factory;
-    return factory;
-}
-
-void EvictFactory(const CLSID& clsid) {
-    g_factories.erase(clsid);
-}
-
-ComPtr<IUnknown> CreateHandler(const CLSID& clsid) {
+ComPtr<IUnknown> CreateHandler(const CLSID& clsid, const PreviewServerLifetime::Activation& activation) {
+    // The remote class factory holds a COM server lock until it is released.
     for (int attempt = 0; attempt < 2; ++attempt) {
-        ComPtr<IClassFactory> factory = FactoryFor(clsid);
-        if (factory) {
-            ComPtr<IUnknown> unknown;
-            const HRESULT hr = factory->CreateInstance(nullptr, IID_PPV_ARGS(&unknown));
-            if (SUCCEEDED(hr) && unknown) return unknown;
-            EvictFactory(clsid);
-            if (hr != kServerExecFailure && attempt == 0) break;
-            continue;
+        ComPtr<IClassFactory> factory;
+        HRESULT hr = CoGetClassObject(clsid, CLSCTX_LOCAL_SERVER, nullptr,
+                                      IID_PPV_ARGS(&factory));
+        ComPtr<IUnknown> handler;
+        if (SUCCEEDED(hr) && factory) {
+            activation.ObserveNextCall();
+            hr = factory->CreateInstance(nullptr, IID_PPV_ARGS(&handler));
         }
-        ComPtr<IUnknown> unknown;
-        HRESULT hr = CoCreateInstance(clsid, nullptr, CLSCTX_LOCAL_SERVER,
-                                      IID_PPV_ARGS(&unknown));
-        if (SUCCEEDED(hr) && unknown) return unknown;
+        if (SUCCEEDED(hr)) return handler;
         if (hr != kServerExecFailure) break;
     }
     return {};
@@ -444,21 +417,6 @@ bool PreviewHandlerHost::CanHost(const std::wstring& path) {
     return FindPreviewHandlerClsid(extension, clsid, true);
 }
 
-bool PreviewHandlerHost::CanHostPath(const std::wstring& path) const {
-    if (!worker_) return CanHost(path);
-    const std::wstring extension = ExtensionOf(path);
-    if (extension.empty() || pulse::preview::IsNativeExtension(extension) || ProviderCoolingDown(extension))
-        return false;
-#ifdef PULSE_PREVIEW_HANDLER_TESTING
-    {
-        std::lock_guard lock(g_test_hook_mutex);
-        if (g_test_open_hook) return true;
-    }
-#endif
-    CLSID clsid{};
-    return FindPreviewHandlerClsid(extension, clsid, true);
-}
-
 struct PreviewHandlerHost::WorkerState {
     struct Command {
         HWND owner = nullptr;
@@ -470,6 +428,8 @@ struct PreviewHandlerHost::WorkerState {
         bool enabled = false;
         bool app_active = true;
         bool immediate = false;
+        bool unblock_download = false;
+        bool reload = false;
     };
 
     ~WorkerState() {
@@ -480,6 +440,11 @@ struct PreviewHandlerHost::WorkerState {
     bool Stopped() {
         std::lock_guard lock(mutex);
         return stop;
+    }
+
+    bool OpeningCancelled() {
+        std::lock_guard lock(mutex);
+        return stop || !command.enabled || command.identity != pending_identity;
     }
 
     bool EnsureWindow() {
@@ -497,6 +462,26 @@ struct PreviewHandlerHost::WorkerState {
         // is inside a provider call. Cleared on WM_DESTROY so it cannot go stale.
         overlay.store(hwnd, std::memory_order_release);
         return hwnd != nullptr;
+    }
+
+    void RefreshOtherPreviews() {
+        std::array<std::shared_ptr<WorkerState>, kApartmentLimit> peers;
+        {
+            auto& pool = Apartments();
+            std::lock_guard lock(pool.mutex);
+            for (size_t i = 0; i < peers.size(); ++i)
+                peers[i] = std::static_pointer_cast<WorkerState>(pool.slots[i].owner);
+        }
+        for (const auto& peer : peers) {
+            if (!peer || peer.get() == this) continue;
+            std::lock_guard lock(peer->mutex);
+            if (peer->stop || !peer->command.enabled ||
+                !pulse::path::EqualInsensitive(peer->command.path, path)) continue;
+            peer->command.reload = true;
+            peer->BumpLocked();
+            if (peer->command.notify) InvalidateRect(peer->command.notify, nullptr, FALSE);
+            SetEvent(peer->wake);
+        }
     }
 
     bool OverlayOwnsForeground() const {
@@ -558,36 +543,32 @@ struct PreviewHandlerHost::WorkerState {
                      SWP_NOACTIVATE | (raise ? 0 : SWP_NOZORDER) |
                          (shown ? SWP_SHOWWINDOW : SWP_NOREDRAW));
         if (handler && shown && size_changed) {
-            ComPtr<IPreviewHandler> preview;
-            if (SUCCEEDED(handler->QueryInterface(IID_PPV_ARGS(&preview)))) {
-                RECT client{0, 0, width, height};
-                preview->SetRect(&client);
-            }
+            RECT client{0, 0, width, height};
+            handler->SetRect(&client);
         }
         if (handler && shown) pan.Enable(hwnd);
     }
 
     void Unload() {
+        if (server_lifetime) server_lifetime->ObservePreviewWindow(hwnd);
         pan.Disable();
-        if (handler) {
-            ComPtr<IPreviewHandler> preview;
-            if (SUCCEEDED(handler->QueryInterface(IID_PPV_ARGS(&preview))))
-                preview->Unload();
-            handler->Release();
-            handler = nullptr;
-        }
-        if (stream) {
-            stream->Release();
-            stream = nullptr;
-        }
-        if (site) {
-            site->Release();
-            site = nullptr;
-        }
+        if (initialized) handler->Unload();
+        initialized = false;
+        if (provider_site) provider_site->SetSite(nullptr);
+        provider_site.Reset();
+        handler.Reset();
+        stream.Reset();
+        site.Reset();
         shown = false;
     }
 
-    bool OpenCurrent() {
+    void ClosePreview() {
+        HideWindow();
+        Unload();
+        server_lifetime.reset();
+    }
+
+    State OpenCurrent(std::optional<fs::DownloadMark>& mark) {
         Unload();
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -597,7 +578,7 @@ struct PreviewHandlerHost::WorkerState {
         g_test_open_attempts.fetch_add(1, std::memory_order_relaxed);
         if (open_hook) {
             open_hook();
-            return false;
+            return State::Failed;
         }
         wchar_t delay_text[16]{};
         if (GetEnvironmentVariableW(L"PULSE_PREVIEW_HANDLER_TEST_DELAY_MS",
@@ -606,59 +587,57 @@ struct PreviewHandlerHost::WorkerState {
             if (delay > 0) Sleep(static_cast<DWORD>(std::min(delay, 10000)));
         }
 #endif
-        if (path.empty() || !EnsureWindow()) return false;
+        if (OpeningCancelled() || path.empty() || !EnsureWindow()) return State::Failed;
         CLSID clsid{};
-        if (!FindPreviewHandlerClsid(ExtensionOf(path), clsid)) return false;
-        ComPtr<IUnknown> unknown = CreateHandler(clsid);
-        if (!unknown || Stopped()) return false;
+        if (!FindPreviewHandlerClsid(ExtensionOf(path), clsid) || OpeningCancelled()) return State::Failed;
+        if (unblock_pending) {
+            if (!download_mark || !fs::UnblockDownload(path, *download_mark))
+                return State::UnblockFailed;
+            RefreshOtherPreviews();
+        }
+        mark = fs::ReadDownloadMark(path);
+        if (mark) return State::DownloadBlocked;
+        if (OpeningCancelled()) return State::Failed;
+        if (!server_lifetime) server_lifetime.emplace();
+        PreviewServerLifetime::Activation activation(*server_lifetime, clsid);
+        ComPtr<IUnknown> unknown = CreateHandler(clsid, activation);
+        if (!unknown || OpeningCancelled() || FAILED(unknown.As(&handler)) || !handler) return State::Failed;
 
-        site = new PreviewFrame(hwnd);
-        ComPtr<IObjectWithSite> object_with_site;
-        if (SUCCEEDED(unknown.As(&object_with_site)) && object_with_site)
-            object_with_site->SetSite(site);
+        if (SUCCEEDED(unknown.As(&provider_site)) && provider_site) {
+            site.Attach(new PreviewFrame(hwnd));
+            provider_site->SetSite(site.Get());
+        }
+        if (OpeningCancelled()) return State::Failed;
 
-        if (Stopped()) return false;
         const std::wstring open_path = ShellPath(path);
         const bool file_ok = InitWithFile(unknown.Get(), open_path);
         bool item_transport_failed = false;
-        const bool item_ok = !file_ok && !Stopped() && InitWithItem(unknown.Get(), open_path,
-            [this] { return Stopped(); }, item_transport_failed);
+        const bool item_ok = !file_ok && !OpeningCancelled() && InitWithItem(unknown.Get(), open_path,
+            [this] { return OpeningCancelled(); }, item_transport_failed);
         // A lost reply leaves initialization outcome unknown. Retire this
         // preview instead of initializing the same handler through a fallback.
-        const bool stream_ok = !file_ok && !item_ok && !item_transport_failed && !Stopped() &&
-            InitWithStream(unknown.Get(), open_path, &stream);
-        ComPtr<IPreviewHandler> preview;
-        if (Stopped() || !(file_ok || item_ok || stream_ok) || FAILED(unknown.As(&preview)) || !preview) {
-            Unload();
-            return false;
-        }
-        handler = unknown.Detach();
+        const bool stream_ok = !file_ok && !item_ok && !item_transport_failed && !OpeningCancelled() &&
+            InitWithStream(unknown.Get(), open_path, stream.GetAddressOf());
+        initialized = file_ok || item_ok || stream_ok;
+        if (!initialized || OpeningCancelled()) return State::Failed;
+
         shown = true;
         PlaceOverlay();
         pan.Disable();
         RECT client{};
         GetClientRect(hwnd, &client);
         if (client.right <= client.left || client.bottom <= client.top ||
-            FAILED(preview->SetWindow(hwnd, &client))) {
-            Unload();
-            HideWindow();
-            return false;
-        }
-        if (Stopped()) return false;
+            FAILED(handler->SetWindow(hwnd, &client)) || OpeningCancelled()) return State::Failed;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        if (FAILED(preview->DoPreview()) || Stopped()) {
-            Unload();
-            HideWindow();
-            return false;
-        }
-        preview->SetRect(&client);
-        if (Stopped()) return false;
+        if (FAILED(handler->DoPreview()) || OpeningCancelled()) return State::Failed;
+        handler->SetRect(&client);
+        if (OpeningCancelled()) return State::Failed;
         // Office handlers may paint directly into the host. Wake their child
         // windows without erasing the pixels DoPreview has already produced.
         RedrawWindow(hwnd, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE);
         pan.Enable(hwnd);
-        return true;
+        return State::Shown;
     }
 
     // Callers hold mutex. Bumping the version makes the apartment re-read the
@@ -694,6 +673,9 @@ struct PreviewHandlerHost::WorkerState {
     std::wstring path;
     std::wstring identity;
     std::wstring pending_identity;
+    State completed_state = State::Idle;
+    std::optional<fs::DownloadMark> download_mark;
+    bool unblock_pending = false;
     // The request the apartment is opening right now. Written by the worker and
     // read by the owner's watchdog, so both sides go through mutex. Empty while
     // the apartment has nothing in flight.
@@ -708,15 +690,34 @@ struct PreviewHandlerHost::WorkerState {
     int placed_y = INT_MIN;
     int placed_w = 0;
     int placed_h = 0;
-    IUnknown* handler = nullptr;
-    IUnknown* stream = nullptr;
-    IUnknown* site = nullptr;
+    std::optional<PreviewServerLifetime> server_lifetime;
+    ComPtr<IPreviewHandler> handler;
+    ComPtr<IObjectWithSite> provider_site;
+    ComPtr<IUnknown> stream;
+    ComPtr<PreviewFrame> site;
+    bool initialized = false;
     PreviewHandlerPan pan;
 };
+
+bool PreviewHandlerHost::CanHostPath(const std::wstring& path) const {
+    if (!worker_ || worker_->Stopped()) return CanHost(path);
+    const std::wstring extension = ExtensionOf(path);
+    if (extension.empty() || pulse::preview::IsNativeExtension(extension) || ProviderCoolingDown(extension))
+        return false;
+#ifdef PULSE_PREVIEW_HANDLER_TESTING
+    {
+        std::lock_guard lock(g_test_hook_mutex);
+        if (g_test_open_hook) return true;
+    }
+#endif
+    CLSID clsid{};
+    return FindPreviewHandlerClsid(extension, clsid, true);
+}
 
 PreviewHandlerHost::PreviewHandlerHost() = default;
 
 PreviewHandlerHost::~PreviewHandlerHost() {
+    CancelWatchdog();
     const auto worker = std::move(worker_);
     if (!worker) return;
     std::wstring extension;
@@ -730,8 +731,10 @@ PreviewHandlerHost::~PreviewHandlerHost() {
         auto& pool = Apartments();
         std::lock_guard lock(pool.mutex);
         auto& slot = pool.slots[worker->slot];
-        slot.retired = true;
-        slot.blocked_extension = std::move(extension);
+        if (slot.owner.get() == worker.get()) {
+            slot.retired = true;
+            slot.blocked_extension = std::move(extension);
+        }
     }
     DetachOverlay(worker->overlay.load(std::memory_order_acquire));
     SetEvent(worker->wake);
@@ -741,7 +744,10 @@ PreviewHandlerHost::~PreviewHandlerHost() {
 }
 
 void PreviewHandlerHost::EnsureWorker() {
-    if (worker_) return;
+    if (auto worker = worker_) {
+        if (!worker->Stopped()) return;
+        worker_.reset();
+    }
     const uint32_t slot_index = ReserveApartment();
     if (slot_index == kApartmentLimit) {
         unavailable_state_ = State::Failed;
@@ -781,6 +787,11 @@ PreviewHandlerHost::State PreviewHandlerHost::state() const {
     return worker_ ? worker_->state.load(std::memory_order_acquire) : unavailable_state_;
 }
 
+bool PreviewHandlerHost::UseNativeFallback(const std::wstring& path, State state) {
+    return state == State::DownloadBlocked || state == State::UnblockFailed ||
+        (state == State::Failed && ExtensionOf(path) == L".docx");
+}
+
 void PreviewHandlerHost::SetNotifyWindow(HWND hwnd) {
     notify_ = hwnd;
     if (!hwnd) {
@@ -794,15 +805,15 @@ void PreviewHandlerHost::SetNotifyWindow(HWND hwnd) {
         worker_->BumpLocked();
     }
     SetEvent(worker_->wake);
+    UpdateWatchdog();
 }
 
-void PreviewHandlerHost::Publish(bool enabled, HWND owner, const RECT& bounds,
+bool PreviewHandlerHost::Publish(bool enabled, HWND owner, const RECT& bounds,
                                  const std::wstring& path, const std::wstring& identity,
                                  DWORD attrs, bool immediate) {
     // A hide must not spawn an apartment of its own.
-    if (!enabled && !worker_) return;
-    EnsureWorker();
-    if (!worker_) return;
+    if (enabled) EnsureWorker();
+    if (!worker_) return false;
     WorkerState::Command command;
     command.owner = owner;
     command.notify = notify_;
@@ -815,10 +826,19 @@ void PreviewHandlerHost::Publish(bool enabled, HWND owner, const RECT& bounds,
     command.immediate = immediate;
     {
         std::lock_guard<std::mutex> lock(worker_->mutex);
+        if (worker_->stop) return false;
+        if (enabled && worker_->command.enabled && worker_->command.identity == identity) {
+            command.unblock_download = worker_->command.unblock_download;
+            command.reload = worker_->command.reload;
+        } else if (enabled) {
+            worker_->state.store(State::Loading, std::memory_order_release);
+        }
         worker_->command = std::move(command);
         worker_->BumpLocked();
     }
     SetEvent(worker_->wake);
+    UpdateWatchdog();
+    return true;
 }
 
 void PreviewHandlerHost::Hide() {
@@ -840,6 +860,21 @@ void PreviewHandlerHost::Reset() {
     last_bounds_ = {};
 }
 
+void PreviewHandlerHost::UnblockDownload() {
+    auto worker = worker_;
+    if (!worker || !last_enabled_) return;
+    {
+        std::lock_guard<std::mutex> lock(worker->mutex);
+        if (worker->stop || !worker->command.enabled || worker->command.identity != last_identity_ ||
+            worker->state.load(std::memory_order_acquire) != State::DownloadBlocked) return;
+        worker->command.unblock_download = true;
+        worker->state.store(State::Loading, std::memory_order_release);
+        worker->BumpLocked();
+    }
+    SetEvent(worker->wake);
+    UpdateWatchdog();
+}
+
 void PreviewHandlerHost::Reposition() {
     auto worker = worker_;
     if (!worker || !last_enabled_) return;
@@ -849,6 +884,7 @@ void PreviewHandlerHost::Reposition() {
         worker->BumpLocked();
     }
     SetEvent(worker->wake);
+    UpdateWatchdog();
 }
 
 void PreviewHandlerHost::NotifyAppActivate(bool active) {
@@ -861,6 +897,7 @@ void PreviewHandlerHost::NotifyAppActivate(bool active) {
         worker_->BumpLocked();
     }
     SetEvent(worker_->wake);
+    UpdateWatchdog();
 }
 
 void PreviewHandlerHost::Sync(HWND owner, const D2D1_RECT_F& bounds, const std::wstring& path,
@@ -872,6 +909,7 @@ void PreviewHandlerHost::Sync(HWND owner, const D2D1_RECT_F& bounds, const std::
     const std::wstring identity = path + L"\n" + std::to_wstring(generation) + L":" +
         std::to_wstring(modified) + L":" + std::to_wstring(size);
     if (RetireStalledApartment(identity, enabled)) return;
+    UpdateWatchdog();
     (void)dark;
     (void)bg;
     (void)fg;
@@ -893,9 +931,7 @@ void PreviewHandlerHost::Sync(HWND owner, const D2D1_RECT_F& bounds, const std::
     const bool same_bounds = EqualRect(&target, &last_bounds_) != FALSE;
     if (last_enabled_ && owner == last_owner_ && identity == last_identity_ && same_bounds)
         return;
-    const bool new_content = !last_enabled_ || identity != last_identity_;
-    EnsureWorker();
-    if (!worker_) {
+    if (!Publish(true, owner, target, path, identity, attrs, immediate)) {
         // Another host can claim the last slot between eligibility and Sync.
         // Repaint once so the caller re-evaluates CanHostPath and takes fallback.
         InvalidateRect(owner, nullptr, FALSE);
@@ -906,8 +942,40 @@ void PreviewHandlerHost::Sync(HWND owner, const D2D1_RECT_F& bounds, const std::
     last_bounds_ = target;
     last_identity_ = identity;
     last_path_ = path;
-    if (new_content) worker_->state.store(State::Loading, std::memory_order_release);
-    Publish(true, owner, target, path, identity, attrs, immediate);
+}
+
+void PreviewHandlerHost::CancelWatchdog() {
+    if (!watchdog_timer_) return;
+    KillTimer(nullptr, watchdog_timer_);
+    g_preview_watchdogs.erase(watchdog_timer_);
+    watchdog_timer_ = 0;
+}
+
+void PreviewHandlerHost::UpdateWatchdog() {
+    bool pending = false;
+    if (auto worker = worker_) {
+        std::lock_guard lock(worker->mutex);
+        pending = !worker->stop &&
+            (worker->state.load(std::memory_order_acquire) == State::Loading ||
+             worker->applied_version.load(std::memory_order_acquire) != worker->command_version ||
+             worker->opens_started.load(std::memory_order_acquire) !=
+                 worker->opens_finished.load(std::memory_order_acquire));
+    }
+    if (!pending) CancelWatchdog();
+    else if (!watchdog_timer_) {
+        watchdog_timer_ = SetTimer(nullptr, 0, kWatchdogIntervalMs, WatchdogTimer);
+        if (watchdog_timer_) g_preview_watchdogs.emplace(watchdog_timer_, this);
+    }
+}
+
+void CALLBACK PreviewHandlerHost::WatchdogTimer(HWND, UINT, UINT_PTR id, DWORD) {
+    const auto found = g_preview_watchdogs.find(id);
+    if (found == g_preview_watchdogs.end()) return;
+    auto* host = found->second;
+    if (host->RetireStalledApartment(host->last_identity_, host->last_enabled_))
+        host->CancelWatchdog();
+    else
+        host->UpdateWatchdog();
 }
 
 PreviewHandlerHost::ResourceUsage PreviewHandlerHost::Resources() {
@@ -945,9 +1013,10 @@ bool PreviewHandlerHost::RetireStalledApartment(const std::wstring& requested_id
 
     // An apartment is stuck when either the provider open it started never came
     // back, or a command sent to it was never applied.
-    bool stalled = worker->opens_started.load(std::memory_order_acquire) >
-            worker->opens_finished.load(std::memory_order_acquire) &&
-        now - worker->open_started_tick.load(std::memory_order_acquire) >= budget;
+    const bool opening = worker->opens_started.load(std::memory_order_acquire) >
+        worker->opens_finished.load(std::memory_order_acquire);
+    const auto started = worker->open_started_tick.load(std::memory_order_acquire);
+    bool stalled = opening && now >= started && now - started >= budget;
     ULONGLONG sent = 0;
     {
         std::lock_guard<std::mutex> lock(worker->mutex);
@@ -958,7 +1027,7 @@ bool PreviewHandlerHost::RetireStalledApartment(const std::wstring& requested_id
         }
     }
     if (!stalled) return false;
-    if (sent && now - sent < budget) return false;
+    if (sent && (now < sent || now - sent < budget)) return false;
 
     // Remember the provider, so the pane asks the thumbnail path instead of
     // queueing behind the same provider on a fresh apartment.
@@ -968,8 +1037,10 @@ bool PreviewHandlerHost::RetireStalledApartment(const std::wstring& requested_id
         auto& pool = Apartments();
         std::lock_guard lock(pool.mutex);
         auto& slot = pool.slots[worker->slot];
-        slot.retired = true;
-        slot.blocked_extension = extension;
+        if (slot.owner.get() == worker.get()) {
+            slot.retired = true;
+            slot.blocked_extension = extension;
+        }
     }
     DetachOverlay(worker->overlay.load(std::memory_order_acquire));
     {
@@ -978,6 +1049,7 @@ bool PreviewHandlerHost::RetireStalledApartment(const std::wstring& requested_id
     }
     SetEvent(worker->wake);
     worker_.reset();
+    CancelWatchdog();
     // The next paint re-reads CanHost, which now reports the cooldown, and
     // publishes again only once the provider is allowed back. Ask for that frame
     // now: this one is already inside the caller's paint and still holds the
@@ -1041,7 +1113,10 @@ DWORD WINAPI PreviewHandlerHost::WorkerMain(void* parameter) {
     const HRESULT com_result = CoInitializeEx(nullptr,
         COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(com_result)) {
+        std::lock_guard lock(self->mutex);
+        self->stop = true;
         self->state.store(State::Failed, std::memory_order_release);
+        if (self->command.notify) InvalidateRect(self->command.notify, nullptr, FALSE);
         return 0;
     }
 
@@ -1058,13 +1133,16 @@ DWORD WINAPI PreviewHandlerHost::WorkerMain(void* parameter) {
             stop = self->stop;
             version = self->command_version;
             command = self->command;
+            if (version != applied_version) {
+                self->command.unblock_download = false;
+                self->command.reload = false;
+            }
         }
         if (stop) break;
 
         if (version != applied_version) {
             if (command.owner != self->owner && self->hwnd) {
-                self->Unload();
-                self->HideWindow();
+                self->ClosePreview();
                 DestroyWindow(self->hwnd);
                 self->hwnd = nullptr;
             }
@@ -1075,32 +1153,35 @@ DWORD WINAPI PreviewHandlerHost::WorkerMain(void* parameter) {
             self->attrs = command.attrs;
             self->app_active = command.app_active;
             if (!command.enabled) {
-                self->Unload();
-                self->HideWindow();
+                self->ClosePreview();
                 self->identity.clear();
                 self->pending_identity.clear();
+                self->download_mark.reset();
+                self->unblock_pending = false;
+                self->completed_state = State::Idle;
                 {
                     std::lock_guard<std::mutex> lock(self->mutex);
                     self->working_identity.clear();
                 }
                 open_due.reset();
                 self->state.store(State::Idle, std::memory_order_release);
-            } else if (command.identity == self->identity) {
+            } else if (command.identity == self->identity && !command.unblock_download && !command.reload) {
                 self->pending_identity.clear();
                 open_due.reset();
                 self->shown = self->handler != nullptr;
-                self->state.store(self->shown ? State::Shown : State::Failed,
-                                  std::memory_order_release);
+                self->state.store(self->completed_state, std::memory_order_release);
                 self->PlaceOverlay();
-            } else if (command.identity != self->pending_identity) {
+            } else if (command.identity != self->pending_identity || command.reload) {
                 self->HideWindow();
+                self->unblock_pending = command.unblock_download && command.identity == self->identity;
+                if (self->unblock_pending || command.reload) self->identity.clear();
                 self->pending_identity = command.identity;
                 {
                     std::lock_guard<std::mutex> lock(self->mutex);
                     self->working_identity = command.identity;
                 }
                 open_due = std::chrono::steady_clock::now() + std::chrono::milliseconds(
-                    command.immediate ? 0 : kOpenDelayMs);
+                    command.immediate || self->unblock_pending ? 0 : kOpenDelayMs);
                 self->state.store(State::Loading, std::memory_order_release);
             } else {
                 self->PlaceOverlay();
@@ -1116,7 +1197,11 @@ DWORD WINAPI PreviewHandlerHost::WorkerMain(void* parameter) {
             self->open_started_tick.store(GetTickCount64(), std::memory_order_release);
             self->opens_started.fetch_add(1, std::memory_order_release);
 
-            const bool opened = self->OpenCurrent();
+            self->identity.clear();
+            std::optional<fs::DownloadMark> mark;
+            const State result = self->OpenCurrent(mark);
+            const bool opened = result == State::Shown;
+            if (!opened) self->ClosePreview();
             self->opens_finished.fetch_add(1, std::memory_order_release);
             ClearSlowProvider(ExtensionOf(self->path));
             bool current = false;
@@ -1129,23 +1214,22 @@ DWORD WINAPI PreviewHandlerHost::WorkerMain(void* parameter) {
             if (current) {
                 self->identity = opening_identity;
                 self->pending_identity.clear();
-                self->state.store(opened ? State::Shown : State::Failed,
-                                  std::memory_order_release);
-                if (!opened) self->HideWindow();
+                self->download_mark = std::move(mark);
+                self->completed_state = result;
+                self->state.store(result, std::memory_order_release);
                 {
                     std::lock_guard lock(self->mutex);
                     if (!self->stop && self->command.notify)
                         InvalidateRect(self->command.notify, nullptr, FALSE);
                 }
-            } else {
-                self->Unload();
-                self->HideWindow();
+            } else if (opened) {
+                self->ClosePreview();
             }
             open_due.reset();
             continue;
         }
 
-        DWORD timeout = INFINITE;
+        DWORD timeout = command.enabled ? INFINITE : kIdleApartmentMs;
         if (open_due) {
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                 *open_due - std::chrono::steady_clock::now()).count();
@@ -1153,6 +1237,13 @@ DWORD WINAPI PreviewHandlerHost::WorkerMain(void* parameter) {
         }
         const DWORD wait = MsgWaitForMultipleObjectsEx(
             1, &self->wake, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (wait == WAIT_TIMEOUT && !command.enabled) {
+            std::lock_guard lock(self->mutex);
+            if (self->command_version == applied_version) {
+                self->stop = true;
+                break;
+            }
+        }
         if (wait == WAIT_OBJECT_0 + 1) {
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&message);
@@ -1161,12 +1252,10 @@ DWORD WINAPI PreviewHandlerHost::WorkerMain(void* parameter) {
         }
     }
 
-    self->Unload();
-    self->HideWindow();
+    self->ClosePreview();
     if (self->hwnd) DestroyWindow(self->hwnd);
     self->hwnd = nullptr;
     self->state.store(State::Idle, std::memory_order_release);
-    g_factories.clear();
     CoUninitialize();
     return 0;
 }

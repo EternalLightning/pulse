@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #pragma once
+#include "../common/path_utils.h"
 // Drives that behave like network storage although Windows reports them as
 // local: cloud drives mounted through a user-mode file system (WinFsp, Dokan,
 // CBFS: Baidu's virtual disk, CloudDrive, rclone, Google Drive, ...). Their
@@ -44,6 +45,12 @@ inline wchar_t DriveLetterOf(std::wstring_view path) {
     const wchar_t c = path[0];
     if (c >= L'a' && c <= L'z') return static_cast<wchar_t>(c - L'a' + L'A');
     return c >= L'A' && c <= L'Z' ? c : 0;
+}
+
+inline bool IsOpticalDriveRoot(std::wstring_view path) {
+    if (!pulse::path::IsDriveRootPath(path)) return false;
+    const wchar_t root[] = {DriveLetterOf(path), L':', L'\\', L'\0'};
+    return GetDriveTypeW(root) == DRIVE_CDROM;
 }
 
 namespace detail {

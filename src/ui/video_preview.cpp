@@ -16,7 +16,6 @@
 #include <cwctype>
 #include <deque>
 #include <mutex>
-#include <thread>
 #include <utility>
 
 #pragma comment(lib, "mfuuid.lib")
@@ -26,6 +25,7 @@ using Microsoft::WRL::ComPtr;
 namespace {
 constexpr wchar_t kVideoClass[] = L"Pulse.VideoPreview";
 constexpr UINT kRetireVideo = WM_APP + 87;
+constexpr UINT kVideoChanged = WM_APP + 88;
 
 struct Event {
     MFP_EVENT_TYPE type{};
@@ -36,6 +36,7 @@ struct Event {
 // Callback never touches the player, a window, or QuickPreviewWindow.
 class Events final : public IMFPMediaPlayerCallback {
 public:
+    explicit Events(std::shared_ptr<void> wake) : wake_(std::move(wake)) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
         if (!out) return E_POINTER;
         *out = nullptr;
@@ -58,6 +59,7 @@ public:
             event.item = reinterpret_cast<MFP_MEDIAITEM_CREATED_EVENT*>(header)->pMediaItem;
         std::lock_guard lock(mutex_);
         if (events_.size() < 64) events_.push_back(std::move(event));
+        SetEvent(wake_.get());
     }
     std::deque<Event> Take() {
         std::lock_guard lock(mutex_);
@@ -67,6 +69,7 @@ private:
     std::atomic<ULONG> refs_{1};
     std::mutex mutex_;
     std::deque<Event> events_;
+    std::shared_ptr<void> wake_;
 };
 
 int64_t Position(IMFPMediaPlayer* player, bool duration) {
@@ -89,11 +92,13 @@ struct VideoPreview::Shared {
     std::atomic<bool> stop{false};
     std::atomic<bool> finished{false};
     std::atomic<bool> repaint{true};
+    std::shared_ptr<void> wake{CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle};
     HWND child = nullptr;
     bool playing = true;
     bool seek_pending = false;
     double seek_fraction = 0;
     unsigned steps = 0;
+    void Signal() const { SetEvent(wake.get()); }
 #ifdef PULSE_VIDEO_PREVIEW_TESTING
     std::function<void()> worker_hook;
 #endif
@@ -175,15 +180,25 @@ LRESULT CALLBACK VideoPreview::VideoProc(HWND hwnd, UINT message, WPARAM wparam,
             DestroyWindow(hwnd);
         return 0;
     }
+    if (message == kVideoChanged) {
+        if (holder && holder->get() == reinterpret_cast<Shared*>(lparam) &&
+            !(*holder)->stop.load() && IsWindowVisible(parent) && !IsIconic(parent))
+            InvalidateRect(parent, nullptr, FALSE);
+        return 0;
+    }
     if (message == WM_NCDESTROY && holder) {
         (*holder)->stop.store(true);
+        (*holder)->Signal();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         delete holder;
     }
     switch (message) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
-        if (holder) (*holder)->repaint.store(true);
+        if (holder) {
+            (*holder)->repaint.store(true);
+            (*holder)->Signal();
+        }
         PAINTSTRUCT paint{};
         BeginPaint(hwnd, &paint);
         EndPaint(hwnd, &paint);
@@ -202,6 +217,11 @@ LRESULT CALLBACK VideoPreview::VideoProc(HWND hwnd, UINT message, WPARAM wparam,
 void VideoPreview::Open(HWND owner, const std::wstring& path) {
     Reset();
     state_ = std::make_shared<Shared>();
+    if (!state_->wake) {
+        state_->snapshot.error = E_OUTOFMEMORY;
+        state_->finished.store(true);
+        return;
+    }
     auto& pool = WorkerPool();
     std::lock_guard admission(pool.mutex);
     pool.Reap();
@@ -249,7 +269,10 @@ void VideoPreview::Open(HWND owner, const std::wstring& path) {
 }
 
 void VideoPreview::Reset() {
-    if (state_) state_->stop.store(true);
+    if (state_) {
+        state_->stop.store(true);
+        if (state_->wake) state_->Signal();
+    }
     if (child_) {
         ShowWindow(child_, SW_HIDE);
         // Retire the render target only after MFPlay has released it. The child
@@ -283,6 +306,7 @@ void VideoPreview::Play(bool playing) {
         state_->seek_fraction = 0;
         state_->seek_pending = true;
     }
+    state_->Signal();
 }
 void VideoPreview::Seek(double fraction) {
     if (!state_) return;
@@ -292,6 +316,7 @@ void VideoPreview::Seek(double fraction) {
     state_->seek_pending = true;
     state_->steps = 0;
     state_->snapshot.control_error = S_OK;
+    state_->Signal();
 }
 void VideoPreview::Step() {
     if (!state_) return;
@@ -301,6 +326,7 @@ void VideoPreview::Step() {
     state_->snapshot.playing = false;
     state_->steps = (std::min)(state_->steps + 1, 16u);
     state_->snapshot.control_error = S_OK;
+    state_->Signal();
 }
 
 void VideoPreview::Run(std::shared_ptr<Shared> state, std::wstring path) {
@@ -319,11 +345,18 @@ void VideoPreview::Run(std::shared_ptr<Shared> state, std::wstring path) {
     HMODULE library = nullptr;
     ComPtr<IMFPMediaPlayer> player;
     ComPtr<Events> events;
+    auto notify = [&] {
+        if (!state->stop.load())
+            PostMessageW(state->child, kVideoChanged, 0, reinterpret_cast<LPARAM>(state.get()));
+    };
     auto fail = [&](HRESULT hr) {
-        std::lock_guard lock(state->mutex);
-        state->snapshot.error = hr;
-        state->snapshot.ready = false;
-        state->snapshot.playing = false;
+        {
+            std::lock_guard lock(state->mutex);
+            state->snapshot.error = hr;
+            state->snapshot.ready = false;
+            state->snapshot.playing = false;
+        }
+        notify();
     };
     if (FAILED(com)) { fail(com); return; }
     library = LoadLibraryExW(L"mfplay.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -333,7 +366,7 @@ void VideoPreview::Run(std::shared_ptr<Shared> state, std::wstring path) {
         GetProcAddress(library, "MFPCreateMediaPlayer")) : nullptr;
     HRESULT hr = create ? S_OK : HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
     if (SUCCEEDED(hr) && !state->stop.load()) {
-        events.Attach(new Events());
+        events.Attach(new Events(state->wake));
         hr = create(nullptr, FALSE, MFP_OPTION_FREE_THREADED_CALLBACK,
             events.Get(), state->child, &player);
         // MFPlay resolves a URL and rejects filesystem extended-length prefixes.
@@ -347,6 +380,7 @@ void VideoPreview::Run(std::shared_ptr<Shared> state, std::wstring path) {
     bool ended = false;
     bool operation_error = false;
     uint32_t stepped = 0;
+    State last_published;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     while (SUCCEEDED(hr) && player && !state->stop.load()) {
         for (const auto& event : events->Take()) {
@@ -461,7 +495,7 @@ void VideoPreview::Run(std::shared_ptr<Shared> state, std::wstring path) {
                 state->steps = 0;
             }
         }
-        if ((!ready || busy) && std::chrono::steady_clock::now() > deadline) {
+        if ((!ready || busy) && std::chrono::steady_clock::now() >= deadline) {
             if (!ready) {
                 hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT); fail(hr); break;
             }
@@ -478,7 +512,24 @@ void VideoPreview::Run(std::shared_ptr<Shared> state, std::wstring path) {
         }
         // Repaint paused frames as well after exposure/resize; no provider calls on UI.
         if (ready && state->repaint.exchange(false)) player->UpdateVideo();
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        bool changed = false;
+        {
+            std::lock_guard lock(state->mutex);
+            if (!(state->snapshot == last_published)) {
+                last_published = state->snapshot;
+                changed = true;
+            }
+        }
+        if (changed) notify();
+        DWORD wait = INFINITE;
+        if (!ready || busy) {
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            wait = static_cast<DWORD>((std::max)(int64_t{0}, remaining));
+        }
+        if (want_play && !operation_error && (ready || busy))
+            wait = (std::min)(wait, DWORD{50});
+        WaitForSingleObject(state->wake.get(), wait);
     }
     if (player) player->Shutdown();
     player.Reset();

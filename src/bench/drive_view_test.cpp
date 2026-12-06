@@ -94,6 +94,17 @@ int wmain() {
     check(contains(home, app::CmdOpen) && contains(home, app::CmdOpenInNewTab) &&
           contains(home, app::CmdCopyPath) && contains(home, app::CmdProperties),
           "home drive cards have path commands");
+    const auto optical = app::BuildBreadcrumbMenu(true, true, true);
+    check(contains(optical, app::CmdEjectDrive) && !contains(home, app::CmdEjectDrive) &&
+          !contains(app::BuildBreadcrumbMenu(true), app::CmdEjectDrive),
+          "home and breadcrumb menus offer eject only for optical drives");
+    app::AppendEjectDriveCommand(items, false);
+    check(!contains(items, app::CmdEjectDrive), "ordinary and multi-selection item menus omit eject");
+    app::AppendEjectDriveCommand(items, true);
+    app::OrganizeItemMenu(items);
+    check(position(app::CmdEjectDrive) + 1 == position(app::CmdProperties) &&
+          items[position(app::CmdEjectDrive)].text == L"弹出",
+          "optical item menu has a localized eject command before properties");
     check(contains(app::BuildRecyclePlaceMenu(true), app::CmdEmptyRecycle),
           "home recycle card has recycle commands");
     app::Tab selection;

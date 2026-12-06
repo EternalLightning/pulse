@@ -29,7 +29,7 @@ void app::SetFilePickerFolderViews(ui::FilePickerSpec& spec, const AppPrefs& pre
 }
 
 bool PickPulsePath(AppState& state, HWND owner, ui::FilePickerSpec spec, std::wstring& path,
-                   const std::function<bool(const std::wstring&)>& validate) {
+                   const std::function<bool(const std::wstring&)>& validate, bool resolve_shortcut) {
     if (spec.mode == ui::PickerMode::Save) return false;
     spec.modal_owner = true;
     spec.visibility = {state.appPrefs.show_hidden_files, state.appPrefs.show_protected_os_files};
@@ -43,8 +43,9 @@ bool PickPulsePath(AppState& state, HWND owner, ui::FilePickerSpec spec, std::ws
     std::future<std::wstring> pending;
     std::wstring selected_path;
     spec.begin_submit = [&](const ui::FilePickerResult& choice) {
-        std::packaged_task<std::wstring()> check([mode = spec.mode, chosen = choice.paths.front(), validate]() mutable {
-            if (mode == ui::PickerMode::Open &&
+        std::packaged_task<std::wstring()> check([mode = spec.mode, chosen = choice.paths.front(), validate,
+                                                resolve_shortcut]() mutable {
+            if (resolve_shortcut && mode == ui::PickerMode::Open &&
                 _wcsicmp(std::filesystem::path(chosen).extension().c_str(), L".lnk") == 0) {
                 fs::DirEntry shortcut;
                 if (!app::ResolveLink(fs::NormalizePath(chosen), shortcut)) return std::wstring{};

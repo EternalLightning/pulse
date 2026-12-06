@@ -145,6 +145,9 @@ struct QuickPreviewAppearanceProbe {
 
 namespace pulse::index {
 struct ContentRefreshTestPeer {
+    static void SetGeneration(ContentSearchClient& client, uint64_t generation) {
+        client.generation_.store(generation);
+    }
     static void Queue(ContentSearchClient& client, ContentSearchUpdate update) {
         std::lock_guard lock(client.updates_mu_);
         client.updates_.push_back(std::move(update));
@@ -175,7 +178,7 @@ bool RowPixelMatches(pulse::GlobalSearchWindowTestPeer::State& state, int row, U
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
     if (SUCCEEDED(result)) result = dc->CreateBitmap(D2D1::SizeU(1, 1), nullptr, 0, properties, &sample);
     const UINT sample_x = static_cast<UINT>(state.Px(static_cast<float>(x)));
-    const UINT y = static_cast<UINT>(state.Px(136 + static_cast<float>(row) * 88 - state.scroll_y + offset));
+    const UINT y = static_cast<UINT>(state.Px(state.ResultLayout().ItemRect(row).top + offset));
     const D2D1_RECT_U area{sample_x, y, sample_x + 1, y + 1};
     if (SUCCEEDED(result)) result = sample->CopyFromBitmap(nullptr, bitmap.Get(), &area);
     D2D1_MAPPED_RECT pixel{};
@@ -278,10 +281,188 @@ int wmain(int argc, wchar_t** argv) {
     const bool text_render_only = argc > 1 && std::wstring_view(argv[1]) == L"--text-render-only";
     const bool storage_isolation_only = argc > 1 && std::wstring_view(argv[1]) == L"--storage-isolation-only";
     const bool mouse_only = argc > 1 && std::wstring_view(argv[1]) == L"--mouse-hit-test";
-    std::filesystem::path output = argc > 1 && std::wstring_view(argv[1]) != L"--routing-only" && !smooth_only && !storage_isolation_only && !appearance_only && !text_render_only && !mouse_only
+    const bool order_only = argc > 1 && std::wstring_view(argv[1]) == L"--result-order";
+    std::filesystem::path output = argc > 1 && std::wstring_view(argv[1]) != L"--routing-only" && !smooth_only && !storage_isolation_only && !appearance_only && !text_render_only && !mouse_only && !order_only
         ? argv[1] : L"bench_data/global-search-window";
     int failed = 0;
     const auto check = [&](bool ok, const char* label) { std::cout << (ok ? "[PASS] " : "[FAIL] ") << label << '\n'; if (!ok) ++failed; };
+    if (order_only) {
+        using namespace pulse::global_search;
+        using State = pulse::GlobalSearchWindowTestPeer::State;
+        using Focus = State::Focus;
+        pulse::GlobalSearchWindow window;
+        window.SetAppearance(false, pulse::ui::WindowEffect::None, L"", D2D1::ColorF(0x0078d4));
+        auto& state = pulse::GlobalSearchWindowTestPeer::Get(window);
+        WNDCLASSW cls{};
+        cls.lpfnWndProc = State::WindowProc;
+        cls.hInstance = GetModuleHandleW(nullptr);
+        cls.lpszClassName = L"Pulse.GlobalSearch.OrderFixture";
+        RegisterClassW(&cls);
+        state.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, cls.lpszClassName, L"",
+            WS_POPUP | WS_CLIPCHILDREN, 100, 100, 380, 488, nullptr, nullptr, cls.hInstance, &state);
+        state.edit = pulse::ui::CreateChildEdit(state.hwnd);
+        check(state.hwnd && state.edit, "create narrow production search controls");
+        if (state.hwnd && state.edit) {
+            ShowWindow(state.hwnd, SW_SHOW);
+            state.Layout();
+            const auto filetime = [](WORD day) {
+                const SYSTEMTIME time{2026, 11, 0, day, 12, 0, 0, 0};
+                SYSTEMTIME utc{};
+                FILETIME ft{};
+                TzSpecificLocalTimeToSystemTime(nullptr, &time, &utc);
+                SystemTimeToFileTime(&utc, &ft);
+                return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+            };
+            state.local_ready = state.network_ready = true;
+            state.local_result.hits = {
+                {L"C:\\Example\\item10.TXT", L"item10.TXT", false, 300, filetime(25)},
+                {L"C:\\Example\\item2.txt", L"item2.txt", false, 0, filetime(27)},
+                {L"C:\\other\\archive.zip", L"archive.zip", false, 900, filetime(25)},
+                {L"C:\\OTHER\\a.folder", L"a.folder", true, 0, 0},
+            };
+            state.local_result.total = state.local_result.hits.size();
+            state.MergeFilenames();
+            state.motion_override = 0;
+            state.FocusControl(Focus::Sort);
+            PostMessageW(state.hwnd, WM_KEYDOWN, VK_DOWN, 0);
+            PostMessageW(state.hwnd, WM_KEYDOWN, VK_RETURN, 0);
+            state.Key(VK_RETURN);
+            check(state.sort == Sort::Name && state.rows[2].name == L"item2.txt" && state.rows[3].name == L"item10.TXT",
+                "keyboard dropdown applies natural filename sorting");
+            check(state.rows[static_cast<size_t>(state.selected)].name == L"item10.TXT",
+                "changing sort preserves selected file");
+
+            state.network_result.hits = {{L"C:\\Other\\0.pdf", L"0.pdf", false, 500, filetime(27)}};
+            state.network_result.total = state.network_result.hits.size();
+            state.MergeFilenames();
+            check(state.rows.front().name == L"0.pdf" && state.rows[static_cast<size_t>(state.selected)].name == L"item10.TXT",
+                "a late provider result is sorted without changing selected file");
+            state.ApplyOrderCommand(Focus::Sort, static_cast<int>(Sort::Size) + 1);
+            check(state.rows.front().name == L"item2.txt" && state.rows.back().directory,
+                "size sort recognizes zero-byte files and keeps folders after files");
+            state.ApplyOrderCommand(Focus::Sort, static_cast<int>(Sort::Type) + 3);
+            check(state.rows.front().name == L"archive.zip" && state.rows.back().directory,
+                "descending size sort keeps unavailable folder sizes last");
+            state.ApplyOrderCommand(Focus::Sort, static_cast<int>(Sort::Modified) + 1);
+            check(state.rows.front().name == L"item2.txt" && state.rows.back().modified == 0,
+                "modified sort uses provider timestamps and keeps missing timestamps last");
+            state.ApplyOrderCommand(Focus::Sort, static_cast<int>(Sort::Type) + 1);
+            check(state.rows.front().directory && state.rows[1].name == L"archive.zip",
+                "type sorting handles folders separately from filename extensions");
+            state.ApplyOrderCommand(Focus::Sort, static_cast<int>(Sort::Type) + 2);
+            state.ApplyOrderCommand(Focus::Sort, static_cast<int>(Sort::Path) + 1);
+            check(state.rows.front().name == L"item2.txt" && state.rows[1].name == L"item10.TXT",
+                "path sort groups nearby names in natural order");
+            state.ApplyOrderCommand(Focus::Sort, static_cast<int>(Sort::Relevance) + 1);
+            check(state.rows.front().name == L"item10.TXT" && state.rows.back().name == L"0.pdf",
+                "relevance restores provider order");
+
+            const auto group_button = state.ControlBounds(Focus::Group);
+            const auto sort_button = state.ControlBounds(Focus::Sort);
+            check(sort_button.left >= 0 && sort_button.right < group_button.left &&
+                group_button.right < state.width && group_button.bottom < pulse::kResultsTop,
+                "narrow layout fits both dropdowns above the result viewport");
+            const auto group_click = MAKELPARAM(state.Px((group_button.left + group_button.right) / 2),
+                state.Px((group_button.top + group_button.bottom) / 2));
+            SendMessageW(state.hwnd, WM_LBUTTONDOWN, 0, group_click);
+            PostMessageW(state.hwnd, WM_KEYDOWN, VK_DOWN, 0);
+            PostMessageW(state.hwnd, WM_KEYDOWN, VK_RETURN, 0);
+            SendMessageW(state.hwnd, WM_LBUTTONUP, 0, group_click);
+            check(state.group == Group::Type && state.groups.size() == 4 &&
+                std::any_of(state.groups.begin(), state.groups.end(), [](const auto& group) {
+                    return group.label == L".txt" && group.count == 2;
+                }), "mouse opens Group and file types group case-insensitively");
+            state.scroll_y = 0;
+            check(state.ResultRowAt(80, pulse::kResultsTop + 5) == -1 &&
+                state.ResultRowAt(80, state.ResultLayout().ItemRect(0).top + 3) == 0,
+                "group heading is excluded from hit testing while its first result remains clickable");
+            state.ApplyOrderCommand(Focus::Group, static_cast<int>(Group::Location) + 1);
+            check(state.groups.size() == 2 && state.groups.back().count == 3,
+                "locations group case-insensitively by parent folder");
+            state.ApplyOrderCommand(Focus::Group, static_cast<int>(Group::Modified) + 1);
+            check(state.groups.size() == 3 && state.groups[0].label == L"2026-11-27" &&
+                state.groups[1].label == L"2026-11-25" && state.groups[2].count == 1,
+                "modified date uses descending local calendar days with unavailable metadata last");
+
+            state.FocusControl(Focus::Results);
+            state.Key(VK_END);
+            check(state.selected == static_cast<int>(state.rows.size()) - 1 && state.scroll_y == state.MaxScroll(),
+                "End reveals the last result with group header height in the scroll range");
+            state.Key(VK_HOME);
+            check(state.selected == 0 && state.scroll_y == 0, "Home restores the first heading and result");
+            state.Key(VK_NEXT);
+            check(state.selected > 0 && state.ResultLayout().ItemRect(state.selected).bottom <= state.height - 48,
+                "page navigation skips group headers and reveals a selectable result");
+            state.Key(VK_HOME);
+            state.motion_override = 1;
+            state.Key(VK_END);
+            state.TickMotion(pulse::ui::AnimationTimeMs() + 80);
+            check(state.scroll_y > 0 && state.scroll_y < state.MaxScroll() && state.scroll_motion.Pending(),
+                "keyboard reveal moves through a visible intermediate scroll position");
+            state.Key(VK_HOME);
+            state.TickMotion(pulse::ui::AnimationTimeMs() + 1000);
+            check(state.scroll_y == 0 && state.selected == 0 && !state.scroll_motion.Pending(),
+                "reversing keyboard reveal settles at the first grouped result and releases scheduled scrolling");
+            state.motion_override = 0;
+
+            state.content_mode = true;
+            state.rows.clear(); state.groups.clear(); state.selected = 0; state.scroll_y = 0;
+            state.generation = 1;
+            pulse::index::ContentRefreshTestPeer::SetGeneration(state.contents, state.generation);
+            const auto send_hit = [&](uint32_t line, uint64_t modified) {
+                pulse::index::ContentSearchUpdate update;
+                update.progress.generation = state.generation;
+                pulse::index::ContentHit hit;
+                hit.path = L"C:\\Example\\line.txt";
+                hit.name = L"line.txt";
+                hit.line = line;
+                hit.modified = modified;
+                update.hits.push_back(std::move(hit));
+                pulse::index::ContentRefreshTestPeer::Queue(state.contents, std::move(update));
+                SendMessageW(state.hwnd, pulse::kContentResult, 0, 0);
+            };
+            send_hit(2, filetime(25));
+            send_hit(1, filetime(27));
+            check(state.rows.size() == 2 && state.rows.front().line == 1 && state.rows[static_cast<size_t>(state.selected)].line == 2,
+                "streamed content retains the selected line in a file with more than one hit");
+            output /= L"result-order";
+            std::filesystem::create_directories(output);
+            state.Paint(false);
+            check(state.compositor.SaveSnapshot((output / L"groups-narrow.png").c_str()),
+                "capture grouped narrow search window using the production compositor");
+
+            state.motion_override = 1;
+            state.content_mode = false;
+            state.rows = {{L"first.txt", L"C:\\Example\\first.txt"},
+                {L"second.txt", L"C:\\Example\\second.txt", {}, false, 0, 0, 0, 1}};
+            state.groups.clear(); state.group = Group::None; state.selected = 0; state.scroll_y = 0;
+            const auto first_top = state.ResultLayout().ItemRect(0).top;
+            const auto start = pulse::ui::AnimationTimeMs();
+            state.ApplyOrderCommand(Focus::Group, static_cast<int>(Group::Location) + 1, start);
+            const float final_top = state.ResultLayout().ItemRect(0).top;
+            const auto visual_top = [&] {
+                const auto slot = std::find_if(state.result_slots.begin(), state.result_slots.end(),
+                    [](const auto& item) { return item.source == 0; });
+                return slot == state.result_slots.end() ? state.ResultLayout().ItemRect(0).top : state.ResultVisual(*slot).bounds.top;
+            };
+            state.TickMotion(start + 80);
+            const float middle = visual_top();
+            check(state.result_reflow.Pending() && first_top < middle && middle < final_top &&
+                state.ResultRowAt(80, middle - 1) == -1 && state.ResultRowAt(80, middle + 3) == 0,
+                "grouping moves the visible row and hits its current geometry");
+            check(RowPixelMatches(state, 0, 6, middle - final_top + 14, state.Theme().accent),
+                "the selected marker paints at the same intermediate row position");
+            state.ApplyOrderCommand(Focus::Group, static_cast<int>(Group::None) + 1, start + 80);
+            check(state.result_reflow.Pending() && std::abs(visual_top() - middle) < 0.1f,
+                "reversing grouping retargets from the displayed position");
+            state.TickMotion(start + 500);
+            check(!state.result_reflow.Pending() && visual_top() == first_top && !KillTimer(state.hwnd, pulse::kScrollTimer),
+                "group reflow finishes at the target and releases scheduling");
+        }
+        window.Shutdown();
+        CoUninitialize();
+        return failed ? 1 : 0;
+    }
     if (mouse_only) {
         pulse::GlobalSearchWindow window;
         window.SetAppearance(false, pulse::ui::WindowEffect::None, L"", D2D1::ColorF(0x0078d4));
@@ -310,7 +491,9 @@ int wmain(int argc, wchar_t** argv) {
                     SendMessageW(state.hwnd, message, 0, MAKELPARAM(state.Px(x), state.Px(y)));
                 };
                 // Include the exact end of the last row and both horizontal client edges.
-                for (const POINT point : {POINT{80, 312}, POINT{80, 400}, POINT{-1, 250},
+                const LONG row_end = static_cast<LONG>(pulse::kResultsTop + 2 * pulse::kRow);
+                const float last_row = pulse::kResultsTop + pulse::kRow + 26;
+                for (const POINT point : {POINT{80, row_end}, POINT{80, 400}, POINT{-1, 250},
                         POINT{780, 250}, POINT{80, 440}}) {
                     const int before = opened;
                     click(WM_LBUTTONDOWN, static_cast<float>(point.x), static_cast<float>(point.y));
@@ -318,24 +501,25 @@ int wmain(int argc, wchar_t** argv) {
                     check(state.selected == 0 && opened == before && window.Visible(),
                         "blank or outside clicks preserve selection and keep search open");
                 }
-                click(WM_LBUTTONDOWN, 80, 250);
+                click(WM_LBUTTONDOWN, 80, last_row);
                 check(state.selected == 1, "click selects an existing result at each DPI");
                 state.selected = 0;
                 const int before = opened;
-                click(WM_LBUTTONDBLCLK, 80, 250);
+                click(WM_LBUTTONDBLCLK, 80, last_row);
                 check(opened == before + 1 && opened_path == L"C:\\fixture\\last.txt" && !window.Visible(),
                     "double-click opens the hit result and hides search at each DPI");
                 state.rows.clear();
                 ShowWindow(state.hwnd, SW_SHOWNOACTIVATE);
-                click(WM_LBUTTONDOWN, 80, 150);
-                click(WM_LBUTTONDBLCLK, 80, 150);
+                click(WM_LBUTTONDOWN, 80, pulse::kResultsTop + 14);
+                click(WM_LBUTTONDBLCLK, 80, pulse::kResultsTop + 14);
                 check(state.selected == 1 && opened == before + 1 && window.Visible(),
                     "empty results ignore clicks and keep search open");
             }
             state.rows.resize(10);
             state.scroll_y = 33.5f;
-            check(state.ResultRowAt(80, 190) == 0 && state.ResultRowAt(80, 191) == 1 &&
-                state.ResultRowAt(80, 135) == -1 && state.ResultRowAt(80, 440) == -1,
+            check(state.ResultRowAt(80, pulse::kResultsTop + 54) == 0 &&
+                state.ResultRowAt(80, pulse::kResultsTop + 55) == 1 &&
+                state.ResultRowAt(80, pulse::kResultsTop - 1) == -1 && state.ResultRowAt(80, 440) == -1,
                 "row hit test uses fractional scroll and clips header and footer");
         }
         window.Shutdown();
@@ -392,11 +576,11 @@ int wmain(int argc, wchar_t** argv) {
                     }, "DIP search label follows the selected backend");
                     expect_backend([&] {
                         state.Label(L"季度预算 高亮 English", {24, 84, 550, 120}, 17,
-                            state.Rgb(state.Theme().text), true, typography::FontRole::Text, true);
+                            state.Rgb(state.Theme().text), true, typography::FontRole::Text, state.query);
                     }, "search range highlight follows the selected backend");
                     expect_backend([&] {
                         state.Label(L"很长的季度预算文件名照耀复杂汉字与后续内容.pdf", {24, 140, 210, 178}, 17,
-                            state.Rgb(state.Theme().text), false, typography::FontRole::Text, true);
+                            state.Rgb(state.Theme().text), false, typography::FontRole::Text, state.query);
                     }, "narrow ellipsized search label follows the selected backend");
                     expect_backend([&] { state.DrawScopeTooltip(state.Theme()); },
                         "physical-pixel multiline tooltip follows the selected backend");
@@ -517,7 +701,11 @@ int wmain(int argc, wchar_t** argv) {
             state.current_folder.clear();
             state.FocusControl(Focus::Everywhere);
             SendMessageW(state.hwnd, WM_KEYDOWN, VK_TAB, 0);
-            check(state.focus == Focus::Results, "Tab skips unavailable current folder scope");
+            check(state.focus == Focus::Sort, "Tab skips unavailable current folder scope and reaches Sort");
+            SendMessageW(state.hwnd, WM_KEYDOWN, VK_TAB, 0);
+            check(state.focus == Focus::Group, "Tab reaches Group");
+            SendMessageW(state.hwnd, WM_KEYDOWN, VK_TAB, 0);
+            check(state.focus == Focus::Results, "Tab reaches Results after the ordering controls");
             SendMessageW(state.hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
             check(!window.Visible(), "Escape hides search from result focus");
         }
@@ -580,13 +768,13 @@ int wmain(int argc, wchar_t** argv) {
             SendMessageW(state.hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-15)), 0);
             check(state.scroll_motion.Pending() && state.scroll_y < 33.0f,
                 "partial wheel starts continuous scrolling instead of discarding delta");
-            state.TickScroll(start + 80);
+            state.TickMotion(start + 80);
             check(state.scroll_y > 14.0f && state.scroll_y < 33.0f && state.scroll_motion.Pending(),
                 "popup has a fractional intermediate frame before the 33 DIP target");
             check(SelectionMarkerMatches(state, 1), "painted selection marker follows the actual fractional offset");
             const auto settle = [&](uint64_t now) {
                 for (uint64_t step = 1; step <= 30 && state.scroll_motion.Pending(); ++step)
-                    state.TickScroll(now + step * 50);
+                    state.TickMotion(now + step * 50);
             };
             settle(start + 80);
             check(std::abs(state.scroll_y - 33.0f) < 0.1f && !state.scroll_motion.Pending() &&
@@ -594,10 +782,10 @@ int wmain(int argc, wchar_t** argv) {
 
             state.scroll_y = 0; state.StopScroll();
             SendMessageW(state.hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-15)), 0);
-            state.TickScroll(pulse::ui::AnimationTimeMs() + 80);
+            state.TickMotion(pulse::ui::AnimationTimeMs() + 80);
             state.Paint();
             const int expected = static_cast<int>((80.0f + state.scroll_y) / 88.0f);
-            SendMessageW(state.hwnd, WM_LBUTTONDOWN, 0, MAKELPARAM(80, 216));
+            SendMessageW(state.hwnd, WM_LBUTTONDOWN, 0, MAKELPARAM(80, static_cast<WORD>(pulse::kResultsTop + 80)));
             check(expected == 1 && state.selected == expected && !state.scroll_motion.Pending(),
                 "click selects the displayed partial row and cancels scrolling");
 
@@ -612,16 +800,72 @@ int wmain(int argc, wchar_t** argv) {
             check(!state.scroll_motion.Pending() && std::abs(state.scroll_y - (state.MaxScroll() - 264.0f)) < 0.1f,
                 "disabled motion applies the complete wheel delta immediately");
 
+            state.sort = pulse::global_search::Sort::Name;
+            for (int i = 0; i < 20; ++i) {
+                const auto name = L"Result " + std::to_wstring(i) + L".txt";
+                state.local_result.hits.push_back({L"C:\\fixture\\" + name, name, false});
+            }
+            state.local_result.total = state.local_result.hits.size();
+            state.MergeFilenames();
+            state.scroll_y = 3 * pulse::kRow; state.selected = 0;
             state.motion_override = 1;
+            state.Scroll(2 * pulse::kRow);
+            const auto scroll_start = pulse::ui::AnimationTimeMs();
+            state.TickMotion(scroll_start + 70);
+            const auto anchor = state.AnchorResults();
+            state.network_result.hits = {{L"C:\\fixture\\0.txt", L"0.txt", false}};
+            state.network_result.total = 1;
+            state.MergeFilenames();
+            const int relocated = state.FindRow(anchor.visible);
+            check(relocated == anchor.visible.index + 1 && state.scroll_motion.Pending() &&
+                std::abs(state.ResultLayout().ItemRect(relocated).top - anchor.visible_top) < 0.1f,
+                "a late result before the visible anchor preserves its position and active wheel motion");
+            state.TickMotion(scroll_start + 1000);
+            check(!state.scroll_motion.Pending() && std::abs(state.scroll_y - 6 * pulse::kRow) < 0.1f,
+                "the wheel settles at the anchored destination after a provider update");
+
             SendMessageW(state.hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-15)), 0);
             check(state.scroll_motion.Pending(), "start momentum before replacing search results");
             state.local_result.hits = {{L"C:\\fixture\\new.txt", L"new.txt", false}};
             state.local_result.total = 1;
+            state.network_result = {};
             state.local_ready = state.network_ready = true;
             state.MergeFilenames();
-            state.TickScroll(pulse::ui::AnimationTimeMs() + 1000);
+            state.TickMotion(pulse::ui::AnimationTimeMs() + 1000);
             check(state.rows.size() == 1 && state.scroll_y == 0 && !state.scroll_motion.Pending() &&
                 !KillTimer(state.hwnd, pulse::kScrollTimer), "replacing results clamps the offset and cancels momentum");
+
+            bool opened = false;
+            state.open_callback = [&](const std::wstring&, bool) { opened = true; };
+            state.query = L"new";
+            SetWindowTextW(state.edit, L"different");
+            if (state.query != L"different") state.Changed();
+            check(state.previous_results && state.previous_results->query == L"new" && state.busy &&
+                state.previous_results->rows.front().name == L"new.txt" && state.rows.empty(),
+                "editing the query briefly retains the previous result view");
+            state.Key(VK_RETURN);
+            const auto first_row = MAKELPARAM(80, static_cast<WORD>(pulse::kResultsTop + 14));
+            SendMessageW(state.hwnd, WM_LBUTTONDBLCLK, 0, first_row);
+            check(!opened && state.ResultRowAt(80, pulse::kResultsTop + 14) == -1,
+                "retained rows cannot be opened by keyboard or mouse");
+            state.local_ready = true;
+            state.MergeFilenames();
+            check(state.previous_results.has_value(), "an empty early provider result keeps the retained view during the grace period");
+            state.network_result.hits = {{L"C:\\fixture\\different.txt", L"different.txt", false}};
+            state.network_result.total = 1;
+            state.network_ready = true;
+            state.MergeFilenames();
+            check(!state.previous_results && state.rows.size() == 1 && state.ResultRowAt(80, pulse::kResultsTop + 14) == 0,
+                "the latest provider replacement clears retained results and is immediately actionable");
+
+            state.current_folder = L"C:\\fixture";
+            state.focus = decltype(state.focus)::Current;
+            state.ActivateFocusedControl();
+            check(state.current_only && state.previous_results.has_value(), "changing scope also retains the old result view briefly");
+            if (state.previous_results) state.previous_results->expires_at = pulse::ui::AnimationTimeMs();
+            SendMessageW(state.hwnd, WM_TIMER, pulse::kResultHoldTimer, 0);
+            check(!state.previous_results && state.busy && !KillTimer(state.hwnd, pulse::kResultHoldTimer),
+                "a slow provider drops the retained view and continues showing loading status");
         }
         fixture.Shutdown();
         check_sentinels();

@@ -32,6 +32,19 @@ inline bool EqualInsensitive(std::wstring_view left, std::wstring_view right) {
                                 right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
 }
 
+inline std::wstring_view RelativeDescendantPath(std::wstring_view root, std::wstring_view full) {
+    while (root.ends_with(L'\\')) root.remove_suffix(1);
+    if (root.empty() || full.size() <= root.size() || full[root.size()] != L'\\' ||
+        !EqualInsensitive(root, full.substr(0, root.size()))) return {};
+    return full.substr(root.size() + 1);
+}
+
+inline std::wstring_view RelativeParentPath(std::wstring_view root, std::wstring_view full) {
+    const auto relative = RelativeDescendantPath(root, full);
+    const auto separator = relative.find_last_of(L'\\');
+    return separator == std::wstring_view::npos ? std::wstring_view{} : relative.substr(0, separator);
+}
+
 // Shell APIs (SHCreateItemFromParsingName, IFileOperation, SHGetFileInfo)
 // reject \\?\ extended paths even for short paths, while the fs layer hands
 // them out for long-path support. \\?\UNC\server\share -> \\server\share,

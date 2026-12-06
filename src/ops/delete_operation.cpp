@@ -34,17 +34,26 @@ SourcePathIndex IndexSourcePaths(const std::vector<std::wstring>& paths) {
     return index;
 }
 
-bool SamePath(const std::wstring& left, const std::wstring& right) {
+std::unordered_map<std::wstring, size_t> IndexNormalizedPaths(const std::vector<std::wstring>& paths) {
     // Case-distinct files can coexist in a case-sensitive directory.
-    return fs::NormalizePath(left) == fs::NormalizePath(right);
+    std::unordered_map<std::wstring, size_t> index;
+    index.reserve(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) index.try_emplace(fs::NormalizePath(paths[i]), i);
+    return index;
 }
 
-bool WithinDeletedPath(const std::wstring& path, const std::wstring& deleted) {
+using DeletedPathKeys = std::set<std::wstring, std::less<>>;
+
+bool WithinDeletedPaths(const std::wstring& path, const DeletedPathKeys& deleted) {
+    if (deleted.empty()) return false;
     const auto normalized = fs::NormalizePath(path);
-    auto root = fs::NormalizePath(deleted);
-    while (!root.empty() && root.back() == L'\\') root.pop_back();
-    return normalized == root || (normalized.size() > root.size() &&
-        normalized.starts_with(root) && normalized[root.size()] == L'\\');
+    std::wstring_view prefix = normalized;
+    for (;;) {
+        if (deleted.contains(prefix)) return true;
+        const auto separator = prefix.rfind(L'\\');
+        if (separator == prefix.npos) return false;
+        prefix = prefix.substr(0, separator);
+    }
 }
 
 bool IsSinglePermanentTarget(const DeleteTarget& target) {
@@ -105,12 +114,13 @@ bool IsNetworkDeletionPath(std::wstring_view path) {
     return WNetGetConnectionW(drive, remote, &size) == NO_ERROR;
 }
 
-bool RecycleUnavailable(const std::wstring& path, std::unordered_map<std::wstring, bool>& volumes) {
+bool RecycleUnavailable(const std::wstring& path, std::unordered_map<std::wstring, bool>& volumes,
+                        UINT drive_type = DRIVE_UNKNOWN) {
     wchar_t root[32768];
     if (!GetVolumePathNameW(path.c_str(), root, ARRAYSIZE(root))) return false;
     const auto volume = pulse::path::StripExtendedPathPrefix(root);
     auto [result, first] = volumes.try_emplace(volume, false);
-    if (first) {
+    if (first && (drive_type == DRIVE_UNKNOWN || GetDriveTypeW(volume.c_str()) == drive_type)) {
         SHQUERYRBINFO info{sizeof(info)};
         const HRESULT hr = SHQueryRecycleBinW(volume.c_str(), &info);
         result->second = hr == E_FAIL || hr == E_NOTIMPL ||
@@ -174,14 +184,20 @@ DeletePlan BuildDeletePlan(const OpRequest& request, uint64_t task_id, std::wstr
     } else if (requested.empty()) {
         for (const auto& path : request.sources) requested.push_back({path, {path}, false});
     }
+    std::unordered_map<std::wstring, bool> recycle_volumes;
     for (const auto& item : requested) {
         DeleteTarget target;
         target.path = item.path;
         target.physical_paths = item.physical_paths;
         if (request.type == OpType::RecycleDelete) {
             const bool network = std::any_of(target.physical_paths.begin(), target.physical_paths.end(), IsNetworkDeletionPath);
-            target.disposition = network ? DeleteDisposition::Permanent : DeleteDisposition::RecycleRequested;
+            const bool removable = !network && !request.is_undo &&
+                std::any_of(target.physical_paths.begin(), target.physical_paths.end(), [&](const auto& path) {
+                    return RecycleUnavailable(path, recycle_volumes, DRIVE_REMOVABLE);
+                });
+            target.disposition = network || removable ? DeleteDisposition::Permanent : DeleteDisposition::RecycleRequested;
             if (network) target.reason = l10n::Get(l10n::StringId::DeleteReasonNetwork);
+            if (removable) target.reason = l10n::Get(l10n::StringId::DeleteReasonRemovable);
         } else {
             target.disposition = DeleteDisposition::Permanent;
             if (item.recycle_item && !AddExistingRecyclePair(target, error)) return {};
@@ -201,22 +217,24 @@ DeletePlan BuildDeletePlan(const OpRequest& request, uint64_t task_id, std::wstr
 }
 
 bool IsDeleteSnapshotComplete(const DeletePlan& plan, const std::vector<std::wstring>& confirmed_paths) {
-    if (plan.targets.empty()) return false;
+    if (plan.targets.empty() || confirmed_paths.empty()) return false;
+    const auto confirmed = IndexNormalizedPaths(confirmed_paths);
     for (const auto& target : plan.targets) {
         if (target.physical_paths.empty()) return false;
         for (const auto& root : target.physical_paths)
-            if (std::none_of(confirmed_paths.begin(), confirmed_paths.end(), [&](const auto& path) { return SamePath(root, path); })) return false;
+            if (!confirmed.contains(fs::NormalizePath(root))) return false;
     }
     return true;
 }
 
 std::vector<std::wstring> MapDeletedTargets(const DeletePlan& plan,
                                           const std::vector<std::wstring>& confirmed_paths) {
+    if (confirmed_paths.empty()) return {};
+    const auto confirmed = IndexNormalizedPaths(confirmed_paths);
     std::vector<std::wstring> logical;
     for (const auto& target : plan.targets)
-        if (!target.physical_paths.empty() && std::any_of(confirmed_paths.begin(), confirmed_paths.end(), [&](const auto& removed) {
-            return SamePath(target.physical_paths.front(), removed);
-        })) logical.push_back(target.path);
+        if (!target.physical_paths.empty() && confirmed.contains(fs::NormalizePath(target.physical_paths.front())))
+            logical.push_back(target.path);
     return logical;
 }
 
@@ -247,6 +265,14 @@ void OpsManager::FinishDelete(const QueueItem& item, std::wstring error,
                                const std::vector<std::wstring>& recycled_paths,
                                const std::vector<std::wstring>& recycle_destinations, bool cancelled,
                                const LockReport& locks, HRESULT failure_hr, const std::wstring& failed_path) {
+    DeletedPathKeys removed_paths;
+    for (const auto* paths : {&deleted_paths, &recycled_paths}) {
+        for (const auto& path : *paths) {
+            auto normalized = fs::NormalizePath(path);
+            while (!normalized.empty() && normalized.back() == L'\\') normalized.pop_back();
+            removed_paths.insert(std::move(normalized));
+        }
+    }
     bool was_admitted = false;
     CompletedOperation completed;
     completed.type = OpType::RealDelete;
@@ -281,12 +307,9 @@ void OpsManager::FinishDelete(const QueueItem& item, std::wstring error,
             const auto& active = *active_item_;
             for (size_t i = 0; i < active.req.sources.size() && i < active.retry_source_references.size(); ++i) {
                 const auto& source = active.req.sources[i];
-                const bool removed = std::any_of(deleted_paths.begin(), deleted_paths.end(),
-                    [&](const auto& path) { return WithinDeletedPath(source, path); }) ||
-                    std::any_of(recycled_paths.begin(), recycled_paths.end(),
-                    [&](const auto& path) { return WithinDeletedPath(source, path); });
                 FileIdentity identity;
-                if (removed && ReadFileIdentity(active.retry_source_references[i].Get(), identity) && identity.Valid())
+                if (WithinDeletedPaths(source, removed_paths) &&
+                    ReadFileIdentity(active.retry_source_references[i].Get(), identity) && identity.Valid())
                     deleted_identities.push_back(identity);
             }
         }
@@ -302,11 +325,7 @@ void OpsManager::FinishDelete(const QueueItem& item, std::wstring error,
                 });
             const auto& paths = entry.destinations.empty() ? entry.sources : entry.destinations;
             if (retained_deleted_object || std::any_of(paths.begin(), paths.end(), [&](const auto& path) {
-                return std::any_of(deleted_paths.begin(), deleted_paths.end(), [&](const auto& deleted) {
-                    return WithinDeletedPath(path, deleted);
-                }) || std::any_of(recycled_paths.begin(), recycled_paths.end(), [&](const auto& recycled) {
-                    return WithinDeletedPath(path, recycled);
-                });
+                return WithinDeletedPaths(path, removed_paths);
             })) {
                 entry.supported = false;
                 entry.produced_references.clear();
@@ -357,6 +376,7 @@ void OpsManager::FinishDelete(const QueueItem& item, std::wstring error,
 OpsManager::QueueItem OpsManager::RemainingDeleteRetry(const QueueItem& admitted, const DeletePlan& accepted,
     const std::vector<std::wstring>& actual) {
     const auto admitted_paths = IndexSourcePaths(admitted.req.sources);
+    const auto completed = IndexNormalizedPaths(actual);
     QueueItem retry = admitted;
     retry.req.sources.clear(); retry.req.delete_targets.clear();
     retry.retry_source_references.clear();
@@ -365,7 +385,7 @@ OpsManager::QueueItem OpsManager::RemainingDeleteRetry(const QueueItem& admitted
     for (const auto& target : accepted.targets) {
         DeleteRequestTarget remaining{target.path, {}, false};
         for (const auto& root : target.physical_paths) {
-            if (std::any_of(actual.begin(), actual.end(), [&](const auto& done) { return SamePath(root, done); })) continue;
+            if (completed.contains(fs::NormalizePath(root))) continue;
             const DWORD attributes = GetFileAttributesW(root.c_str());
             if (attributes == INVALID_FILE_ATTRIBUTES) {
                 const DWORD code = GetLastError();
@@ -669,11 +689,12 @@ void OpsManager::RunDelete(const QueueItem& item,
         cancelled = completion.cancelled;
         error = std::move(completion.error);
         {
+            const auto requested = IndexNormalizedPaths(group.second);
             for (const auto& path : completion.deleted_paths)
-                if (std::any_of(group.second.begin(), group.second.end(), [&](const auto& requested) { return SamePath(path, requested); })) actual.push_back(path);
+                if (requested.contains(fs::NormalizePath(path))) actual.push_back(path);
             for (size_t i = 0; i < completion.recycled_paths.size(); ++i) {
                 const auto& path = completion.recycled_paths[i];
-                if (std::any_of(group.second.begin(), group.second.end(), [&](const auto& requested) { return SamePath(path, requested); })) {
+                if (requested.contains(fs::NormalizePath(path))) {
                     recycled.push_back(path);
                     recycle_destinations.push_back(i < completion.recycle_destinations.size() ? completion.recycle_destinations[i] : L"");
                 }
@@ -685,14 +706,16 @@ void OpsManager::RunDelete(const QueueItem& item,
             execution_token = delete_service_.ReserveExecutionToken(prepared.token);
     }
     const auto logical = MapDeletedTargets(*accepted, actual);
-    const auto logical_recycled = MapDeletedTargets(*accepted, recycled);
-    std::vector<std::wstring> logical_destinations;
-    for (const auto& path : logical_recycled) {
-        const auto target = std::find_if(accepted->targets.begin(), accepted->targets.end(), [&](const auto& value) { return value.path == path; });
-        const auto root = target == accepted->targets.end() ? recycled.end() : std::find_if(recycled.begin(), recycled.end(),
-            [&](const auto& value) { return SamePath(target->physical_paths.front(), value); });
-        const size_t index = static_cast<size_t>(root - recycled.begin());
-        logical_destinations.push_back(index < recycle_destinations.size() ? recycle_destinations[index] : L"");
+    std::vector<std::wstring> logical_recycled, logical_destinations;
+    if (!recycled.empty()) {
+        const auto recycled_index = IndexNormalizedPaths(recycled);
+        for (const auto& target : accepted->targets) {
+            if (target.physical_paths.empty()) continue;
+            const auto found = recycled_index.find(fs::NormalizePath(target.physical_paths.front()));
+            if (found == recycled_index.end()) continue;
+            logical_recycled.push_back(target.path);
+            logical_destinations.push_back(recycle_destinations[found->second]);
+        }
     }
     actual.insert(actual.end(), recycled.begin(), recycled.end());
     const bool physical_complete = IsDeleteSnapshotComplete(*accepted, actual);

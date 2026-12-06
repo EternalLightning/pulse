@@ -9,6 +9,7 @@
 #include "empty_state_layout.h"
 #include "file_conflict_prompt.h"
 #include "file_operation_dialog.h"
+#include "file_picker_basket.h"
 #include "file_picker_commands.h"
 #include "file_picker_listing.h"
 #include "file_picker_tree.h"
@@ -54,6 +55,7 @@ constexpr wchar_t kPickerSizeKey[] = L"Software\\Pulse";
 constexpr wchar_t kOpenPickerSizeValue[] = L"OpenFilePickerSizeDip";
 constexpr UINT_PTR kWatchTimer = 1;
 constexpr UINT_PTR kFrameTimer = 2;
+constexpr UINT kPublishSnapshot = WM_APP + 0x3A;
 constexpr float kMinimumWidth = 500.0f, kMinimumHeight = 372.0f;
 
 SIZE PreferredSize(PickerMode mode) {
@@ -70,7 +72,7 @@ enum Control {
     None, Close, Back, Forward, Up, RefreshLocation, Address,
     ToolbarFirst, ToolbarLast = ToolbarFirst + static_cast<int>(kPickerToolbar.size()) - 1,
     Sort, Group, QueryToggle, View, Query, Locations,
-    Files, RenameName, Name, Filter, WindowsDialog, CustomButton, Cancel, Primary, Count
+    Files, RenameName, BasketMenu, Name, Filter, WindowsDialog, CustomButton, Cancel, Primary, Count
 };
 
 constexpr StringId ViewToolLabel(Control control) {
@@ -102,6 +104,12 @@ std::wstring_view Trim(std::wstring_view text) {
     while (!text.empty() && std::iswspace(text.front())) text.remove_prefix(1);
     while (!text.empty() && std::iswspace(text.back())) text.remove_suffix(1);
     return text;
+}
+
+std::wstring FilenameQuery(std::wstring_view text) {
+    text = Trim(text);
+    if (text.find_first_of(L"\"\\/:") != text.npos) return {};
+    return std::wstring(text);
 }
 
 std::wstring ResolvePath(std::wstring_view folder, std::wstring_view input) {
@@ -162,7 +170,9 @@ class PickerWindow {
 public:
     PickerWindow(const FilePickerSpec& spec, bool dark, D2D1_COLOR_F accent)
         : spec_(spec), accent_(accent), dark_(dark), has_name_(spec.mode != PickerMode::Folder),
-          multiple_(spec.mode != PickerMode::Save && spec.allow_multiselect) {
+          multiple_(spec.mode != PickerMode::Save && spec.allow_multiselect),
+          basket_enabled_(spec.mode == PickerMode::Open && multiple_ && spec.cross_folder_selection),
+          basket_(static_cast<bool>(spec.on_snapshot)) {
         const auto action = spec.mode == PickerMode::Folder ? StringId::PickerSelectFolder
             : spec.mode == PickerMode::Save ? StringId::PickerSave : StringId::Open;
         primary_label_ = spec.ok_button_label.empty() ? Get(action) : spec.ok_button_label;
@@ -172,6 +182,7 @@ public:
         name_label_ = spec.file_name_label.empty() ? Get(StringId::PickerFileName) : spec.file_name_label;
         file_view_.show_item_actions = false;
         file_view_.curated_order = true;
+        file_view_.embedded_picker = true;
         file_view_.selected_indices = &selection_;
         if (has_name_ && !spec.filters.empty())
             applied_filter_ = filter_index_ = std::min(spec.filter_index, spec.filters.size() - 1);
@@ -269,8 +280,10 @@ private:
     void UpdateHover(float x, float y) {
         pointer_ = D2D1::Point2F(x, y);
         const auto hovered = Hit(x, y);
-        if (hovered == hover_) return;
+        const int chip = HitBasketChip(x, y);
+        if (hovered == hover_ && chip == hovered_basket_chip_) return;
         hover_ = hovered;
+        hovered_basket_chip_ = chip;
         hover_started_ = GetTickCount64();
         tooltip_painted_ = false;
     }
@@ -304,12 +317,25 @@ private:
         const auto layout = FileLayout(0);
         return HorizontalList() ? layout.MaxScrollX() : layout.MaxScrollY();
     }
-    bool CanPick() const { return !request_ && loaded_ && !waiting_ && !file_operation_ && !submit_locked_; }
+    bool CanPick(bool during_projection = false) const {
+        return (!request_ || (during_projection && request_->project_only)) &&
+            loaded_ && !waiting_ && !file_operation_ && !submit_locked_;
+    }
     bool HasFilter() const { return has_name_ && !spec_.filters.empty(); }
     FileGrouping ActiveGrouping() const {
         return directory_.empty() ? FileGrouping{} :
-            ResolveFileGrouping(file_view_.view_mode, file_view_.group_mode, file_view_.sort_column,
-                file_view_.sort_direction, file_view_.group_direction);
+            ResolveFileGrouping(file_view_.view_mode, order_.group_mode, order_.sort_column,
+                order_.sort_direction, order_.group_direction);
+    }
+
+    bool LoadingFiles() const { return request_ && !request_->reproject_view; }
+
+    void RestoreOrderAndFilter() {
+        order_.sort_column = file_view_.sort_column;
+        order_.sort_direction = file_view_.sort_direction;
+        order_.group_mode = file_view_.group_mode;
+        order_.group_direction = file_view_.group_direction;
+        filter_index_ = applied_filter_;
     }
 
     const std::wstring& AddressDirectory() const {
@@ -364,13 +390,48 @@ private:
     FilePickerSnapshot Snapshot() const {
         FilePickerSnapshot snapshot{fs::IsVirtualPath(directory_) ? last_filesystem_directory_ : directory_,
             EditValue(filename_), filter_index_, {}};
-        for (const int row : SelectedRows()) snapshot.selections.push_back(EntryPath(row));
+        if (basket_enabled_) {
+            snapshot.selections = basket_.Paths();
+            if (snapshot.filename.empty()) {
+                const std::wstring prefix = directory_.ends_with(L'\\') ? directory_ : directory_ + L'\\';
+                for (const auto& path : snapshot.selections) {
+                    std::wstring_view name = path;
+                    if (path.size() > prefix.size() && pulse::path::EqualInsensitive(
+                            name.substr(0, prefix.size()), prefix) &&
+                        name.find(L'\\', prefix.size()) == name.npos)
+                        name.remove_prefix(prefix.size());
+                    const bool quoted = snapshot.selections.size() > 1;
+                    if (snapshot.filename.size() + name.size() + (quoted ? 3 : 0) > ipc::picker::kMaxStringUnits) break;
+                    if (!snapshot.filename.empty()) snapshot.filename += L' ';
+                    if (quoted) snapshot.filename += L'"';
+                    snapshot.filename += name;
+                    if (quoted) snapshot.filename += L'"';
+                }
+            }
+        } else {
+            for (const int row : SelectedRows()) snapshot.selections.push_back(EntryPath(row));
+        }
         return snapshot;
+    }
+
+    void QueueSnapshot() {
+        if (!spec_.on_snapshot || !ready_ || !loaded_ || done_ || pending_close_ || snapshot_queued_) return;
+        snapshot_queued_ = PostMessageW(window_, kPublishSnapshot, 0, 0) != FALSE;
+        if (!snapshot_queued_) PublishSnapshot();
+    }
+
+    void PublishSnapshot() {
+        snapshot_queued_ = false;
+        if (!spec_.on_snapshot || done_ || pending_close_) return;
+        auto snapshot = Snapshot();
+        if (published_snapshot_ == snapshot) return;
+        published_snapshot_ = snapshot;
+        spec_.on_snapshot(snapshot);
     }
 
     void StartLoad(std::wstring directory, PickerNavigation navigation = PickerNavigation::Navigate,
                    std::wstring reveal = {}, bool reselect = false,
-                   bool approved = false, bool project_only = false) {
+                   bool approved = false, bool reproject_view = false) {
         if (waiting_ || file_operation_ || (folder_change_ && !approved)) return;
         if (ready_ && !approved && directory != directory_ && !fs::IsVirtualPath(directory) && spec_.begin_folder_change) {
             if (!spec_.begin_folder_change(Snapshot(), directory)) return;
@@ -385,6 +446,7 @@ private:
         reselect_reveal_ = reselect;
         if (request_) request_->cancelled.store(true, std::memory_order_relaxed);
         request_.reset();
+        navigation_target_.reset();
         auto request = std::make_shared<ListingRequest>();
         request->window = window_;
         request->directory = std::move(directory);
@@ -392,35 +454,45 @@ private:
         request->visibility = spec_.visibility;
         request->navigation = navigation;
         request->query = query_;
+        request->filename_query = filename_query_;
         request->catalog = tree_.Catalog();
         request->folder_sort = spec_.folder_sort;
-        if (spec_.folder_view && (!loaded_ || (!project_only && request->directory != directory_))) {
-            const auto destination = path::FriendlyPathText(fs::NormalizePath(request->directory));
-            if (!loaded_ || destination != directory_) request->folder_view = spec_.folder_view(destination);
-        }
+        const auto destination = !reproject_view && request->directory != directory_
+            ? path::FriendlyPathText(fs::NormalizePath(request->directory)) : directory_;
+        if (spec_.folder_view && (!loaded_ || destination != directory_))
+            request->folder_view = spec_.folder_view(destination);
         const auto& view = request->folder_view;
-        request->sort_column = view ? view->sort_column : file_view_.sort_column;
-        request->sort_direction = view ? view->sort_direction : file_view_.sort_direction;
+        request->sort_column = view ? view->sort_column : order_.sort_column;
+        request->sort_direction = view ? view->sort_direction : order_.sort_direction;
         if (!request->directory.empty()) request->grouping = view ?
             ResolveFileGrouping(view->mode, view->group_mode, view->sort_column,
                 view->sort_direction, view->group_direction) : ActiveGrouping();
-        request->project_only = project_only;
-        if (project_only) {
+        request->reproject_view = reproject_view;
+        request->project_only = reproject_view && filter_index_ == applied_filter_;
+        if (request->project_only) {
             request->base = file_view_.snapshot;
             request->type_filtered = type_filtered_;
         }
         if (HasFilter()) request->filter = spec_.filters[filter_index_].pattern;
         notice_.clear();
         pressed_row_ = last_clicked_row_ = -1;
-        scroll_.Reset();
+        if (!reproject_view) scroll_.Reset();
         ScheduleFrame();
         if (!loaded_) initial_directory_ = request->directory;
         if (SubmitPickerListing(request)) {
+            if (loaded_ && destination != directory_) {
+                navigation_target_ = destination;
+                using enum PickerNavigation;
+                file_view_.navigation_motion = navigation == Back || navigation == Parent ? SurfaceMotion::Backward :
+                    navigation == Forward || navigation == IntoFolder ? SurfaceMotion::Forward : SurfaceMotion::Fade;
+            }
             request_ = std::move(request);
             if (!loaded_) RestoreAddressText();
         } else {
+            if (!reproject_view) file_surface_.Reset();
             initial_directory_.clear();
-            filter_index_ = applied_filter_;
+            RestoreOrderAndFilter();
+            QueueSnapshot();
             RestoreAddressText();
             notice_ = Get(StringId::DirectoryWorkerStartFailed);
         }
@@ -428,16 +500,19 @@ private:
     }
 
     void RefreshProjection() {
-        if (file_view_.snapshot && !folder_change_ && (!request_ || request_->project_only))
+        if (file_view_.snapshot && !folder_change_ && !LoadingFiles())
             StartLoad(directory_, PickerNavigation::Navigate, {}, false, true, true);
     }
 
     void ApplyListing() {
         if (!request_ || !request_->ready.load(std::memory_order_acquire)) return;
         auto request = std::move(request_);
+        navigation_target_.reset();
         initial_directory_.clear();
         if (!request->succeeded) {
-            filter_index_ = applied_filter_;
+            if (!request->reproject_view) file_surface_.Reset();
+            RestoreOrderAndFilter();
+            QueueSnapshot();
             RestoreAddressText();
             notice_ = Get(StringId::DirectoryUnavailable);
             Invalidate();
@@ -451,7 +526,7 @@ private:
         std::set<std::wstring> selections;
         std::optional<std::wstring> cursor_name, first_name;
         float first_delta = 0.0f;
-        if (same_directory && request->project_only && Size() && rows_.bottom > rows_.top) {
+        if (same_directory && request->reproject_view && Size() && rows_.bottom > rows_.top) {
             if (cursor_ >= 0) cursor_name = entry_key(EntryAt(cursor_));
             const auto layout = FileLayout(offset_);
             const int first = layout.VisibleRange().first;
@@ -476,6 +551,8 @@ private:
                 forward_history_.pop_back();
                 break;
             case PickerNavigation::Navigate:
+            case PickerNavigation::IntoFolder:
+            case PickerNavigation::Parent:
                 back_history_.push_back(directory_);
                 forward_history_.clear();
                 break;
@@ -494,6 +571,7 @@ private:
         file_view_.date_column_label = recent ? Get(StringId::ColumnRecentOpened) : std::wstring{};
         file_view_.is_file_system = !directory_.empty() && !fs::IsVirtualPath(directory_);
         file_view_.view_generation = request->token;
+        if (request->reproject_view) file_view_.picker_projection_revision = request->token;
         filtered_ = request->filtered;
         applied_filter_ = filter_index_;
         if (!loaded_) tree_.MarkInitialDirectory(directory_, Animate());
@@ -504,11 +582,15 @@ private:
         pressed_row_ = last_clicked_row_ = -1;
         offset_ = 0.0f;
         scroll_.Reset();
+        file_view_.sort_column = request->sort_column;
+        file_view_.sort_direction = request->sort_direction;
+        file_view_.group_mode = order_.group_mode;
+        file_view_.group_direction = order_.group_direction;
         if (auto& view = request->folder_view; view) {
-            file_view_.sort_column = view->sort_column;
-            file_view_.sort_direction = view->sort_direction;
-            file_view_.group_mode = view->group_mode;
-            file_view_.group_direction = view->group_direction;
+            order_.sort_column = view->sort_column;
+            order_.sort_direction = view->sort_direction;
+            file_view_.group_mode = order_.group_mode = view->group_mode;
+            file_view_.group_direction = order_.group_direction = view->group_direction;
             file_view_.details_column_dividers = view->column_dividers;
             file_view_.details_columns = std::move(view->columns);
             if (file_view_.view_mode != view->mode) {
@@ -526,6 +608,10 @@ private:
                 selection_.insert(file_view_.SourceIndex(row));
                 if (cursor_ < 0) cursor_ = anchor_ = row;
             }
+        }
+        if (basket_enabled_) {
+            if (!same_directory) context_selection_ = false;
+            RestoreBasketRows();
         }
         if (filename_from_selection_) {
             if (selection_.empty() || SourceEntry(*selection_.begin()).is_dir) SetFilename({}, false);
@@ -554,10 +640,12 @@ private:
                 }
             }
         } else if (cursor_ >= 0) RevealCursor();
-        if (request->query != query_ || (!query_.empty() && request->catalog != tree_.Catalog()) ||
-            request->sort_column != file_view_.sort_column ||
-            request->sort_direction != file_view_.sort_direction ||
+        if (request->query != query_ || request->filename_query != filename_query_ ||
+            (!query_.empty() && request->catalog != tree_.Catalog()) ||
+            request->sort_column != order_.sort_column ||
+            request->sort_direction != order_.sort_direction ||
             request->grouping != ActiveGrouping()) RefreshProjection();
+        QueueSnapshot();
         Invalidate();
     }
 
@@ -608,6 +696,7 @@ private:
         ready_ = true;
         if (!spec_.external_handoff || GetForegroundWindow() == window_) FocusInitialControl();
         if (spec_.on_ready) spec_.on_ready(window_);
+        QueueSnapshot();
     }
 
     void FocusInitialControl() {
@@ -678,7 +767,6 @@ private:
                 else { RestoreAddressText(); Invalidate(); }
             }
         }
-        if (ready_ && loaded_ && spec_.on_snapshot) spec_.on_snapshot(Snapshot());
         if (operations_ && !file_operation_) {
             const auto errors = operations_->Manager().DrainShellLaunchErrors();
             if (!errors.empty()) {
@@ -776,8 +864,17 @@ private:
         for (HWND edit : {address_, filename_, query_edit_, rename_edit_}) if (edit) SendMessageW(edit, EM_SETREADONLY, FALSE, 0);
         if (std::exchange(cancel_after_operation_, false)) { CancelPicker(); return; }
         const bool renamed = SUCCEEDED(result) && operation_rename_ && !selection_.empty();
+        if (renamed && !operation->renamed_path.empty()) {
+            const auto slash = operation->renamed_path.find_last_of(L"\\/");
+            operation_reveal_ = operation->renamed_path.substr(slash + 1);
+        }
         if (renamed && filename_from_selection_ && !SourceEntry(*selection_.begin()).is_dir)
             SetFilename(operation_reveal_, true);
+        if (renamed && basket_enabled_ && basket_sources_.contains(*selection_.begin())) {
+            basket_.Remove(EntryPath(file_view_.ViewIndex(*selection_.begin())));
+            basket_.Add(PathInDirectory(operation_reveal_));
+            LayoutNameField();
+        }
         if (operation->refresh)
             StartLoad(directory_, PickerNavigation::Navigate, SUCCEEDED(result) ? std::move(operation_reveal_) : std::wstring{}, renamed);
         operation_reveal_.clear();
@@ -842,6 +939,7 @@ private:
         const int source = *selection_.begin();
         const int row = file_view_.ViewIndex(source);
         if (row < 0) return;
+        file_surface_.Reset();
         if (!rename_edit_) {
             rename_edit_ = CreateEdit(RenameName, L"");
             if (!rename_edit_) return;
@@ -928,17 +1026,19 @@ private:
     }
 
     void Submit() {
-        if (!CanPick() || folder_change_) return;
+        if (!CanPick(basket_enabled_) || folder_change_) return;
         FilePickerResult candidate;
         candidate.filter_index = filter_index_;
+        const auto draft = EditValue(filename_);
         if (!has_name_) {
             if (!context_selection_ && !selection_.empty()) {
                 for (const int row : SelectedRows()) candidate.paths.push_back(EntryPath(row));
             } else if (file_view_.is_file_system) {
                 candidate.paths.push_back(directory_);
             }
-        } else if (!context_selection_ && selection_.size() == 1 && SourceEntry(*selection_.begin()).is_dir) {
-            StartLoad(EntryPath(file_view_.ViewIndex(*selection_.begin())));
+        } else if (!context_selection_ && selection_.size() == 1 && SourceEntry(*selection_.begin()).is_dir &&
+                   (!basket_enabled_ || (basket_.Paths().empty() && Trim(draft).empty()))) {
+            StartLoad(EntryPath(file_view_.ViewIndex(*selection_.begin())), PickerNavigation::IntoFolder);
             return;
         } else if (filename_from_selection_) {
             for (const int row : SelectedRows()) {
@@ -946,22 +1046,39 @@ private:
             }
         } else {
             std::vector<std::wstring> names;
-            if (ParseNames(EditValue(filename_), CanSelectMultiple(), names)) {
+            auto picked = basket_;
+            if (basket_enabled_ && Trim(draft).empty()) candidate.paths = picked.Paths();
+            else if (ParseNames(draft, CanSelectMultiple(), names)) {
                 if (!fs::IsVirtualPath(directory_) && names.size() == 1 && names.front().find_first_of(L"\\/:") == std::wstring::npos) {
-                    const int folder = FindRow([&](const fs::DirEntry& entry) {
+                    const auto matches = [&](const fs::DirEntry& entry) {
                         return entry.is_dir && _wcsicmp(entry.name.c_str(), names.front().c_str()) == 0;
-                    });
-                    if (folder >= 0) {
+                    };
+                    std::wstring folder;
+                    if (basket_enabled_ && file_view_.snapshot) {
+                        const auto entry = std::ranges::find_if(*file_view_.snapshot, matches);
+                        if (entry != file_view_.snapshot->end())
+                            folder = directory_.empty() ? entry->name : PathInDirectory(entry->name);
+                    } else if (const int row = FindRow(matches); row >= 0) folder = EntryPath(row);
+                    if (!folder.empty()) {
                         SetFilename({}, false);
-                        StartLoad(EntryPath(folder));
+                        filename_query_.clear();
+                        StartLoad(std::move(folder), PickerNavigation::IntoFolder);
                         return;
                     }
                 }
+                bool valid = true;
                 for (const auto& name : names) {
                     auto path = ResolvePath(fs::IsVirtualPath(directory_) ? std::wstring_view{} : std::wstring_view(directory_), name);
-                    if (path.empty()) { candidate.paths.clear(); break; }
-                    candidate.paths.push_back(std::move(path));
+                    if (path.empty()) { valid = false; break; }
+                    if (!basket_enabled_) candidate.paths.push_back(std::move(path));
+                    else if (!picked.Add(std::move(path))) {
+                        notice_ = Get(StringId::PickerSelectionTooLarge);
+                        Invalidate();
+                        return;
+                    }
                 }
+                if (!valid) candidate.paths.clear();
+                else if (basket_enabled_) candidate.paths = picked.Paths();
             }
         }
         if (candidate.paths.empty()) {
@@ -969,7 +1086,7 @@ private:
             Invalidate();
             return;
         }
-        if (spec_.on_snapshot) spec_.on_snapshot(Snapshot());
+        PublishSnapshot();
         if (spec_.begin_submit && !spec_.begin_submit(candidate)) {
             notice_ = Get(StringId::PickerSubmitFailed);
             Invalidate();
@@ -989,13 +1106,121 @@ private:
         SetWindowTextW(filename_, value.c_str());
         updating_filename_ = false;
         filename_from_selection_ = from_selection;
+        QueueSnapshot();
+    }
+
+    void RestoreBasketRows() {
+        basket_sources_.clear();
+        if (basket_.Paths().empty()) return;
+        const bool recent = directory_ == model::MakeRecentPath();
+        std::set<std::wstring_view, PickerPathLess> names;
+        const std::wstring prefix = directory_.ends_with(L'\\') ? directory_ : directory_ + L'\\';
+        for (std::wstring_view path : basket_.Paths()) {
+            if (recent) names.insert(path);
+            else if (path.size() > prefix.size() && pulse::path::EqualInsensitive(path.substr(0, prefix.size()), prefix) &&
+                path.find(L'\\', prefix.size()) == path.npos) names.insert(path.substr(prefix.size()));
+        }
+        if (names.empty()) return;
+        const bool highlight = !context_selection_ &&
+            (selection_.empty() || !SourceEntry(*selection_.begin()).is_dir);
+        for (int row = 0; row < static_cast<int>(Size()); ++row) {
+            const auto& entry = EntryAt(row);
+            if (entry.is_dir || (recent ? !names.contains(EntryPath(row)) : !names.contains(entry.name))) continue;
+            const int source = file_view_.SourceIndex(row);
+            basket_sources_.insert(source);
+            if (highlight) {
+                selection_.insert(source);
+                if (cursor_ < 0) cursor_ = anchor_ = row;
+            }
+        }
+    }
+
+    void UpdateBasketSelection() {
+        for (const int source : basket_sources_) {
+            if (!selection_.contains(source)) basket_.Remove(EntryPath(file_view_.ViewIndex(source)));
+        }
+        basket_sources_.clear();
+        bool fits = true;
+        for (const auto row : SelectedRows()) {
+            const int source = file_view_.SourceIndex(row);
+            if (basket_.Add(EntryPath(row))) basket_sources_.insert(source);
+            else { selection_.erase(source); fits = false; }
+        }
+        SetFilename({}, false);
+        if (!filename_query_.empty()) {
+            filename_query_.clear();
+            RefreshProjection();
+        }
+        notice_ = fits ? std::wstring{} : Get(StringId::PickerSelectionTooLarge);
+        LayoutNameField();
+    }
+
+    void RemoveFromBasket(std::wstring_view path) {
+        for (auto source = basket_sources_.begin(); source != basket_sources_.end(); ++source) {
+            if (!pulse::path::EqualInsensitive(EntryPath(file_view_.ViewIndex(*source)), path)) continue;
+            selection_.erase(*source);
+            basket_sources_.erase(source);
+            break;
+        }
+        basket_.Remove(path);
+        BasketChanged();
+    }
+
+    void BasketChanged() {
+        if (focus_ == BasketMenu && basket_.Paths().empty()) {
+            focus_ = Name;
+            SetFocus(filename_);
+        }
+        notice_.clear();
+        LayoutNameField();
+        QueueSnapshot();
+        Invalidate();
+    }
+
+    void ShowBasketMenu() {
+        if (!Enabled(BasketMenu) || !menu_.Create(window_, &compositor_, scale_)) return;
+        menu_.SetTheme(dark_, accent_);
+        const auto paths = basket_.Paths();
+        std::vector<FluentMenuItem> items;
+        items.reserve(paths.size() + 1);
+        FluentMenuItem clear;
+        clear.command = 1;
+        clear.text = Get(StringId::ClearAll);
+        clear.separator_after = true;
+        items.push_back(std::move(clear));
+        for (size_t i = 0; i < paths.size(); ++i) {
+            FluentMenuItem remove;
+            remove.command = static_cast<int>(i) + 2;
+            remove.text = paths[i];
+            remove.tooltip = paths[i];
+            remove.glyph = L"\xE711";
+            items.push_back(std::move(remove));
+        }
+        const auto rect = Bounds(BasketMenu);
+        POINT start{static_cast<LONG>(rect.left), static_cast<LONG>(rect.top)};
+        POINT end{static_cast<LONG>(rect.right), static_cast<LONG>(rect.bottom)};
+        ClientToScreen(window_, &start);
+        ClientToScreen(window_, &end);
+        const int command = menu_.TrackDropdown({start.x, start.y, end.x, end.y}, std::move(items));
+        if (done_ || !Enabled(BasketMenu) || command <= 0) return;
+        if (command == 1) {
+            for (int source : basket_sources_) selection_.erase(source);
+            basket_sources_.clear();
+            basket_.Clear();
+            BasketChanged();
+        } else if (static_cast<size_t>(command - 2) < paths.size()) {
+            RemoveFromBasket(paths[static_cast<size_t>(command - 2)]);
+        }
     }
 
     void Select(int row, bool shift, bool toggle, bool update_filename = true) {
         if (request_ || waiting_ || file_operation_ || row < 0 || static_cast<size_t>(row) >= Size()) return;
         cursor_ = row;
-        context_selection_ = !update_filename;
         const int source = file_view_.SourceIndex(row);
+        if (basket_enabled_ && update_filename && !EntryAt(row).is_dir && (shift || toggle) &&
+            (context_selection_ || (!selection_.empty() && SourceEntry(*selection_.begin()).is_dir)))
+            selection_ = basket_sources_;
+        context_selection_ = !update_filename;
         if (!CanSelectMultiple() || !IsMultiSelectEntry(EntryAt(row)) || (!shift && !toggle)) {
             selection_ = {source};
             anchor_ = row;
@@ -1012,7 +1237,11 @@ private:
             if (!selection_.erase(source)) selection_.insert(source);
             anchor_ = row;
         }
-        if (update_filename) UpdateFilenameFromSelection();
+        if (update_filename) {
+            if (!basket_enabled_) UpdateFilenameFromSelection();
+            else if (!EntryAt(row).is_dir) UpdateBasketSelection();
+        }
+        QueueSnapshot();
         Invalidate();
     }
 
@@ -1035,7 +1264,7 @@ private:
 
     void ActivateRow(int row) {
         if (request_ || waiting_ || file_operation_ || row < 0 || static_cast<size_t>(row) >= Size()) return;
-        if (EntryAt(row).is_dir) StartLoad(EntryPath(row));
+        if (EntryAt(row).is_dir) StartLoad(EntryPath(row), PickerNavigation::IntoFolder);
         else { Select(row, false, false); Submit(); }
     }
 
@@ -1079,7 +1308,8 @@ private:
         const int choice = menu_.TrackDropdown({start.x, start.y, end.x, end.y}, std::move(items));
         if (done_ || choice <= 0 || filter_index_ == static_cast<size_t>(choice - 1)) return;
         filter_index_ = static_cast<size_t>(choice - 1);
-        StartLoad(directory_);
+        QueueSnapshot();
+        RefreshProjection();
     }
 
     void NavigateTree(std::optional<FilePickerTree::Target> target) {
@@ -1115,18 +1345,25 @@ private:
     void ChooseView() {
         if (!Enabled(View) || !menu_.Create(window_, &compositor_, scale_)) return;
         menu_.SetTheme(dark_, accent_);
-        auto items = BuildFileViewChoices(file_view_.view_mode, 1);
-        const int count = static_cast<int>(items.size());
+        constexpr int base = 1;
         const auto& bounds = Bounds(View);
         POINT start{static_cast<LONG>(bounds.left), static_cast<LONG>(bounds.top)};
         POINT end{static_cast<LONG>(bounds.right), static_cast<LONG>(bounds.bottom)};
         ClientToScreen(window_, &start);
         ClientToScreen(window_, &end);
-        const int chosen = menu_.TrackDropdown({start.x, start.y, end.x, end.y}, std::move(items));
-        if (!done_ && chosen > 0 && chosen <= count) {
+        const auto choose_view = [&](int command) {
+            const int index = command - base;
+            if (done_ || index < 0 || index >= static_cast<int>(std::size(kFileViewChoices))) return false;
+            const auto mode = ViewModeFromIndex(index);
+            if (file_view_.view_mode == mode) return true;
             view_wheel_accum_ = 0;
-            SetViewMode(ViewModeFromIndex(chosen - 1), false);
-        }
+            SetViewMode(mode, false);
+            if (!menu_.ReplaceItems(BuildFileViewChoices(file_view_.view_mode, base)))
+                menu_.RequestDismiss();
+            return true;
+        };
+        menu_.TrackDropdown({start.x, start.y, end.x, end.y},
+            BuildFileViewChoices(file_view_.view_mode, base), choose_view);
     }
 
     void ChooseOrder(Control control) {
@@ -1134,8 +1371,8 @@ private:
         menu_.SetTheme(dark_, accent_);
         constexpr int base = 1;
         auto items = control == Sort
-            ? BuildFileSortChoices(file_view_.sort_column, file_view_.sort_direction, base)
-            : BuildFileGroupingChoices(file_view_.group_mode, file_view_.group_direction, base, base + 5, base + 6);
+            ? BuildFileSortChoices(order_.sort_column, order_.sort_direction, base)
+            : BuildFileGroupingChoices(order_.group_mode, order_.group_direction, base, base + 5, base + 6);
         const auto& box = Bounds(control);
         POINT start{static_cast<LONG>(box.left), static_cast<LONG>(box.top)};
         POINT end{static_cast<LONG>(box.right), static_cast<LONG>(box.bottom)};
@@ -1144,12 +1381,12 @@ private:
         const int item = menu_.TrackDropdown({start.x, start.y, end.x, end.y}, std::move(items)) - base;
         if (done_ || item < 0 || item > 6) return;
         if (control == Sort) {
-            if (item < 4) file_view_.sort_column = kFileSortColumns[item];
-            else file_view_.sort_direction = item == 5 ? SortDirection::Asc : SortDirection::Desc;
+            if (item < 4) order_.sort_column = kFileSortColumns[item];
+            else order_.sort_direction = item == 5 ? SortDirection::Asc : SortDirection::Desc;
         } else {
             const auto previous = ActiveGrouping();
-            if (item < 5) file_view_.group_mode = kFileGroupModes[item];
-            else file_view_.group_direction = item == 5 ? SortDirection::Asc : SortDirection::Desc;
+            if (item < 5) order_.group_mode = kFileGroupModes[item];
+            else order_.group_direction = item == 5 ? SortDirection::Asc : SortDirection::Desc;
             if (previous == ActiveGrouping()) return;
         }
         RefreshProjection();
@@ -1161,11 +1398,15 @@ private:
         if (!query_open_) {
             focus_ = QueryToggle;
             SetFocus(window_);
-            SetWindowTextW(query_edit_, L"");
-            ShowWindow(query_edit_, SW_HIDE);
-        }
-        Layout();
+            if (!query_.empty()) {
+                query_.clear();
+                RefreshProjection();
+            }
+        } else SetWindowTextW(query_edit_, L"");
+        query_motion_.Tick(query_open_, AnimationTimeMs(), Animate(), kFilterRevealDurationMs);
+        LayoutQuery(true);
         if (query_open_) SetFocus(query_edit_);
+        ScheduleFrame();
         Invalidate();
     }
 
@@ -1213,13 +1454,14 @@ private:
             if (Enabled(Forward)) StartLoad(forward_history_.back(), PickerNavigation::Forward);
             break;
         case Up:
-            if (Enabled(Up)) StartLoad(UpDirectory(directory_));
+            if (Enabled(Up)) StartLoad(UpDirectory(directory_), PickerNavigation::Parent);
             break;
         case RefreshLocation:
             if (Enabled(RefreshLocation)) StartLoad(directory_);
             break;
         case Address: BeginAddressEdit(); break;
         case Primary: Submit(); break;
+        case BasketMenu: ShowBasketMenu(); break;
         case CustomButton: if (spec_.on_custom_button) spec_.on_custom_button(Snapshot()); break;
         case Filter: ChooseFilter(); break;
         case Sort:
@@ -1237,7 +1479,7 @@ private:
 
     void ScheduleFrame() {
         if (!Animate() || (!scroll_.Pending() && !tree_.Pending() && !interaction_pending_ &&
-                !file_renderer_.SurfaceAnimating())) {
+                !query_motion_.Pending() && !file_renderer_.SurfaceAnimating())) {
             frame_.Cancel(window_);
             KillTimer(window_, kFrameTimer);
         } else if (frame_.Request(window_)) {
@@ -1247,24 +1489,37 @@ private:
             scroll_.Tick(offset_, Maximum(), now, false);
             tree_.Tick(now, false);
             snap_motion_ = true;
+            TickQuery(now, false);
             Invalidate();
         }
+    }
+
+    bool TickQuery(uint64_t now, bool animate) {
+        const float before = query_motion_.value;
+        query_motion_.Tick(query_open_, now, animate, kFilterRevealDurationMs);
+        if (before == query_motion_.value) return false;
+        LayoutQuery(true);
+        return true;
     }
 
     void TickFrame() {
         const auto now = AnimationTimeMs();
         const bool animate = Animate();
+        const bool query_changed = TickQuery(now, animate);
         const bool list_changed = scroll_.Tick(offset_, Maximum(), now, animate);
-        if (tree_.Tick(now, animate) || list_changed || interaction_pending_ || file_renderer_.SurfaceAnimating())
+        if (tree_.Tick(now, animate) || query_changed || list_changed || interaction_pending_ || file_renderer_.SurfaceAnimating())
             Invalidate();
         else ScheduleFrame();
     }
 
     void StopFrame() {
         scroll_.Reset();
+        file_surface_.Reset();
+        TickQuery(AnimationTimeMs(), false);
         tree_.Stop();
         pointer_.reset();
         hover_ = None;
+        hovered_basket_chip_ = -1;
         last_clicked_row_ = -1;
         control_hover_ = {};
         file_scrollbar_hover_ = tooltip_hover_ = {};
@@ -1304,7 +1559,8 @@ private:
         rename_click_due_ = 0;
         if (request_ || waiting_ || file_operation_) return;
         if (key == VK_RETURN) {
-            if (cursor_ >= 0 && EntryAt(cursor_).is_dir && (has_name_ || selection_.size() <= 1)) ActivateRow(cursor_);
+            if (cursor_ >= 0 && ((EntryAt(cursor_).is_dir && (has_name_ || selection_.size() <= 1)) ||
+                (basket_enabled_ && !filename_query_.empty()))) ActivateRow(cursor_);
             else Submit();
             return;
         }
@@ -1325,7 +1581,9 @@ private:
                 cursor_ = anchor_ = first_selectable;
                 RevealCursor();
             }
-            UpdateFilenameFromSelection();
+            if (basket_enabled_) UpdateBasketSelection();
+            else UpdateFilenameFromSelection();
+            QueueSnapshot();
             Invalidate();
             return;
         }
@@ -1460,14 +1718,9 @@ private:
             controls_[i] = D2D1::RectF(x, list_top, x + button_width, list_top + control);
             x += button_width;
         }
-        float files_top = list_top + control + gap;
-        controls_[Query] = {};
-        if (query_open_) {
-            controls_[Query] = D2D1::RectF(list_left, files_top, width - margin, files_top + control);
-            files_top += control + gap;
-        }
+        const float files_top = list_top + control + gap;
+        query_slot_ = D2D1::RectF(list_left, files_top, width - margin, files_top + control);
         controls_[Files] = D2D1::RectF(list_left, files_top, width - margin, list_bottom);
-        rows_ = file_renderer_.FileRowsRect(FileFrame(), file_view_.view_mode);
         notice_rect_ = D2D1::RectF(list_left, list_bottom + Px(1.0f), width - margin,
             (has_name_ ? name_top : footer) - Px(1.0f));
         if (has_name_) {
@@ -1480,23 +1733,146 @@ private:
                 name_top, width - margin, name_top + control);
             controls_[Name] = D2D1::RectF(name_label_rect_.right, name_top, name_end, name_top + control);
         }
+        if (!query_motion_.initialized) query_motion_.Tick(query_open_, AnimationTimeMs(), false, kFilterRevealDurationMs);
+        LayoutQuery(false);
         scroll_.Tick(offset_, Maximum(), AnimationTimeMs(), Animate());
         if (pointer_) UpdateHover(pointer_->x, pointer_->y);
         ScheduleFrame();
         LayoutAddress();
-        LayoutEdit(filename_, Bounds(Name));
-        if (query_open_) LayoutEdit(query_edit_, Bounds(Query));
+        LayoutNameField();
         LayoutRename();
     }
 
-    void LayoutEdit(HWND edit, D2D1_RECT_F box, float padding = 8.0f) {
+    void LayoutQuery(bool preserve_anchor) {
+        using namespace dialog_style;
+        const auto previous = FileLayout(offset_);
+        const float progress = query_motion_.value;
+        const float control = Px(kControlHeight);
+        const float reveal = std::round(control * progress);
+        query_frame_ = query_slot_;
+        query_frame_.top += reveal - control;
+        query_frame_.bottom += reveal - control;
+        controls_[Query] = D2D1::RectF(query_slot_.left, query_slot_.top, query_slot_.right, query_frame_.bottom);
+        controls_[Files].top = query_slot_.top + std::round(Px(kControlHeight + kGap) * progress);
+        rows_ = file_renderer_.FileRowsRect(FileFrame(), file_view_.view_mode);
+
+        if (preserve_anchor) {
+            const auto next = FileLayout(offset_);
+            float shift = 0.0f;
+            if (HorizontalList() && previous.Metrics().rows_per_column != next.Metrics().rows_per_column) {
+                const int first = previous.VisibleRange().first;
+                if (first >= 0) shift = next.ItemRect(first).left - previous.ItemRect(first).left;
+            }
+            scroll_.Rebase(offset_, shift, Maximum());
+            if (pointer_) UpdateHover(pointer_->x, pointer_->y);
+            LayoutRename();
+        }
+
+        if (!query_edit_) return;
+        if (query_open_ || progress > 0.0f) {
+            const float line = static_cast<float>(EditLineHeight(query_edit_, font_, Pixels(kControlHeight)));
+            const float hidden_height = (control + line) * 0.5f;
+            // Keep the native line inside the exposed field before fading it in.
+            const float opacity = progress == 1.0f ? 1.0f :
+                std::clamp((reveal - hidden_height) / std::max(1.0f, control - hidden_height), 0.0f, 1.0f);
+            if (opacity != query_opacity_) compositor_.SetEditOpacity(query_edit_, opacity);
+            query_opacity_ = opacity;
+            LayoutEdit(query_edit_, query_frame_, 8.0f, !preserve_anchor || !IsWindowVisible(query_edit_));
+        } else {
+            query_opacity_ = 0.0f;
+            compositor_.SetEditOpacity(query_edit_, 0.0f);
+            ShowWindow(query_edit_, SW_HIDE);
+            if (GetWindowTextLengthW(query_edit_)) SetWindowTextW(query_edit_, L"");
+        }
+    }
+
+    void LayoutNameField() {
+        auto edit = Bounds(Name);
+        controls_[BasketMenu] = {};
+        basket_chips_.clear();
+        const auto& paths = basket_.Paths();
+        if (!paths.empty()) {
+            const float inset = Px(4);
+            const float minimum_edit_width = std::min(Px(120), (edit.right - edit.left) * 0.4f);
+            const float more_width = painter_.MeasureButtonWidth(L"+" + std::to_wstring(paths.size()));
+            const float last = edit.right - minimum_edit_width - more_width - inset;
+            float left = edit.left + inset;
+            for (const auto& path : paths) {
+                const float available = last - left;
+                if (available < Px(68)) break;
+                const float width = std::min(available, std::clamp(
+                    painter_.MeasureButtonWidth(PickerPathLeaf(path)) + Px(16), Px(68), Px(164)));
+                basket_chips_.push_back(D2D1::RectF(left, edit.top + inset, left + width, edit.bottom - inset));
+                left += width + inset;
+            }
+            controls_[BasketMenu] = D2D1::RectF(left, edit.top + inset, left + more_width, edit.bottom - inset);
+            edit.left = left + more_width;
+        }
+        LayoutEdit(filename_, edit);
+        if (pointer_) UpdateHover(pointer_->x, pointer_->y);
+    }
+
+    D2D1_RECT_F BasketRemoveBounds(size_t i) const {
+        auto bounds = basket_chips_[i];
+        bounds.left = bounds.right - Px(24);
+        return bounds;
+    }
+
+    int HitBasketChip(float x, float y) const {
+        for (size_t i = 0; i < basket_chips_.size(); ++i)
+            if (ContainsRect(basket_chips_[i], x, y)) return static_cast<int>(i);
+        return -1;
+    }
+
+    int HitBasketRemove(float x, float y) const {
+        const int chip = HitBasketChip(x, y);
+        return chip >= 0 && ContainsRect(BasketRemoveBounds(static_cast<size_t>(chip)), x, y) ? chip : -1;
+    }
+
+    void DrawBasket(const Theme& theme, bool high_contrast) {
+        const auto& paths = basket_.Paths();
+        if (paths.empty()) return;
+        const bool enabled = Enabled(BasketMenu);
+        const float radius = Px(theme.radius_control);
+        for (size_t i = 0; i < basket_chips_.size(); ++i) {
+            const auto bounds = basket_chips_[i];
+            const auto remove = BasketRemoveBounds(i);
+            const auto color = enabled ? theme.text : theme.text_disabled;
+            painter_.FillRoundedRect(bounds, radius, theme.fill_hover);
+            painter_.StrokeRoundedRect(bounds, radius, theme.stroke_card);
+            fluent::ControlState state{};
+            state.enabled = enabled;
+            state.hovered = pointer_ && ContainsRect(remove, pointer_->x, pointer_->y);
+            state.pressed = state.hovered && pressed_basket_path_ == paths[i];
+            painter_.DrawText(PickerPathLeaf(paths[i]),
+                D2D1::RectF(bounds.left + Px(8), bounds.top, remove.left, bounds.bottom),
+                compositor_.SmallFormat(), color);
+            fluent::ButtonSpec close{remove, {}, {}, fluent::ButtonKind::Transparent, state, true};
+            close.skip_glyph = true;
+            painter_.DrawButton(close);
+            painter_.DrawGlyph(L"\xE711", remove,
+                high_contrast && state.hovered && enabled ? theme.text_selected : color, true, 12.0f);
+        }
+        const auto remaining = paths.size() - basket_chips_.size();
+        auto state = State(BasketMenu);
+        fluent::ButtonSpec more{Bounds(BasketMenu), {}, L"\xE712", fluent::ButtonKind::Transparent, state, true};
+        const auto count = L"+" + std::to_wstring(remaining);
+        if (remaining) {
+            more.text = count;
+            more.glyph = {};
+            more.icon_only = false;
+        }
+        painter_.DrawButton(more);
+    }
+
+    void LayoutEdit(HWND edit, D2D1_RECT_F box, float padding = 8.0f, bool present = true) {
         if (!edit || box.right <= box.left) return;
         const int height = EditLineHeight(edit, font_, Pixels(dialog_style::kControlHeight));
         SetWindowPos(edit, HWND_TOP, static_cast<int>(std::lround(box.left + Px(padding))),
             static_cast<int>(std::lround((box.top + box.bottom - height) * 0.5f)),
             static_cast<int>(std::lround(box.right - box.left - Px(padding * 2.0f))), height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        PresentChildEdit(compositor_, compositor_.TextFormat(), Foreground(), Background(), edit);
+        if (present) PresentChildEdit(compositor_, compositor_.TextFormat(), Foreground(), Background(), edit);
     }
 
     void RecreateFont() {
@@ -1514,6 +1890,8 @@ private:
     bool Enabled(Control id) const {
         if (waiting_) return !cancelling_ && (spec_.modal_owner || spec_.begin_cancel) && (id == Close || id == Cancel);
         if (file_operation_) return id == Close || id == Cancel;
+        if (id == BasketMenu) return !basket_.Paths().empty();
+        if (id == Query) return query_open_;
         if (const auto command = ToolbarCommand(id); command != PickerCommand::None)
             return PickerCommandEnabled(command, CommandState());
         if (id >= Back && id <= RefreshLocation) {
@@ -1522,10 +1900,10 @@ private:
                 : id == Forward ? !forward_history_.empty()
                 : id == Up ? !directory_.empty() : true;
         }
-        if (id == Primary) return CanPick() && !folder_change_;
-        if (id == Filter) return !request_;
+        if (id == Primary) return CanPick(basket_enabled_) && !folder_change_;
+        if (id == Filter) return loaded_ && !folder_change_ && !LoadingFiles();
         if (id == View) return !request_ || !request_->folder_view;
-        if (id == Sort || id == Group) return loaded_ && !folder_change_ && (!request_ || request_->project_only) &&
+        if (id == Sort || id == Group) return loaded_ && !folder_change_ && !LoadingFiles() &&
             (id == Sort || !directory_.empty());
         return true;
     }
@@ -1557,17 +1935,25 @@ private:
         const bool focused = focus_ == Files && (GetFocus() == window_ || (rename_edit_ && GetFocus() == rename_edit_));
         painter_.FillRoundedRect(frame, radius, theme.surface_card);
         painter_.StrokeRoundedRect(frame, radius, theme.stroke_card);
-        file_view_.loading = static_cast<bool>(request_);
+        file_view_.loading = LoadingFiles();
+        file_view_.picker_animation_enabled = frame_animate_;
+        if (file_view_.loading || !Size() || cursor_ < 0) DrawFileFocus(frame, radius, theme, focused, high_contrast);
         file_view_.scroll_x = HorizontalList() ? offset_ : 0.0f;
         file_view_.scroll_y = HorizontalList() ? 0.0f : offset_;
         file_view_.selected_count = static_cast<int>(selection_.size());
         file_view_.hover_index = waiting_ || dragging_ || !pointer_ ? -1 : HitSource(pointer_->x, pointer_->y);
-        const float scrollbar_hover = HoverOpacity(file_scrollbar_hover_, !request_ && !waiting_ &&
+        const float scrollbar_hover = HoverOpacity(file_scrollbar_hover_, !file_view_.loading && !waiting_ &&
             (dragging_ || (pointer_ && OnScrollbar(pointer_->x, pointer_->y))));
-        file_renderer_.DrawEmbeddedFileView(file_view_, FileFrame(), theme, focused, scrollbar_hover);
-        if (request_ || !Size()) {
-            DrawFileFocus(frame, radius, theme, focused, high_contrast);
-            if (loaded_ && !request_ && Viewport() >= Px(100.0f)) {
+        file_renderer_.DrawEmbeddedFileView(file_view_, FileFrame(), theme, focused, scrollbar_hover,
+            file_surface_, navigation_target_ ? *navigation_target_ : directory_,
+            frame_animate_ && file_view_.rename_index < 0, [&] {
+                DrawRowFeedback(radius, theme, focused, high_contrast);
+            });
+    }
+
+    void DrawRowFeedback(float radius, const Theme& theme, bool focused, bool high_contrast) {
+        if (file_view_.loading || !Size()) {
+            if (loaded_ && !file_view_.loading && Viewport() >= Px(100.0f)) {
                 const auto viewport = filtered_ ? D2D1::SizeF(320.0f, 240.0f) : D2D1::SizeF(512.0f, 360.0f);
                 const auto layout = MakePaneEmptyLayout(rows_, scale_, false, viewport.width / viewport.height, false);
                 if (high_contrast || !painter_.DrawSvgResource(
@@ -1583,16 +1969,15 @@ private:
                     layout.title, compositor_.HeaderFormat(), theme.text, fluent::HorizontalAlignment::Center);
                 return;
             }
-            const auto message = request_ ? StringId::LoadingEllipsis :
+            const auto message = file_view_.loading ? StringId::LoadingEllipsis :
                 !loaded_ ? StringId::DirectoryUnavailable :
                 filtered_ ? StringId::NoFilteredResults : StringId::FolderEmpty;
             painter_.DrawText(Get(message), D2D1::RectF(rows_.left + Px(14), rows_.top + Px(8),
                 rows_.right - Px(14), rows_.top + Px(40)), compositor_.TextFormat(), theme.text_secondary);
             return;
         }
-        if (!focused || (!high_contrast && !keyboard_file_focus_)) return;
-        if (cursor_ < 0) { DrawFileFocus(frame, radius, theme, focused, high_contrast); return; }
-        auto focus = FileLayout(offset_).ItemRect(cursor_);
+        if (cursor_ < 0 || !focused || (!high_contrast && !keyboard_file_focus_)) return;
+        auto focus = file_renderer_.EmbeddedFileItemRect(file_view_, FileLayout(offset_), rows_, cursor_);
         focus.left += Px(4);
         focus.right -= Px(4);
         focus.top += Px(1);
@@ -1612,6 +1997,7 @@ private:
 
     bool Render() {
         if (compositor_.NeedsRecovery()) {
+            file_surface_.Reset();
             if (!compositor_.Recover()) return false;
             compositor_.RecreateTextFormats(scale_);
             painter_.SetCompositor(&compositor_);
@@ -1661,7 +2047,7 @@ private:
             painter_.DrawButton({Bounds(id), label, info.glyph, fluent::ButtonKind::Transparent,
                 State(id), !has_label, i == ToolbarFirst});
         }
-        painter_.DrawButton({Bounds(View), {}, ShowsColumnHeader(file_view_.view_mode) ? command_icons::kDetailsViewGlyph : L"\xECA5",
+        painter_.DrawButton({Bounds(View), {}, kFileViewChoices[ViewModeIndex(file_view_.view_mode)].glyph,
             fluent::ButtonKind::Transparent, State(View), true});
         for (const auto id : {Sort, Group, QueryToggle}) {
             auto state = State(id);
@@ -1670,10 +2056,15 @@ private:
             painter_.DrawButton({Bounds(id), label, ViewToolGlyph(id), fluent::ButtonKind::Transparent,
                 state, !show_order_labels_, show_order_labels_ && id != QueryToggle});
         }
-        if (query_open_) {
+        if (query_opacity_ > 0.0f) {
             auto state = State(Query);
+            state.enabled = !waiting_ && !file_operation_;
             state.focused = GetFocus() == query_edit_;
-            painter_.DrawTextFieldFrame(Bounds(Query), state, true);
+            auto* dc = compositor_.Dc();
+            if (query_opacity_ < 1.0f) dc->PushLayer(D2D1::LayerParameters1(Bounds(Query), nullptr,
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), query_opacity_), nullptr);
+            painter_.DrawTextFieldFrame(query_frame_, state, true);
+            if (query_opacity_ < 1.0f) dc->PopLayer();
         }
         interaction_pending_ |= tree_.Draw(compositor_, file_renderer_, painter_, theme, Enabled(Locations),
             focus_ == Locations && GetFocus() == window_ && (high_contrast || keyboard_file_focus_),
@@ -1686,6 +2077,7 @@ private:
             if (!filename_focus_.initialized) filename_focus_.Tick(name.focused, frame_now_, false, 0.0f);
             name.focus_progress = HoverOpacity(filename_focus_, name.focused);
             painter_.DrawTextFieldFrame(Bounds(Name), name, true);
+            DrawBasket(theme, high_contrast);
             if (HasFilter()) painter_.DrawButton({Bounds(Filter), spec_.filters[filter_index_].label, {},
                 fluent::ButtonKind::Standard, State(Filter), false, true});
         }
@@ -1722,6 +2114,15 @@ private:
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), tooltip_opacity), nullptr);
             painter_.DrawTooltip(tooltip, text);
             if (tooltip_opacity < 1.0f) dc->PopLayer();
+        }
+        if (hovered_basket_chip_ >= 0 && tooltip_painted_ && !pressed_basket_path_ && !menu_.IsOpen()) {
+            const size_t i = static_cast<size_t>(hovered_basket_chip_);
+            const auto& path = basket_.Paths()[i];
+            const auto bounds = basket_chips_[i];
+            const float right = static_cast<float>(compositor_.Width()) - Px(dialog_style::kMargin);
+            const float width = std::min(painter_.MeasureButtonWidth(path), right - Bounds(Name).left);
+            const float left = std::min(bounds.left, right - width);
+            painter_.DrawTooltip(D2D1::RectF(left, bounds.top - Px(30), left + width, bounds.top - Px(2)), path);
         }
         EndSurface(compositor_);
         const bool snapped = snap_motion_;
@@ -1811,6 +2212,7 @@ private:
     Control Hit(float x, float y) const {
         for (int i = Close; i < Count; ++i) {
             const auto id = static_cast<Control>(i);
+            if (id == Query && (!query_open_ || query_opacity_ <= 0.0f)) continue;
             if (ContainsRect(Bounds(id), x, y)) return id;
         }
         return None;
@@ -1824,10 +2226,21 @@ private:
 
     int HitSource(float x, float y) const {
         if (request_ || !ContainsRect(rows_, x, y) || OnScrollbar(x, y)) return -1;
-        return file_renderer_.FileItemFromPoint(file_view_, FileLayout(offset_), rows_, x, y);
+        const auto offset = file_surface_.IncomingOffset(directory_);
+        return offset ? file_renderer_.FileItemFromPoint(file_view_, FileLayout(offset_), rows_, x - *offset, y) : -1;
     }
 
     int HitRow(float x, float y) const { return file_view_.ViewIndex(HitSource(x, y)); }
+
+    bool HitName(int row, float x, float y) const {
+        const auto offset = file_surface_.IncomingOffset(directory_);
+        if (!offset) return false;
+        const auto layout = FileLayout(offset_);
+        const auto final = layout.ItemRect(row);
+        const auto current = file_renderer_.EmbeddedFileItemRect(file_view_, layout, rows_, row);
+        return ContainsRect(layout.NameRect(row), x - *offset + final.left - current.left,
+            y + final.top - current.top);
+    }
 
     void DragScrollbar(float x, float y) {
         D2D1_RECT_F track{}, thumb{};
@@ -1845,6 +2258,7 @@ private:
         pressed_rename_ = false;
         keyboard_file_focus_ = false;
         last_clicked_row_ = -1;
+        clicked_filtered_basket_row_ = false;
         UpdateHover(x, y);
         const auto id = Hit(x, y);
         if (id == Address && Enabled(Address)) {
@@ -1853,6 +2267,13 @@ private:
             pressed_breadcrumb_ = breadcrumbs_[static_cast<size_t>(crumb)].path;
         }
         if (id == Name || id == Query) {
+            const int chip = id == Name ? HitBasketRemove(x, y) : -1;
+            if (chip >= 0 && Enabled(BasketMenu)) {
+                pressed_basket_path_ = basket_.Paths()[static_cast<size_t>(chip)];
+                SetCapture(window_);
+                Invalidate();
+                return;
+            }
             SetFocus(id == Query ? query_edit_ : filename_);
             return;
         }
@@ -1870,7 +2291,7 @@ private:
             const int source = file_view_.SourceIndex(pressed_row_);
             pressed_rename_ = selection_.contains(source) && PickerCommandEnabled(PickerCommand::Rename, CommandState()) &&
                 GetKeyState(VK_SHIFT) >= 0 && GetKeyState(VK_CONTROL) >= 0 &&
-                ContainsRect(FileLayout(offset_).NameRect(pressed_row_), x, y);
+                HitName(pressed_row_, x, y);
         }
         SetFocus(window_);
         SetCapture(window_);
@@ -1889,6 +2310,7 @@ private:
     }
 
     void MouseUp(float x, float y) {
+        const auto picked = std::exchange(pressed_basket_path_, std::nullopt);
         const Control down = pressed_;
         const int row = pressed_row_;
         const bool drag = dragging_;
@@ -1899,19 +2321,26 @@ private:
         dragging_ = false;
         auto location = down == Locations ? tree_.MouseUp(x, y, Animate()) : std::nullopt;
         if (GetCapture() == window_) ReleaseCapture();
-        if (down == Locations) {
+        if (picked) {
+            const int chip = HitBasketRemove(x, y);
+            if (chip >= 0 && Enabled(BasketMenu) && *picked == basket_.Paths()[static_cast<size_t>(chip)])
+                RemoveFromBasket(*picked);
+        } else if (down == Locations) {
             NavigateTree(std::move(location));
             ScheduleFrame();
         } else if (down == Address && breadcrumb && Enabled(Address)) {
             const int crumb = HitBreadcrumb(x, y);
             if (crumb >= 0 && breadcrumbs_[static_cast<size_t>(crumb)].path == *breadcrumb && *breadcrumb != AddressDirectory())
-                StartLoad(*breadcrumb);
+                StartLoad(*breadcrumb, PickerNavigation::Parent);
         } else if (!drag && down != None && down == Hit(x, y)) {
             if (down != Files) Invoke(down);
             else if (row >= 0 && row == HitRow(x, y)) {
                 last_clicked_row_ = row;
+                const bool filtered = basket_enabled_ && !filename_query_.empty() && !EntryAt(row).is_dir;
+                const int source = file_view_.SourceIndex(row);
                 Select(row, GetKeyState(VK_SHIFT) < 0, GetKeyState(VK_CONTROL) < 0);
-                if (rename && ContainsRect(FileLayout(offset_).NameRect(row), x, y))
+                clicked_filtered_basket_row_ = filtered && selection_.contains(source);
+                if (rename && HitName(row, x, y))
                     rename_click_due_ = GetTickCount64() + GetDoubleClickTime();
             }
         }
@@ -1934,6 +2363,8 @@ private:
 
     static LRESULT CALLBACK EditProc(HWND edit, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR ref) {
         auto& self = *reinterpret_cast<PickerWindow*>(ref);
+        if (message == WM_NCHITTEST && edit == self.query_edit_ &&
+            (!self.query_open_ || self.query_opacity_ <= 0.0f)) return HTTRANSPARENT;
         TrackDialogEditComposition(edit, message);
         if (!DialogEditComposing(edit)) {
             if (message == WM_SYSKEYDOWN && self.Shortcut(wparam, true)) return 0;
@@ -1959,6 +2390,15 @@ private:
                 if (wparam == VK_TAB) {
                     if (edit == self.rename_edit_) self.FinishRename(true);
                     self.MoveFocus(GetKeyState(VK_SHIFT) < 0);
+                    return 0;
+                }
+                if (edit == self.filename_ && self.basket_enabled_ && wparam == VK_DOWN &&
+                    self.CanPick() && self.Size() && !self.filename_query_.empty()) {
+                    self.focus_ = Files;
+                    self.cursor_ = self.cursor_ < 0 ? 0 : self.cursor_;
+                    self.keyboard_file_focus_ = true;
+                    SetFocus(self.window_);
+                    self.RevealCursor();
                     return 0;
                 }
             }
@@ -2003,6 +2443,7 @@ private:
             address_ = CreateEdit(Address, spec_.initial_path.c_str());
             query_edit_ = CreateEdit(Query, L"");
             if (has_name_) filename_ = CreateEdit(Name, spec_.filename.c_str());
+            if (basket_enabled_) filename_query_ = FilenameQuery(spec_.filename);
             if (!address_ || !query_edit_ || (has_name_ && !filename_)) return -1;
             ShowWindow(address_, SW_HIDE);
             SendMessageW(query_edit_, EM_SETCUEBANNER, TRUE,
@@ -2067,6 +2508,7 @@ private:
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
             file_renderer_.RefreshMotionPreferences();
+            file_surface_.Reset();
             backdrop_ = ApplyBackdrop(window_, dark_);
             if (edit_brush_) DeleteObject(edit_brush_);
             edit_brush_ = CreateSolidBrush(ChildEditBackColor(dark_));
@@ -2085,13 +2527,21 @@ private:
         case WM_COMMAND:
             if (LOWORD(wparam) == RenameName && HIWORD(wparam) == EN_KILLFOCUS) FinishRename(true);
             if (LOWORD(wparam) == Address && HIWORD(wparam) == EN_KILLFOCUS) EndAddressEdit(false);
-            if (LOWORD(wparam) == Query && HIWORD(wparam) == EN_CHANGE && query_edit_) {
-                query_ = EditValue(query_edit_);
-                RefreshProjection();
+            if (LOWORD(wparam) == Query && HIWORD(wparam) == EN_CHANGE && query_open_ && query_edit_) {
+                if (auto query = EditValue(query_edit_); query != query_) {
+                    query_ = std::move(query);
+                    RefreshProjection();
+                }
             }
             if (LOWORD(wparam) == Name && HIWORD(wparam) == EN_CHANGE && !updating_filename_) {
                 filename_from_selection_ = false;
-                selection_.clear();
+                if (basket_enabled_ && filename_) {
+                    if (auto query = FilenameQuery(EditValue(filename_)); query != filename_query_) {
+                        filename_query_ = std::move(query);
+                        RefreshProjection();
+                    }
+                } else selection_.clear();
+                QueueSnapshot();
                 notice_.clear();
             }
             if (HIWORD(wparam) == EN_CHANGE || HIWORD(wparam) == EN_SETFOCUS || HIWORD(wparam) == EN_KILLFOCUS)
@@ -2105,10 +2555,13 @@ private:
                     if (GetFocus() == window_ && focus_ == Files && cursor_ == last_clicked_row_)
                         RunCommand(PickerCommand::Rename);
                 }
-                if (window_ && HasToolTip(hover_) && !tooltip_painted_ &&
+                if (window_ && (HasToolTip(hover_) || hovered_basket_chip_ >= 0) && !tooltip_painted_ &&
                     GetTickCount64() - hover_started_ >= 500) { tooltip_painted_ = true; Invalidate(); }
             }
             else if (wparam == kFrameTimer) TickFrame();
+            return 0;
+        case kPublishSnapshot:
+            if (snapshot_queued_) PublishSnapshot();
             return 0;
         case kPickerListingReady:
             if (request_ && request_->token == wparam) ApplyListing();
@@ -2194,6 +2647,7 @@ private:
         }
         case WM_MOUSELEAVE:
             hover_ = None;
+            hovered_basket_chip_ = -1;
             pointer_.reset();
             Invalidate();
             return 0;
@@ -2212,7 +2666,8 @@ private:
             const float x = static_cast<float>(GET_X_LPARAM(lparam)), y = static_cast<float>(GET_Y_LPARAM(lparam));
             const int row = HitRow(x, y);
             const int previous = std::exchange(last_clicked_row_, -1);
-            if (row >= 0 && row == previous) ActivateRow(row);
+            if (std::exchange(clicked_filtered_basket_row_, false) && ContainsRect(rows_, x, y)) Submit();
+            else if (row >= 0 && row == previous) ActivateRow(row);
             else if (const auto hit = Hit(x, y); hit == Files || hit == Locations) MouseDown(x, y);
             return 0;
         }
@@ -2221,6 +2676,7 @@ private:
             pressed_rename_ = false;
             pressed_ = None;
             pressed_breadcrumb_.reset();
+            pressed_basket_path_.reset();
             pressed_row_ = -1;
             dragging_ = false;
             tree_.CancelPointer();
@@ -2271,7 +2727,7 @@ private:
 
     const FilePickerSpec& spec_;
     D2D1_COLOR_F accent_{};
-    bool dark_ = false, has_name_ = false, multiple_ = false;
+    bool dark_ = false, has_name_ = false, multiple_ = false, basket_enabled_ = false;
     ULONGLONG first_frame_deadline_ = 0;
     HWND last_handoff_foreground_ = nullptr;
     int view_wheel_accum_ = 0;
@@ -2285,27 +2741,40 @@ private:
     FilePickerTree tree_;
     EditFrameScheduler frame_;
     SmoothScroll scroll_;
+    BinaryTransition query_motion_;
+    SurfaceTransition file_surface_;
     Listing request_;
     std::shared_ptr<ops::PickerFileOperations> operations_;
     std::shared_ptr<ops::PickerFileOperation> file_operation_;
     FilePickerResult result_;
     PaneViewModel file_view_;
-    std::wstring query_, query_error_;
+    PickerFolderView order_;
+    FilePickerBasket basket_;
+    std::unordered_set<int> basket_sources_;
+    std::vector<D2D1_RECT_F> basket_chips_;
+    std::optional<std::wstring> pressed_basket_path_;
+    int hovered_basket_chip_ = -1;
+    std::wstring query_, query_error_, filename_query_;
     std::vector<std::wstring> back_history_, forward_history_;
     std::vector<MainRenderer::BreadcrumbPlaced> breadcrumbs_;
     std::vector<BinaryTransition> breadcrumb_hover_;
     std::optional<std::wstring> pressed_breadcrumb_;
     std::unordered_set<int> selection_; // Indices in the directory snapshot.
     std::wstring directory_, initial_directory_, last_filesystem_directory_, notice_, prefix_;
+    std::optional<std::wstring> navigation_target_;
     std::wstring operation_reveal_, reveal_name_;
     bool pressed_rename_ = false;
+    bool clicked_filtered_basket_row_ = false;
     bool operation_rename_ = false, file_prompt_open_ = false, context_selection_ = false, reselect_reveal_ = false;
     std::wstring title_, primary_label_, cancel_label_, windows_label_, name_label_;
     std::optional<FolderChange> folder_change_;
     std::optional<bool> pending_close_;
-    bool ready_ = false;
+    std::optional<FilePickerSnapshot> published_snapshot_;
+    bool snapshot_queued_ = false, ready_ = false;
     std::array<D2D1_RECT_F, Count> controls_{};
     D2D1_RECT_F rows_{}, notice_rect_{}, name_label_rect_{};
+    D2D1_RECT_F query_slot_{}, query_frame_{};
+    float query_opacity_ = 0.0f;
     float footer_top_ = 0.0f;
     size_t applied_filter_ = 0, filter_index_ = 0;
     uint64_t prefix_time_ = 0, hover_started_ = 0, rename_click_due_ = 0;

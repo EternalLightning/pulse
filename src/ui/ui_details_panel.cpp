@@ -34,6 +34,18 @@ D2D1_RECT_F MainRenderer::DetailsPanelRect(float w, float h) const {
     const float bottom = h - status_height_ - margin_;
     return D2D1::RectF(w - reserved, top, w - reserved + pw, bottom);
 }
+DetailsHitRects MainRenderer::DetailsLayout(const DetailsPanelView& details,
+                                            const D2D1_RECT_F& panel) const {
+    DetailsHitRects hit;
+    const float preview_height = details.preview_enabled
+        ? DetailsPreviewHeight(panel, scale_, details.preview_expansion) : 0.0f;
+    LayoutDetailsPanel(panel, scale_, details,
+                       compositor_ ? compositor_->DwriteFactory() : nullptr,
+                       compositor_ ? compositor_->SmallFormat() : nullptr,
+                       compositor_, preview_height, hit, &details_section_motion_);
+    return hit;
+}
+
 void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F& rect,
                                     const Theme& theme) {
     const D2D1_RECT_F panel = DetailsPanelRect(rect.right, rect.bottom);
@@ -47,12 +59,8 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
     ID2D1DeviceContext* dc = compositor_->Dc();
     const float s = scale_;
     const DetailsPanelView& d = vm.details;
-    // Preview off => zero-height well: the panel starts at the name row.
-    const float previewH = d.preview_enabled
-        ? DetailsPreviewHeight(panel, s, d.preview_expansion) : 0.0f;
-    DetailsHitRects hit;
-    LayoutDetailsPanel(panel, s, d, compositor_->DwriteFactory(),
-                       compositor_->SmallFormat(), compositor_, previewH, hit);
+    const DetailsHitRects hit = DetailsLayout(d, panel);
+    const float previewH = hit.preview.bottom - hit.preview.top;
 
     const std::wstring identity = d.path + L"|" + std::to_wstring(d.modified_value) +
         L"|" + std::to_wstring(d.size_value);
@@ -76,31 +84,6 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
         details_preview_ready_ = false;
         details_content_reveal_.Reset();
     }
-    // The inspector stays an independent right-hand card, with its own scroll
-    // and splitter. File-pane opacity must not fade these controls.
-    const float cardRadius = theme.radius_control * s;
-    // Match the file pane's reading surface without fading the panel contents.
-    const D2D1_COLOR_F panel_fill = UsesNativeMica(vm) ? NativeMicaPaneFill(vm) : vm.dark && !IsHighContrast()
-        ? WithAlpha(HexColor(0xFFFFFF), vm.background_image.empty() ? 0.045f : 0.09f)
-        : WithAlpha(theme.surface_card, card_alpha_);
-    MakeBrush(dc, panel_fill, brFillHover_);
-    FillRoundedRect(dc, brFillHover_.get(), panel.left, panel.top,
-                    panel.right - panel.left, panel.bottom - panel.top, cardRadius);
-    MakeBrush(dc, theme.stroke_card, brStrokeCard_);
-    dc->DrawRoundedRectangle(D2D1::RoundedRect(
-        D2D1::RectF(panel.left + 0.5f * s, panel.top + 0.5f * s,
-                    panel.right - 0.5f * s, panel.bottom - 0.5f * s),
-        cardRadius, cardRadius), brStrokeCard_.get(), 1.0f * s);
-
-    fluent::SplitterSpec resizeSplitter;
-    resizeSplitter.bounds = D2D1::RectF(panel.left - 4.0f * s, panel.top,
-                                        panel.left + 4.0f * s, panel.bottom);
-    resizeSplitter.vertical = true;
-    resizeSplitter.state.hovered =
-        vm.hover_region == static_cast<int>(HitTestResult::DetailsResize);
-    resizeSplitter.state.pressed = vm.details_resize_pressed;
-    painter_.DrawSplitter(resizeSplitter);
-
     auto text = [&](const std::wstring& str, const D2D1_RECT_F& rc,
                     IDWriteTextFormat* fmt, const D2D1_COLOR_F& color,
                     bool right = false) {
@@ -113,24 +96,22 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
                      rc.right - rc.left, rc.bottom - rc.top);
         fmt->SetTextAlignment(old);
     };
-    auto section = [&](const wchar_t* label, float y, int id) {
+    auto section = [&](const wchar_t* label, const DetailsHitRects::Section& layout, int id) {
+        const float y = layout.header.top;
         const bool hovered = IsHovered(vm, HitTestResult::DetailsSection, id);
         const float hover = HoverOpacity(L"details-section-hover:" + std::to_wstring(id), hovered);
         if (hover > 0.0f) {
             auto fill = theme.fill_hover; fill.a *= hover;
             MakeBrush(dc, fill, brFillHover_);
-            FillRoundedRect(dc, brFillHover_.get(), panel.left + 6.0f * s, y,
-                            panel.right - panel.left - 12.0f * s, 28.0f * s, 6.0f * s);
+            painter_.FillRoundedRect(layout.header, 6.0f * s, fill);
         }
         // Vector chevron: icon fonts on some machines lack the right-chevron glyph.
-        const bool collapsed = (d.collapsed_mask >> id) & 1u;
         MakeBrush(dc, theme.text_secondary, brText_);
         const float cx = panel.left + 17.0f * s;
         const float cy = y + 14.0f * s;
         const float t = 1.3f * s;
-        const float expansion = DisclosureProgress(L"details-disclosure:" + std::to_wstring(id), !collapsed);
         D2D1_MATRIX_3X2_F transform; dc->GetTransform(&transform);
-        dc->SetTransform(D2D1::Matrix3x2F::Rotation(90.0f * expansion, D2D1::Point2F(cx, cy)) * transform);
+        dc->SetTransform(D2D1::Matrix3x2F::Rotation(90.0f * layout.expansion, D2D1::Point2F(cx, cy)) * transform);
         dc->DrawLine(D2D1::Point2F(cx - 2.0f * s, cy - 4.0f * s),
                      D2D1::Point2F(cx + 2.0f * s, cy), brText_.get(), t);
         dc->DrawLine(D2D1::Point2F(cx + 2.0f * s, cy),
@@ -206,7 +187,7 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
         // Off: neither the preview child process nor the handler host runs for
         // this selection, which is the whole point of the switch.
         const bool preview_on = d.preview_enabled;
-        const bool handlerPreview = preview_on && !d.cloud_online && !vm.safe_mode && !placeholderOnly &&
+        const bool requestHandler = preview_on && !d.cloud_online && !vm.safe_mode && !placeholderOnly &&
             preview_handler_.CanHostPath(d.path);
         if (!placeholderOnly) {
             MakeBrush(dc, theme.fill_hover, brFillInput_);
@@ -220,6 +201,12 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
             previewRc.top + 2.0f * s, previewRc.right - 2.0f * s,
             previewRc.bottom - grip);
         const D2D1_RECT_F contentRc = overlayRc;
+        preview_handler_.Sync(notify_hwnd_, overlayRc, d.path, d.attrs, d.view_generation,
+                              d.modified_value, d.size_value, vm.dark, theme.bg, theme.text,
+                              requestHandler && !details_open_motion_.Pending() &&
+                              !terminal_mode_motion_.Pending() && details_visible_);
+        const auto handlerState = preview_handler_.state();
+        const bool handlerPreview = requestHandler && !PreviewHandlerHost::UseNativeFallback(d.path, handlerState);
         std::wstring previewText;
         bool truncated = false;
         uint32_t bytesRead = 0;
@@ -251,10 +238,6 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
             details_scroll_x_.Reset();
             details_scroll_y_.Reset();
         }
-        preview_handler_.Sync(notify_hwnd_, overlayRc, d.path, d.attrs, d.view_generation,
-                              d.modified_value, d.size_value, vm.dark, theme.bg, theme.text,
-                              handlerPreview && !details_open_motion_.Pending() && details_visible_);
-        const auto handlerState = preview_handler_.state();
         if (handlerPreview) {
             if (handlerState == PreviewHandlerHost::State::Shown) {
                 previewResult = PreviewDrawResult::Pending;
@@ -425,10 +408,7 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
     }
     if (d.preview_only) { dc->PopAxisAlignedClip(); return; }
     y = previewTop + DetailsPreviewBand(previewH, s) - d.scroll_y * s;
-    const D2D1_RECT_F restClip = D2D1::RectF(
-        panel.left, hit.preview_toggle.bottom,
-        panel.right, panel.bottom);
-    dc->PushAxisAlignedClip(restClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    dc->PushAxisAlignedClip(hit.scroll_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     // Name + star + rename pencil + subtitle.
     {
@@ -545,7 +525,6 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
                   IsHovered(vm, HitTestResult::DetailsCopyPath), false);
         rowButton(hit.more, L"\xE712", pulse::l10n::Get(kDetailsButtonLabels[3]).c_str(),
                   IsHovered(vm, HitTestResult::DetailsMore), false);
-        y += 48.0f * s + 4.0f * s;
     }
 
     auto infoRow = [&](const wchar_t* label, const std::wstring& value, float& iy) {
@@ -571,17 +550,17 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
 
     if (d.multi_count <= 1) {
         for (const auto& def : kDetailsSections) {
-            // Section separator (matches the 8 DIP gap in LayoutDetailsPanel).
-            y += 8.0f * s;
+            const auto& layout = hit.sections[def.id];
+            const float body_y = layout.header.bottom;
             MakeBrush(dc, theme.stroke_card, brStrokeCard_);
-            FillRect(dc, brStrokeCard_.get(), panel.left + pad, y - 4.5f * s,
+            FillRect(dc, brStrokeCard_.get(), panel.left + pad, layout.header.top - 4.5f * s,
                      panel.right - panel.left - pad * 2.0f, 1.0f);
-            section(pulse::l10n::Get(def.label).c_str(), y, def.id);
-            y += 28.0f * s;
-            if ((d.collapsed_mask >> def.id) & 1u) { y += 6.0f * s; continue; }
+            section(pulse::l10n::Get(def.label).c_str(), layout, def.id);
+            if (layout.expansion <= 0.0f) continue;
+            dc->PushAxisAlignedClip(layout.content_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             switch (def.id) {
             case 0: { // 基本信息
-                float iy = y;
+                float iy = body_y;
                 infoRow(pulse::l10n::Get(pulse::l10n::StringId::Location).c_str(), d.location_text, iy);
                 infoRow(pulse::l10n::Get(pulse::l10n::StringId::ColumnType).c_str(), !d.type_text.empty()
                             ? d.type_text : FormatListType(d.name, d.is_dir), iy);
@@ -596,7 +575,6 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
                     infoRow((property.id == l10n::StringId{} ? property.label : l10n::Get(property.id)).c_str(),
                         property.value, iy);
                 }
-                y = iy + 8.0f * s;
                 break;
             }
             case 1: { // 属性: writable checkboxes + 高级… on one row
@@ -633,7 +611,6 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
                         fmt->SetTextAlignment(old);
                     }
                 }
-                y += 24.0f * s + 8.0f * s;
                 break;
             }
             case 2: { // 标签: 添加标签 row + preset chips (toggle on click)
@@ -667,31 +644,27 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
                          chip.assigned ? theme.text : theme.text_secondary);
                     text_background_ = saved_bg;
                 }
-                y = hit.preset_chips.empty() ? (hit.tag_add.bottom + 6.0f * s + 8.0f * s)
-                    : (hit.preset_chips.back().bottom + 8.0f * s);
                 break;
             }
             case 3: { // 安全
-                float iy = y;
+                float iy = body_y;
                 infoRow(pulse::l10n::Get(pulse::l10n::StringId::Owner).c_str(),
                         d.owner_text.empty() ? pulse::l10n::Get(pulse::l10n::StringId::LoadingEllipsis)
                                              : d.owner_text, iy);
                 {
                     const bool hot = IsHovered(vm, HitTestResult::DetailsSecurityChange);
                     text(pulse::l10n::Get(pulse::l10n::StringId::Change),
-                         D2D1::RectF(hit.security_change.left, y,
-                                     hit.security_change.right, y + 18.0f * s),
+                         hit.security_change,
                          compositor_->SmallFormat(),
                          hot ? BlendOver(WithAlpha(theme.text, 0.16f), theme.accent_ink) : theme.accent_ink, true);
                 }
                 infoRow(pulse::l10n::Get(pulse::l10n::StringId::Permissions).c_str(),
                         d.permissions_text.empty() ? pulse::l10n::Get(pulse::l10n::StringId::LoadingEllipsis)
                                                    : d.permissions_text, iy);
-                y = iy + 8.0f * s;
                 break;
             }
             case 4: { // 其他
-                float iy = y;
+                float iy = body_y;
                 infoRow(pulse::l10n::Get(pulse::l10n::StringId::Drive).c_str(),
                         d.drive_text.empty() ? pulse::l10n::Get(pulse::l10n::StringId::LoadingEllipsis)
                                              : d.drive_text, iy);
@@ -701,11 +674,11 @@ void MainRenderer::DrawDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F
                 infoRow(pulse::l10n::Get(pulse::l10n::StringId::FreeSpace).c_str(),
                         d.free_space_text.empty() ? pulse::l10n::Get(pulse::l10n::StringId::LoadingEllipsis)
                                                   : d.free_space_text, iy);
-                y = iy + 8.0f * s;
                 break;
             }
             default: break;
             }
+            dc->PopAxisAlignedClip();
         }
     }
     dc->PopAxisAlignedClip();
@@ -758,14 +731,7 @@ void MainRenderer::ToggleDetailsPreviewFit(float x, float y) {
 float MainRenderer::DetailsContentHeightDip(const WindowViewModel& vm, float w, float h) {
     const D2D1_RECT_F panel = DetailsPanelRect(w, h);
     if (panel.right - panel.left <= 1.0f) return 0.0f;
-    DetailsHitRects hit;
-    const float preview_height = vm.details.preview_enabled
-        ? DetailsPreviewHeight(panel, scale_, vm.details.preview_expansion) : 0.0f;
-    LayoutDetailsPanel(panel, scale_, vm.details,
-                       compositor_ ? compositor_->DwriteFactory() : nullptr,
-                       compositor_ ? compositor_->SmallFormat() : nullptr,
-                       compositor_, preview_height, hit);
-    return hit.content_height_dip;
+    return DetailsLayout(vm.details, panel).content_height_dip;
 }
 
 } // namespace pulse::ui

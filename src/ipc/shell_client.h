@@ -125,7 +125,8 @@ private:
     void RetireConnection();
 
     uint32_t Submit(uint32_t type, const std::vector<uint8_t>& payload,
-                    const std::function<void(uint32_t)>& before_send = {}, const Owner& owner = {});
+                    const std::function<void(uint32_t)>& before_send = {}, const Owner& owner = {},
+                    HWND foreground_owner = nullptr);
     bool EnsureConnected();
     bool SpawnChild();
     bool child_chinese_ = false;

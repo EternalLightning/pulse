@@ -40,9 +40,9 @@ bool TickAppSurfaceScroll(AppState& s, ui::WindowViewModel& vm, uint64_t now) {
         else s.sidebarScrollMotion.Tick(s.sidebarScroll, s.renderer.SidebarMaxScroll(vm, w, h), now, animate);
         vm.sidebar_scroll = s.sidebarScroll;
     }
-    if (s.detailsScrollMotion.Pending()) {
+    if (s.detailsScrollMotion.Pending() || s.detailsScroll > 0.0f) {
         const auto rect = s.renderer.DetailsPanelRect(w, h);
-        if (!s.showDetailsPanel || rect.right <= rect.left || IsSettingsTab(ActiveTab(s))) s.detailsScrollMotion.Reset();
+        if (!vm.details_visible || rect.right <= rect.left || vm.settings_open) s.detailsScrollMotion.Reset();
         else {
             const float maximum = std::max(0.0f, s.renderer.DetailsContentHeightDip(vm, w, h) -
                 (rect.bottom - rect.top) / s.scale);

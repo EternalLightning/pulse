@@ -123,10 +123,28 @@ static void CheckPreferencesLoadProtection(const std::filesystem::path& root, co
     check_file(prefs, L"app.json", LR"({"row_height":42})");
     check(prefs.FromJson(LR"({"version":5,"toolbar_order":[186,2,3,4,6,5750,5,7,306]})") &&
         std::ranges::equal(prefs.toolbar_order, ui::kDefaultToolbarOrder),
-        "existing default toolbar exposes the embedded terminal");
-    check(prefs.FromJson(LR"({"version":6,"toolbar_order":[186,2,3,4,6,5750,5,7,306]})") &&
+        "existing default toolbar exposes the details panel");
+    check(prefs.FromJson(LR"({"version":7,"toolbar_order":[186,2,3,4,6,5750,5,7,306]})") &&
         std::ranges::find(prefs.toolbar_order, 5800) == prefs.toolbar_order.end(),
         "explicitly removing the terminal remains saved");
+    const int first_program = app::kToolbarProgramCommandFirst;
+    prefs.toolbar_programs = {
+        {first_program, LR"(C:\Program Files\我的工具.exe)"},
+        {first_program + 1, LR"(\\server\share\My Shortcut.LNK)"},
+        {first_program + 2, LR"(C:\orphan.exe)"},
+        {first_program + 3, L"relative.exe"},
+        {first_program + 4, LR"(C:\other.txt)"}
+    };
+    prefs.toolbar_order = {first_program + 1, 3, first_program, first_program + 3, first_program + 4};
+    app::AppPrefs pinned;
+    check(pinned.FromJson(prefs.ToJson()) &&
+        pinned.toolbar_order == std::vector<int>{first_program + 1, 3, first_program} &&
+        pinned.toolbar_programs == std::vector<app::ToolbarProgram>(
+            prefs.toolbar_programs.begin(), prefs.toolbar_programs.begin() + 2),
+        "toolbar programs retain Unicode paths and shortcut identities in mixed order, rejecting stale and invalid pins");
+    pinned.ResetToDefaults();
+    check(pinned.toolbar_programs.empty() && std::ranges::equal(pinned.toolbar_order, ui::kDefaultToolbarOrder),
+        "reset removes external toolbar programs and restores built-in defaults");
     prefs.terminal_shell = ops::TerminalShell::PowerShell7;
     prefs.terminal_pwsh_path = LR"(C:\Custom PowerShell\pwsh.exe)";
     app::AppPrefs shell_prefs;

@@ -69,8 +69,8 @@ void ProjectDirectory(ListingRequest& request) {
     }
     auto& projection = request.projection;
     auto& rows = projection.indices;
-    request.filtered = request.type_filtered || !request.query.empty();
-    if (request.query.empty()) {
+    request.filtered = request.type_filtered || !request.query.empty() || !request.filename_query.empty();
+    if (request.query.empty() && request.filename_query.empty()) {
         rows.resize(request.base->size());
         std::iota(rows.begin(), rows.end(), 0);
     } else {
@@ -94,6 +94,9 @@ void ProjectDirectory(ListingRequest& request) {
         for (size_t source = 0; source < request.base->size(); ++source) {
             if (request.cancelled.load(std::memory_order_relaxed)) return;
             const auto& entry = (*request.base)[source];
+            if (!request.filename_query.empty() && FindStringOrdinal(FIND_FROMSTART, entry.name.data(),
+                    static_cast<int>(entry.name.size()), request.filename_query.data(),
+                    static_cast<int>(request.filename_query.size()), TRUE) < 0) continue;
             const auto full_path = needs_path ? (entry.full_path.empty() ? prefix + entry.name : entry.full_path) : std::wstring{};
             if (filter.Matches(entry, full_path, lookup)) rows.push_back(static_cast<int>(source));
         }

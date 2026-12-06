@@ -76,11 +76,13 @@ int main() {
         const auto background = D2D1::ColorF(dark ? 0.05f : 0.95f, dark ? 0.05f : 0.95f, dark ? 0.05f : 0.95f);
         const auto draw = [&] { ++draws; dc->FillRectangle(ink, brush.get()); };
         const auto frame = [&](const wchar_t* key, uint64_t now, bool ready = true,
-                               bool animate = true, D2D1_POINT_2F scroll = {}) {
+                               bool animate = true, D2D1_POINT_2F scroll = {},
+                               SurfaceMotion motion = SurfaceMotion::Forward) {
             dc->BeginDraw(); dc->Clear(background);
             dc->PushAxisAlignedClip(bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            surface.Paint(dc.get(), bounds, key, ready, now, animate, 16 * scale, 200, draw,
-                {}, false, SurfaceMotion::Forward, 1, 0, scroll);
+            surface.Paint(dc.get(), bounds, key, ready, now, animate,
+                kFolderNavigationTravelDip * scale, kFolderNavigationDurationMs, draw,
+                {}, false, motion, 1, 0, scroll);
             dc->PopAxisAlignedClip();
             Check(SUCCEEDED(dc->EndDraw()), "surface frame completes with the caller clip restored");
             auto pixels = Pixels(dc.get(), target.get());
@@ -104,18 +106,31 @@ int main() {
             "settled content updates remain live without replaying stale pixels");
         brush->SetColor(D2D1::ColorF(0, 0, 1));
         Check(frame(L"B", 1100) == updated && surface.pending, "navigation starts from the displayed outgoing content");
+        Check(!surface.IncomingOffset(L"B") && !surface.IncomingOffset(L"another"),
+            "the outgoing layer cannot be hit as an incoming file");
         frame(L"B", 1140); frame(L"B", 1200);
         Check(NavigationMotionUiTest::OutgoingReleased(surface),
             "invisible outgoing content is released while the incoming motion continues");
+        Check(surface.IncomingOffset(L"B").value_or(-1.0f) > 0.0f,
+            "forward hit testing uses the visible incoming displacement");
         frame(L"C", 1210); frame(L"D", 1230); frame(L"D", 1280);
         const auto settled = frame(L"D", 1500);
         Check(settled == direct() && NavigationMotionUiTest::Settled(surface),
             "rapid navigation settles to direct pixels and releases the outgoing content");
-        Check(frame(L"slow", 1600, false) == settled && surface.pending, "brief loading holds the previous pixels");
-        frame(L"slow", 1650); frame(L"slow", 1700);
-        Check(frame(L"slow", 1710, true, true, {0, 10}) == direct() && !surface.pending,
+        frame(L"back", 1520, true, true, {}, SurfaceMotion::Backward);
+        frame(L"back", 1570, true, true, {}, SurfaceMotion::Backward);
+        Check(surface.IncomingOffset(L"back").value_or(1.0f) < 0.0f,
+            "backward hit testing follows the re-directed incoming surface");
+        frame(L"direct jump", 1600, true, true, {}, SurfaceMotion::Fade);
+        frame(L"direct jump", 1650, true, true, {}, SurfaceMotion::Fade);
+        Check(surface.IncomingOffset(L"direct jump") == 0.0f,
+            "a direct jump fades without moving the hit geometry");
+        frame(L"D", 1690); frame(L"D", 1900);
+        Check(frame(L"slow", 1910, false) == settled && surface.pending, "brief loading holds the previous pixels");
+        frame(L"slow", 1950); frame(L"slow", 2010);
+        Check(frame(L"slow", 2020, true, true, {0, 10}) == direct() && !surface.pending,
             "scrolling cancels the outgoing surface without stale content");
-        Check(frame(L"disabled", 1720, false, false) == direct() && NavigationMotionUiTest::Released(surface),
+        Check(frame(L"disabled", 2030, false, false) == direct() && NavigationMotionUiTest::Released(surface),
             "disabled motion draws directly and releases all retained content");
         surface.Reset();
         Check(NavigationMotionUiTest::Released(surface), "reset releases retained commands");

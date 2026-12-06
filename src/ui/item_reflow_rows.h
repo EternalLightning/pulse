@@ -5,6 +5,15 @@
 
 namespace pulse::ui {
 
+inline const std::wstring& ItemReflowPath(const PaneViewModel& vm, size_t source,
+                                         const std::wstring& displayed_path) {
+    if (vm.is_recycle && vm.snapshot) {
+        const auto& payload = (*vm.snapshot)[source].recycle_path;
+        if (!payload.empty()) return payload;
+    }
+    return displayed_path;
+}
+
 inline std::vector<int> FindRetainedReflowRows(const PaneViewModel& vm,
         const ItemReflowSurface& surface, D2D1_RECT_F viewport) {
     // Spool-backed content rows must never be read synchronously for animation.
@@ -43,7 +52,8 @@ inline std::vector<int> FindRetainedReflowRows(const PaneViewModel& vm,
         if (found == wanted.end()) continue;
         const int view = vm.ViewIndex(static_cast<int>(source));
         if (view < 0) continue;
-        const auto& path = vm.snapshot ? (*vm.snapshot)[source].full_path : vm.entries[source].path;
+        const auto& displayed_path = vm.snapshot ? (*vm.snapshot)[source].full_path : vm.entries[source].path;
+        const auto& path = ItemReflowPath(vm, source, displayed_path);
         std::wstring joined;
         if (path.empty() && vm.is_file_system) {
             joined = vm.path;

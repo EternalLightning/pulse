@@ -17,7 +17,7 @@ inline bool TickHomeGroupAnimations(Tab& tab, uint64_t now, bool animate) noexce
     bool pending = false;
     for (size_t group = 0; group < tab.home_group_transitions.size(); ++group) {
         auto& transition = tab.home_group_transitions[group];
-        transition.Tick(!(tab.home_collapsed_mask & (1u << group)), now, animate, 200.0f);
+        transition.Tick(!(tab.home_collapsed_mask & (1u << group)), now, animate, ui::kGroupExpansionMs);
         pending |= transition.Pending();
     }
     return pending;
@@ -42,6 +42,7 @@ inline bool TickPaneAnimations(Pane& pane, bool focused, bool editing, uint64_t 
         tab->banner_animation.Tick(tab->current_path, tab->banner_title, tab->banner_message,
             tab->network_search_root, tab->listing_failed ? 3 : tab->net_readonly ? 2 : 0, now, animate);
         home_pending |= tab->banner_animation.expansion.Pending();
+        home_pending |= tab->file_groups.Tick(now, animate);
         if (tab->current_path == L"pulse:home") home_pending |= TickHomeGroupAnimations(*tab, now, animate);
         else tab->home_group_transitions = {};
     }

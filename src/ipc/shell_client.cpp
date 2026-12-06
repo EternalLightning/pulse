@@ -312,7 +312,8 @@ bool ShellClient::SendFrame(uint32_t type, uint32_t id, const std::vector<uint8_
 }
 
 uint32_t ShellClient::Submit(uint32_t type, const std::vector<uint8_t>& payload,
-                             const std::function<void(uint32_t)>& before_send, const Owner& owner) {
+                             const std::function<void(uint32_t)>& before_send, const Owner& owner,
+                             HWND foreground_owner) {
     if (!running_.load() || (owner && !owner->active.load())) return 0;
 
     Pending p;
@@ -328,6 +329,10 @@ uint32_t ShellClient::Submit(uint32_t type, const std::vector<uint8_t>& payload,
     {
         std::lock_guard<std::mutex> lock(send_mutex_);
         if (EnsureConnected()) {
+            if (foreground_owner && child_.dwProcessId &&
+                GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == foreground_owner) {
+                AllowSetForegroundWindow(child_.dwProcessId);
+            }
             connection = CurrentConnection();
             {
                 std::lock_guard pending_lock(pending_mutex_);
@@ -419,7 +424,8 @@ uint32_t ShellClient::Launch(const ShellLaunchRequest& request, LaunchReply repl
         reply ? std::function<void(uint32_t)>([this, reply = std::move(reply)](uint32_t id) mutable {
             std::lock_guard lock(launch_reply_mutex_);
             launch_replies_.emplace(id, std::move(reply));
-        }) : std::function<void(uint32_t)>{}, owner);
+        }) : std::function<void(uint32_t)>{}, owner,
+        reinterpret_cast<HWND>(static_cast<uintptr_t>(request.owner_hwnd)));
 }
 
 uint32_t ShellClient::DeviceOperation(HWND window, const std::wstring& verb,
@@ -433,7 +439,7 @@ uint32_t ShellClient::DeviceOperation(HWND window, const std::wstring& verb,
     writer.PutStringArray(ids);
     writer.PutString(folder);
     if (verb == L"paste") writer.PutU32(paste_sequence);
-    return Submit(REQ_DEVICE_OPERATION, writer.data(), {}, owner);
+    return Submit(REQ_DEVICE_OPERATION, writer.data(), {}, owner, verb == L"open" ? window : nullptr);
 }
 
 void ShellClient::Cancel(uint32_t id) {

@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="360" viewBox="0 0 512 360" fill="none">
+  <title>Empty Recycle Bin</title>
+  <defs>
+    <radialGradient id="ambient" cx="256" cy="155" r="119" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#AAB4C6" stop-opacity="0.13"/>
+      <stop offset="1" stop-color="#7D899F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bin" x1="159" y1="137" x2="329" y2="290" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#859ABD"/>
+      <stop offset="0.48" stop-color="#5B7196"/>
+      <stop offset="1" stop-color="#35465F"/>
+    </linearGradient>
+    <linearGradient id="lid" x1="170" y1="106" x2="297" y2="159" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#CDD5E1"/>
+      <stop offset="0.48" stop-color="#9AABC6"/>
+      <stop offset="1" stop-color="#687C9E"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="165" y1="154" x2="306" y2="287" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D3DCEB" stop-opacity="0.56"/>
+      <stop offset="1" stop-color="#A4B6D0" stop-opacity="0.16"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="256" cy="303" rx="107" ry="21" fill="#080A0F" opacity="0.18"/>
+  <circle cx="256" cy="155" r="119" fill="url(#ambient)"/>
+  <circle cx="256" cy="155" r="104" stroke="#A1ABBD" stroke-opacity="0.085" stroke-width="2"/>
+  <g fill="#AAB5C9" opacity="0.42">
+    <path d="M139 162L142 172L152 175L142 178L139 188L136 178L126 175L136 172Z"/>
+    <path d="M363 87L367 98L378 102L367 106L363 117L359 106L348 102L359 98Z"/>
+    <circle cx="169" cy="83" r="3"/>
+    <circle cx="383" cy="173" r="4"/>
+  </g>
+  <path d="M171 145H341L324 278Q322 294 305 296H207Q190 294 188 278Z"
+        fill="url(#bin)" stroke="url(#edge)" stroke-width="2"/>
+  <path d="M174 150H338L336 166H176Z" fill="#283A56" opacity="0.36"/>
+  <path d="M228 121V107Q228 97 238 97H274Q284 97 284 107V121"
+        stroke="url(#lid)" stroke-width="11" stroke-linejoin="round"/>
+  <rect x="156" y="118" width="200" height="32" rx="11"
+        fill="url(#lid)" stroke="#DDE4EE" stroke-opacity="0.4" stroke-width="2"/>
+  <path d="M170 125H341" stroke="#EEF2F8" stroke-opacity="0.34" stroke-width="2" stroke-linecap="round"/>
+  <path d="M220 184L226 261M256 184V261M292 184L286 261"
+        stroke="#283952" stroke-opacity="0.57" stroke-width="9" stroke-linecap="round"/>
+  <path d="M224 184L230 261M260 184V261M296 184L290 261"
+        stroke="#BECCE1" stroke-opacity="0.28" stroke-width="2" stroke-linecap="round"/>
+</svg>

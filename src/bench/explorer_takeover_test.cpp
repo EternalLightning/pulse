@@ -310,7 +310,7 @@ bool VisibleUnchanged(const OwnedSource& source, LONG_PTR style, LONG_PTR extend
         GetWindowLongPtrW(source.identity.hwnd, GWL_STYLE) == style &&
         GetWindowLongPtrW(source.identity.hwnd, GWL_EXSTYLE) == extended;
 }
-void RealCases(const std::filesystem::path& root, bool select_only) {
+void RealCases(const std::filesystem::path& root, bool select_only, bool focus_only) {
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     Check(SUCCEEDED(apartment), "initialize the isolated real-Explorer fixture apartment");
     if (FAILED(apartment)) return;
@@ -324,8 +324,11 @@ void RealCases(const std::filesystem::path& root, bool select_only) {
     const auto run = root / (L"run-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     std::filesystem::create_directories(run);
     bool environment_ready = true;
-    for (const std::wstring scenario : {L"shell-select", L"initializing-source", L"startup-input", L"post-submit-input", L"ack-failure", L"ack-success", L"navigate-replace", L"selection-replace", L"stop"}) {
-        if (select_only && scenario != L"shell-select") break;
+    const auto scenarios = focus_only ? std::vector<std::wstring>{L"foreground-source", L"background-source"} :
+        select_only ? std::vector<std::wstring>{L"shell-select"} :
+        std::vector<std::wstring>{L"shell-select", L"initializing-source", L"startup-input", L"post-submit-input",
+            L"ack-failure", L"ack-success", L"navigate-replace", L"selection-replace", L"stop"};
+    for (const auto& scenario : scenarios) {
         const auto folder = run / scenario;
         const auto next = run / (scenario + L"-next");
         std::filesystem::create_directories(folder);
@@ -341,7 +344,7 @@ void RealCases(const std::filesystem::path& root, bool select_only) {
         };
         const bool initializing = scenario == L"initializing-source";
         const bool shell_select = scenario == L"shell-select";
-        if (!(shell_select ? source.OpenSelected(folder.wstring(), (folder / L"selected.txt").wstring())
+        if (!((shell_select || focus_only) ? source.OpenSelected(folder.wstring(), (folder / L"selected.txt").wstring())
             : source.Create(folder.wstring(), initializing ? start_worker : std::function<void()>{}))) {
             environment_ready = false; break;
         }
@@ -403,7 +406,34 @@ void RealCases(const std::filesystem::path& root, bool select_only) {
             Check(worker.IsRequestActive(request.token) && source.SameIdentity(),
                 "ordinary input after submission does not abandon or duplicate takeover");
         }
-        if (shell_select || initializing || scenario == L"ack-success" || scenario == L"startup-input" || scenario == L"post-submit-input") {
+        if (focus_only) {
+            const HWND destination = CreateWindowExW(0, L"STATIC", L"Pulse foreground fixture", WS_OVERLAPPEDWINDOW,
+                80, 80, 450, 260, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            Check(destination != nullptr, "create a distinct destination for the takeover");
+            if (destination) {
+                SetWindowPos(owner, HWND_TOP, 100, 100, 320, 160, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                SetWindowPos(destination, owner, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                const bool foreground = scenario == L"foreground-source";
+                const HWND before = foreground ? source.identity.hwnd : owner;
+                SetForegroundWindow(before);
+                const bool ready = Until([&] { return GetForegroundWindow() == before; }, 1200);
+                if (!ready) Limit("could not activate the required fixture window before the ACK");
+                worker.Acknowledge(request.token, true, destination);
+                Check(Until([&] { return !source.SameIdentity(); }), "the verified Explorer source closes after the ACK");
+                if (ready) {
+                    const HWND expected = foreground ? destination : owner;
+                    Check(Until([&] {
+                        GUITHREADINFO info{};
+                        info.cbSize = sizeof(info);
+                        return GetForegroundWindow() == expected && GetGUIThreadInfo(0, &info) &&
+                            GetAncestor(info.hwndFocus, GA_ROOT) == expected;
+                    }, 1500), foreground ? "closing foreground Explorer gives the destination keyboard focus" :
+                        "closing background Explorer leaves keyboard focus on the other window");
+                }
+                DestroyWindow(destination);
+                ShowWindow(owner, SW_HIDE);
+            }
+        } else if (shell_select || initializing || scenario == L"ack-success" || scenario == L"startup-input" || scenario == L"post-submit-input") {
             if (shell_select || scenario == L"startup-input")
                 Check(request.selected_paths == std::vector<std::wstring>{(folder / L"selected.txt").wstring()},
                     shell_select ? "explorer.exe /select hands off the exact selected file" :
@@ -460,16 +490,17 @@ int wmain(int argc, wchar_t** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     PolicyCases();
     const bool select_only = argc == 3 && wcscmp(argv[1], L"--real-select") == 0;
-    if (argc == 3 && (select_only || wcscmp(argv[1], L"--real") == 0)) {
+    const bool focus_only = argc == 3 && wcscmp(argv[1], L"--real-focus") == 0;
+    if (argc == 3 && (select_only || focus_only || wcscmp(argv[1], L"--real") == 0)) {
         const auto root = std::filesystem::absolute(argv[2]).lexically_normal();
         const auto expected = (std::filesystem::current_path() / L"bench_data" / L"explorer-takeover-20261019").lexically_normal();
         if (!SamePath(root.wstring(), expected.wstring())) {
             Check(false, "real fixture root must be the explicitly scoped bench_data directory");
         } else {
-            RealCases(root, select_only);
+            RealCases(root, select_only, focus_only);
         }
     } else if (argc != 1 && !(argc == 2 && wcscmp(argv[1], L"--policy") == 0)) {
-        std::printf("usage: pulse_explorer_takeover_test [--policy | {--real | --real-select} bench_data/explorer-takeover-20261019]\n");
+        std::printf("usage: pulse_explorer_takeover_test [--policy | {--real | --real-select | --real-focus} bench_data/explorer-takeover-20261019]\n");
         return 2;
     }
     std::printf("[RESULT] failures=%d limits=%d\n", failures, limits);

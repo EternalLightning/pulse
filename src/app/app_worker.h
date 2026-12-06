@@ -43,6 +43,7 @@ struct WorkItem {
     fs::SnapshotPtr cached_snapshot;
     fs::SnapshotPtr source_snapshot;
     std::shared_ptr<DirectoryWork> directory_work;
+    bool flat = false;
 };
 
 struct WorkResult {
@@ -66,6 +67,7 @@ struct WorkResult {
     bool projection_only = false;
     bool final = true;
     uint64_t cache_unix = 0;
+    bool flat = false;
 };
 
 using ResultCallback = std::function<void(WorkResult)>;
@@ -84,12 +86,13 @@ public:
     // Returns the assigned generation, or 0 when the pool cannot accept work.
     uint64_t Refresh(const std::wstring& path, ui::SortColumn col, ui::SortDirection dir,
                      FolderSortMode folders = FolderSortMode::FoldersFirst,
-                     fs::SnapshotPtr cached = {});
+                     fs::SnapshotPtr cached = {}, uint64_t flat_view_id = 0);
 
     // Follow an active directory enumeration for the new sort (borrowing an
     // identical live projection), or reorder supplied facts without enumeration.
     uint64_t Project(const std::wstring& path, fs::SnapshotPtr facts, ui::SortColumn col,
-                     ui::SortDirection dir, FolderSortMode folders = FolderSortMode::FoldersFirst);
+                     ui::SortDirection dir, FolderSortMode folders = FolderSortMode::FoldersFirst,
+                     uint64_t flat_view_id = 0);
 
     uint64_t LoadPaths(const std::wstring& view_path, std::vector<std::wstring> paths,
                        ui::SortColumn col, ui::SortDirection dir,

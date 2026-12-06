@@ -351,6 +351,7 @@ wire::Response ShowBridgePicker(const wire::Request& request, HWND owner, DWORD 
     spec.filter_index = request.filter_index;
     for (const auto& filter : request.filters) spec.filters.push_back({Wide(filter.label), Wide(filter.pattern)});
     spec.allow_multiselect = (request.options & wire::AllowMultiSelect) != 0;
+    spec.cross_folder_selection = spec.mode == ui::PickerMode::Open && spec.allow_multiselect;
     const bool force_hidden = (request.options & wire::ShowHidden) != 0;
     spec.visibility = {force_hidden || prefs.show_hidden_files, force_hidden || prefs.show_protected_os_files};
     spec.verify_copies = prefs.verify_copies;
@@ -387,6 +388,7 @@ wire::Response ShowBridgePicker(const wire::Request& request, HWND owner, DWORD 
     std::optional<ui::FilePickerSnapshot> snapshot;
     uint32_t folder_event = 0, file_ok_event = 0, overwrite_event = 0;
     std::optional<Validation> overwrite_choice;
+    bool selection_event_too_large = false;
     const auto send_event = [&](wire::EventKind kind, const ui::FilePickerSnapshot& state,
                                 std::wstring_view target = {}, const wire::Response* candidate = nullptr,
                                 bool needs_reply = false) {
@@ -398,7 +400,15 @@ wire::Response ShowBridgePicker(const wire::Request& request, HWND owner, DWORD 
         event.filename.assign(state.filename.begin(), state.filename.end());
         event.target.assign(target.begin(), target.end());
         for (const auto& path : state.selections) event.selections.emplace_back(path.begin(), path.end());
-        if (candidate) event.candidates = candidate->paths;
+        if (candidate) {
+            event.candidates = candidate->paths;
+            if (spec.cross_folder_selection) {
+                std::vector<uint8_t> encoded;
+                event.serial = 1;
+                selection_event_too_large = wire::Encode({wire::RequestId{1}, event}, encoded) != wire::CodecError::None;
+                if (selection_event_too_large) return uint32_t{};
+            }
+        }
         return events->Queue(std::move(event), needs_reply);
     };
     if (events) {
@@ -542,13 +552,13 @@ wire::Response ShowBridgePicker(const wire::Request& request, HWND owner, DWORD 
             for (const auto& path : outcome->selection.paths) reply.paths.emplace_back(path.begin(), path.end());
             std::vector<uint8_t> encoded;
             if (wire::Encode({wire::RequestId{1}, reply}, encoded) != wire::CodecError::None)
-                return ui::PickerSubmitReply{false, true, l10n::Pick(
-                    L"选择的文件路径过长或过多，请减少所选文件。", L"The selection is too large. Select fewer files.")};
+                return ui::PickerSubmitReply{false, true, l10n::Get(I::PickerSelectionTooLarge)};
             accepted = std::move(reply);
             if (events && snapshot) {
                 file_ok_event = send_event(wire::EventKind::FileOk, *snapshot, {}, &*accepted, true);
                 if (file_ok_event) return std::nullopt;
                 accepted.reset();
+                if (selection_event_too_large) return ui::PickerSubmitReply{false, true, l10n::Get(I::PickerSelectionTooLarge)};
                 return ui::PickerSubmitReply{false, true, {}};
             }
             return ui::PickerSubmitReply{true, false, {}};

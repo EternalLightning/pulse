@@ -61,12 +61,19 @@ public:
         return available;
     }
 
-    D2D1_RECT_F RemovedVacancy(D2D1_RECT_F bounds) const {
+    D2D1_RECT_F RemovedVacancy(D2D1_RECT_F bounds, bool horizontal = false) const {
         auto vacancy = bounds;
         for (const auto& entry : entries_) {
             const auto& other = entry.visual;
             if (other.opacity <= 0 || other.bounds.right <= bounds.left ||
-                other.bounds.left >= bounds.right) continue;
+                other.bounds.left >= bounds.right || other.bounds.bottom <= bounds.top ||
+                other.bounds.top >= bounds.bottom) continue;
+            if (horizontal && other.bounds.top == bounds.top) {
+                if (other.bounds.left < bounds.left)
+                    vacancy.left = (std::max)(vacancy.left, other.bounds.right);
+                else vacancy.right = (std::min)(vacancy.right, other.bounds.left);
+                continue;
+            }
             if (other.bounds.top >= bounds.top)
                 vacancy.bottom = (std::min)(vacancy.bottom, other.bounds.top);
             else if (other.bounds.bottom <= bounds.bottom)

@@ -15,11 +15,12 @@ struct EntryRenameHint {
     std::wstring new_name;
 };
 
-// Rename and selection identity use exact physical leaf names.
+// Ordinary lists use exact physical leaf names; Flat View uses full paths.
 void FollowEntryRenames(const std::vector<EntryRenameHint>& renames,
                        const std::vector<fs::DirEntry>& fresh,
-                       std::vector<std::wstring>& selected_names, std::wstring& focus_name);
+                       std::vector<std::wstring>& selected_names, std::wstring& focus_name,
+                       bool full_paths = false);
 void PruneEntryRenames(std::vector<EntryRenameHint>& renames,
-                      const std::vector<fs::DirEntry>& fresh);
+                      const std::vector<fs::DirEntry>& fresh, bool full_paths = false);
 
 } // namespace pulse::app

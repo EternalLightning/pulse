@@ -44,6 +44,7 @@ struct CommandContext {
     bool can_link_browsing = false;
     bool can_sync_directories = false;
     bool terminal_panel_open = false;
+    bool details_panel_open = false;
 };
 
 enum class CommandAvailability {

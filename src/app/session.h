@@ -13,13 +13,6 @@
 
 namespace pulse::app {
 
-inline bool WindowPlacementRestoresMaximized(const WINDOWPLACEMENT& placement) {
-    return placement.showCmd == SW_SHOWMAXIMIZED ||
-        ((placement.flags & WPF_RESTORETOMAXIMIZED) != 0 &&
-         (placement.showCmd == SW_SHOWMINIMIZED || placement.showCmd == SW_MINIMIZE ||
-          placement.showCmd == SW_SHOWMINNOACTIVE));
-}
-
 struct WindowSessionSnapshot {
     RECT window_rect = {};
     bool maximized = false;

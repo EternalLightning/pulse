@@ -30,9 +30,13 @@ inline bool IsTextExtension(std::wstring_view extension) {
     });
 }
 
+inline bool IsJpegExtension(std::wstring_view extension) {
+    return IsOneOf(extension, {L".jpg", L".jpeg", L".jpe", L".jfif"});
+}
+
 inline bool IsImageExtension(std::wstring_view extension) {
-    return IsOneOf(extension, {
-        L".jpg", L".jpeg", L".png", L".gif", L".bmp", L".tif", L".tiff",
+    return IsJpegExtension(extension) || IsOneOf(extension, {
+        L".png", L".gif", L".bmp", L".tif", L".tiff",
         L".webp", L".heic", L".ico"
     });
 }

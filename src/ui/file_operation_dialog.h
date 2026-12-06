@@ -115,6 +115,7 @@ private:
     void RequestCancel();
     void RefreshAnimationSettings();
     bool NeedsAnimationFrame() const;
+    void SyncRenderTimer();
 
     HWND hwnd_ = nullptr;
     HWND owner_ = nullptr;
@@ -135,6 +136,7 @@ private:
     bool positioned_ = false;
     bool cancel_requested_ = false;
     bool animations_enabled_ = false;
+    bool render_timer_active_ = false;
     float scale_ = 1.0f;
     float failure_scroll_ = 0.0f;
     float failure_scroll_max_ = 0.0f;

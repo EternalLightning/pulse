@@ -23,6 +23,10 @@ HRESULT WaitForTask(PickerFileOperations& session, PickerFileOperation& operatio
         const auto status = manager.Status();
         if (status.task_id == task && !status.active) {
             auto completed = manager.DrainCompletions();
+            for (auto& entry : completed) {
+                if (entry.task_id == task && entry.type == OpType::Rename && !entry.destinations.empty())
+                    operation.renamed_path = std::move(entry.destinations.front());
+            }
             manager.DrainTransferOutcomes();
             manager.DrainDeleteOutcomes();
             if (clipboard && clipboard->cut && status.phase == OpPhase::Completed) {

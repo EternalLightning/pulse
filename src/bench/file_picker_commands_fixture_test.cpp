@@ -5,6 +5,8 @@
 #include "../app/app_prefs.h"
 #include "../ops/clipboard.h"
 #include "../ops/picker_file_operations.h"
+#include "../ui/dialog_style.h"
+#include "../ui/edit_composition.h"
 #include "../ui/file_picker_commands.h"
 #include "../ui/file_picker_dialog.h"
 #include "../ui/file_picker_listing.h"
@@ -21,8 +23,21 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <thread>
+#include <commctrl.h>
 
 namespace {
+constexpr UINT kPickerBusyMessage = WM_APP + 0x339;
+
+LRESULT CALLBACK KeepPickerQueueBusy(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                    UINT_PTR, DWORD_PTR) {
+    if (message == kPickerBusyMessage) {
+        if (GetTickCount64() < static_cast<ULONGLONG>(lparam))
+            PostMessageW(window, message, wparam, lparam);
+        return 0;
+    }
+    return DefSubclassProc(window, message, wparam, lparam);
+}
+
 template <typename Predicate>
 bool WaitFor(Predicate check, DWORD timeout = 7000) {
     const auto deadline = GetTickCount64() + timeout;
@@ -596,6 +611,131 @@ bool PickerProjection(const std::filesystem::path& root) {
         std::count(filtered->projection.source_to_view.begin(), filtered->projection.source_to_view.end(), -1) == 2;
 }
 
+bool PickerQueryReveal(const std::filesystem::path& root) {
+    using namespace pulse;
+    using namespace pulse::ui::dialog_style;
+    std::ofstream(root / L"fixture.txt") << "fixture";
+    bool opened = false, reversed = false, closed = false;
+    std::atomic_bool finish = false;
+    std::thread driver;
+    ui::FilePickerSpec spec;
+    spec.mode = ui::PickerMode::Folder;
+    spec.initial_path = root.wstring();
+    spec.software_device = true;
+    spec.should_close = [&] { return finish.load(); };
+    spec.on_ready = [&](HWND picker) {
+        driver = std::thread([&, picker] {
+            HWND query = nullptr;
+            for (HWND edit = FindWindowExW(picker, nullptr, L"Edit", nullptr); edit;
+                 edit = FindWindowExW(picker, edit, L"Edit", nullptr)) {
+                wchar_t cue[256]{};
+                if (SendMessageW(edit, EM_GETCUEBANNER, reinterpret_cast<WPARAM>(cue), ARRAYSIZE(cue)) && *cue)
+                    query = edit;
+            }
+            if (!query) { finish = true; return; }
+            RECT client{};
+            GetClientRect(picker, &client);
+            const float scale = compat::WindowDpi(picker) / 96.0f;
+            const auto px = [scale](float dip) { return static_cast<int>(std::lround(dip * scale)); };
+            const auto point = MAKELPARAM(client.right - px(kMargin + kControlHeight * 1.5f),
+                px(kTitleHeight + 24.0f + kControlHeight * 1.5f));
+            const auto toggle = [picker, point] {
+                SendMessageW(picker, WM_LBUTTONDOWN, MK_LBUTTON, point);
+                SendMessageW(picker, WM_LBUTTONUP, 0, point);
+            };
+            const auto top = [query] { RECT rect{}; GetWindowRect(query, &rect); return rect.top; };
+            BOOL animations = TRUE;
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+            const bool animate = animations && !ui::IsHighContrast();
+            toggle();
+            const LONG start = top();
+            opened = IsWindowVisible(query) && WaitFor([&] { return ui::EditSurfaceOpacity(query) == 255; }, 1000);
+            const LONG end = top();
+            if (opened && animate) {
+                opened = end - start >= px(kControlHeight) / 2;
+                toggle();
+                const bool sampled = WaitFor([&] { const LONG y = top(); return start < y && y < end; }, 1000);
+                const LONG middle = top();
+                toggle();
+                reversed = sampled && IsWindowVisible(query) && top() <= middle + 1 &&
+                    WaitFor([&] { return top() == end && ui::EditSurfaceOpacity(query) == 255; }, 1000);
+            } else reversed = opened;
+            toggle();
+            closed = WaitFor([&] { return !IsWindowVisible(query); }, 1000) && ui::EditSurfaceOpacity(query) == 0;
+            finish = true;
+        });
+    };
+    ui::FilePickerResult result;
+    const bool accepted = ui::ShowFilePicker(nullptr, spec, false, {0.0f, 0.47f, 0.83f, 1.0f}, result);
+    if (driver.joinable()) driver.join();
+    std::printf("[%s] picker query edit opens, reverses in flight, and stops at its hidden state\n",
+        opened && reversed && closed && !accepted ? "PASS" : "FAIL");
+    return opened && reversed && closed && !accepted;
+}
+
+bool PickerSnapshotChanges(const std::filesystem::path& root) {
+    using namespace pulse;
+    const auto directory = root.wstring();
+    std::ofstream(root / L"a.txt") << "a";
+    std::ofstream(root / L"b.txt") << "b";
+    std::atomic_int published = 0;
+    std::atomic_bool first_selected = false, second_selected = false, finish = false;
+    std::thread driver;
+    bool idle_ok = false, changed_ok = false, duplicate_ok = false;
+    bool submitted = false;
+    std::wstring published_name;
+    ui::FilePickerSpec spec;
+    spec.initial_path = directory + L"\\";
+    spec.filename = L"draft";
+    spec.software_device = true;
+    spec.should_close = [&] { return finish.load(); };
+    spec.on_snapshot = [&](const ui::FilePickerSnapshot& snapshot) {
+        published_name = snapshot.filename;
+        ++published;
+        if (snapshot.selections == std::vector<std::wstring>{(root / L"a.txt").wstring()})
+            first_selected = true;
+        if (snapshot.selections == std::vector<std::wstring>{(root / L"b.txt").wstring()})
+            second_selected = true;
+    };
+    spec.begin_submit = [&](const ui::FilePickerResult&) {
+        submitted = published_name == L"final.txt";
+        return submitted;
+    };
+    spec.on_ready = [&](HWND picker) {
+        driver = std::thread([&, picker] {
+            HWND filename = nullptr;
+            for (HWND edit = FindWindowExW(picker, nullptr, L"Edit", nullptr); edit;
+                 edit = FindWindowExW(picker, edit, L"Edit", nullptr))
+                if (EditText(edit) == L"draft") filename = edit;
+            if (filename && WaitFor([&] { return published.load() > 0; })) {
+                Sleep(300);
+                idle_ok = published == 1;
+                SendMessageW(picker, WM_KEYDOWN, VK_HOME, 1);
+                if (WaitFor([&] { return first_selected.load(); })) {
+                    SendMessageW(picker, WM_KEYDOWN, VK_END, 1);
+                    changed_ok = WaitFor([&] { return second_selected.load(); }) && published == 3;
+                    SendMessageW(picker, WM_KEYDOWN, VK_END, 1);
+                    SendMessageW(picker, WM_KEYDOWN, VK_F5, 1);
+                    Sleep(300);
+                    duplicate_ok = published == 3;
+                    SendMessageW(filename, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"final.txt"));
+                    SendMessageW(filename, WM_KEYDOWN, VK_RETURN, 1);
+                }
+            }
+            finish = true;
+        });
+    };
+    ui::FilePickerResult result;
+    const bool accepted = ui::ShowFilePicker(nullptr, spec, false, {0.0f, 0.47f, 0.83f, 1.0f}, result);
+    if (driver.joinable()) driver.join();
+    std::printf("[%s] idle picker publishes its initial snapshot once\n", idle_ok ? "PASS" : "FAIL");
+    std::printf("[%s] changing selection publishes one snapshot per new selection\n", changed_ok ? "PASS" : "FAIL");
+    std::printf("[%s] repeated selection and unchanged refresh publish nothing\n", duplicate_ok ? "PASS" : "FAIL");
+    std::printf("[%s] submit flushes the current file name before the host callback\n",
+        accepted && submitted && published == 4 ? "PASS" : "FAIL");
+    return idle_ok && changed_ok && duplicate_ok && accepted && submitted && published == 4;
+}
+
 bool PickerVisibility(const std::filesystem::path& root) {
     using namespace pulse;
     constexpr const wchar_t* names[]{L"a-ordinary.txt", L"b-system.txt", L"c-hidden.txt", L"d-protected.txt"};
@@ -748,6 +888,10 @@ bool SavedPickerViews(const std::filesystem::path& root) {
                 PostMessageW(address, WM_KEYDOWN, VK_RETURN, 1);
                 return WaitFor([&] { return EditText(address) == expected; }, 3000);
             };
+            const auto history = [&](WPARAM code, const std::wstring& expected) {
+                PostMessageW(picker, WM_SYSKEYDOWN, code, 1);
+                return WaitFor([&] { return EditText(address) == expected; }, 3000);
+            };
             const bool loaded = WaitFor([&] {
                 for (HWND edit = FindWindowExW(picker, nullptr, L"Edit", nullptr); edit;
                      edit = FindWindowExW(picker, edit, L"Edit", nullptr)) {
@@ -768,7 +912,14 @@ bool SavedPickerViews(const std::filesystem::path& root) {
                 key(VK_HOME);
                 if (expect(L"b.pdf")) {
                     key(VK_DOWN);
-                    passed = expect(L"a.pdf") && navigate(icons + L"\\.", icons) && check_icons() &&
+                    passed = expect(L"a.pdf") && history(VK_LEFT, icons) && history(VK_RIGHT, grouped) &&
+                        history(VK_UP, root.wstring());
+                    if (passed) {
+                        key(VK_HOME);
+                        key(VK_RETURN);
+                        passed = WaitFor([&] { return EditText(address) == grouped; });
+                    }
+                    passed = passed && navigate(icons + L"\\.", icons) && check_icons() &&
                         navigate(icons + L"\\missing", icons) && check_icons();
                 }
             }
@@ -803,6 +954,7 @@ int PickerViews(const std::filesystem::path& root) {
             const auto dpi = static_cast<int>(compat::WindowDpi(picker));
             const auto px = [dpi](int dip) { return MulDiv(dip, dpi, 96); };
             SetWindowPos(picker, nullptr, 0, 0, px(530), px(420), SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
+            if (!SetWindowSubclass(picker, KeepPickerQueueBusy, 1, 0)) { failed = true; return; }
             driver = std::thread([&, picker, px] {
                 const auto click = [](HWND window, int x, int y) {
                     const auto point = MAKELPARAM(x, y);
@@ -821,7 +973,45 @@ int PickerViews(const std::filesystem::path& root) {
                     }
                     return loaded && field;
                 }, 3000);
-                const int menu_count = static_cast<int>(ui::BuildFileViewChoices(ui::ViewMode::Details, 1).size());
+                auto current_view = ui::ViewMode::Details;
+                BOOL animations = TRUE;
+                SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+                const bool animate = animations && !ui::IsHighContrast();
+                const auto check_repeated_transitions = [&] {
+                    click(picker, px(492), px(116));
+                    HWND menu = nullptr;
+                    if (!WaitFor([&] { return (menu = FindOnThread(picker, L"PulseFluentMenu")) != nullptr; }, 1500))
+                        return false;
+                    RECT client{};
+                    GetClientRect(menu, &client);
+                    const int short_height = client.bottom;
+                    ui::FluentMenuModel expanded;
+                    expanded.SetItems(ui::BuildFileViewChoices(ui::ViewMode::MediumIcons, 1));
+                    expanded.Layout(nullptr, px(96) / 96.0f);
+                    constexpr int shadow = ui::FluentMenu::kShadowMargin;
+                    const int tall_height = 2 * shadow + expanded.HeightPx();
+                    for (const auto grid : {true, false, true, false}) {
+                        // Let the popup settle before starting another transition on a busy queue.
+                        Sleep(240);
+                        const int tile = grid ? 3 : 0;
+                        click(menu, shadow + (client.right - 2 * shadow) * (2 * tile + 1) / 10, shadow + px(56));
+                        PostMessageW(picker, kPickerBusyMessage, 0, static_cast<LPARAM>(GetTickCount64() + 320));
+                        bool saw_middle = false;
+                        const bool settled = WaitFor([&] {
+                            if (!IsWindowVisible(menu) || !GetClientRect(menu, &client)) return false;
+                            saw_middle |= client.bottom > short_height && client.bottom < tall_height;
+                            return client.bottom == (grid ? tall_height : short_height);
+                        }, 1500);
+                        if (!settled || (animate && !saw_middle)) {
+                            std::printf("[DIAG] repeated picker slider %s: middle=%d settled=%d\n",
+                                grid ? "expand" : "collapse", saw_middle, settled);
+                            return false;
+                        }
+                    }
+                    key(VK_ESCAPE);
+                    return WaitFor([&] { return !FindOnThread(picker, L"PulseFluentMenu"); }, 1500);
+                };
+                ready = ready && check_repeated_transitions();
                 const auto change_view = [&](ui::ViewMode view) {
                     click(picker, px(492), px(116));
                     HWND menu = nullptr;
@@ -829,10 +1019,50 @@ int PickerViews(const std::filesystem::path& root) {
                     RECT client{};
                     GetClientRect(menu, &client);
                     constexpr auto shadow = ui::FluentMenu::kShadowMargin;
-                    const int row = (client.bottom - 2 * shadow) / menu_count;
-                    click(menu, client.right / 2, shadow + ui::ViewModeIndex(view) * row + row / 2);
+                    const int before = client.bottom;
+                    const bool grid = ui::ViewModeIndex(view) < ui::kGridViewSizeCount;
+                    const bool was_grid = ui::ViewModeIndex(current_view) < ui::kGridViewSizeCount;
+                    const int tile = grid ? 3 : 1;
+                    click(menu, shadow + (client.right - 2 * shadow) * (2 * tile + 1) / 10, shadow + px(56));
+                    if (grid != was_grid) {
+                        ui::FluentMenuModel target;
+                        target.SetItems(ui::BuildFileViewChoices(view, 1));
+                        target.Layout(nullptr, px(96) / 96.0f);
+                        const int after = 2 * shadow + target.HeightPx();
+                        bool saw_middle = false;
+                        const bool settled = WaitFor([&] {
+                            if (!IsWindowVisible(menu) || !GetClientRect(menu, &client)) return false;
+                            saw_middle |= client.bottom > (std::min)(before, after) &&
+                                client.bottom < (std::max)(before, after);
+                            return client.bottom == after;
+                        }, 1500);
+                        if (!settled || (animate && !saw_middle)) {
+                            std::printf("[DIAG] picker slider %s: before=%d target=%d actual=%ld middle=%d\n",
+                                grid ? "expand" : "collapse", before, after, client.bottom, saw_middle);
+                            return false;
+                        }
+                    }
+                    if (grid) {
+                        if (!WaitFor([&] {
+                            GetClientRect(menu, &client);
+                            return client.bottom > 2 * shadow + px(150);
+                        }, 1500)) return false;
+                        const auto slider_point = [&](int index) {
+                            const int start = shadow + px(26);
+                            const int x = start + (client.right - 2 * start) * (3 - index) / 3;
+                            return MAKELPARAM(x, shadow + px(131));
+                        };
+                        const auto start = ui::ViewModeIndex(current_view) < ui::kGridViewSizeCount
+                            ? ui::ViewModeIndex(current_view) : ui::kGridViewDefault;
+                        const auto end = slider_point(ui::ViewModeIndex(view));
+                        PostMessageW(menu, WM_LBUTTONDOWN, MK_LBUTTON, slider_point(start));
+                        PostMessageW(menu, WM_MOUSEMOVE, MK_LBUTTON, end);
+                        PostMessageW(menu, WM_LBUTTONUP, 0, end);
+                    }
+                    key(VK_ESCAPE);
                     if (!WaitFor([&] { return !FindOnThread(picker, L"PulseFluentMenu"); }, 1500)) return false;
                     Sleep(static_cast<DWORD>(ui::ViewModeTransition::kDuration) + 50);
+                    current_view = view;
                     return true;
                 };
                 for (const auto view : {ui::ViewMode::SmallIcons, ui::ViewMode::MediumIcons, ui::ViewMode::LargeIcons}) {
@@ -928,6 +1158,13 @@ int wmain(int argc, wchar_t** argv) {
             passed && !error ? "PASS" : "FAIL");
         return passed && !error ? 0 : 1;
     }
+    if (option == L"--snapshot-only") {
+        const bool passed = PickerSnapshotChanges(root);
+        std::error_code error;
+        fs::remove_all(root, error);
+        OleUninitialize();
+        return passed && !error ? 0 : 1;
+    }
     if (option == L"--projection-only") {
         const bool passed = PickerProjection(root);
         std::error_code error;
@@ -935,6 +1172,13 @@ int wmain(int argc, wchar_t** argv) {
         OleUninitialize();
         std::printf("[%s] sorting, filtering and grouping project row indices from one directory snapshot\n",
             passed ? "PASS" : "FAIL");
+        return passed && !error ? 0 : 1;
+    }
+    if (option == L"--query-reveal-only") {
+        const bool passed = PickerQueryReveal(root);
+        std::error_code error;
+        fs::remove_all(root, error);
+        OleUninitialize();
         return passed && !error ? 0 : 1;
     }
     if (option == L"--saved-views-only" || option == L"--visibility-only" || option == L"--narrow-footer-only") {
@@ -947,7 +1191,7 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("[%s] %s\n", passed ? "PASS" : "FAIL",
             visibility ? "picker matches all four hidden/protected visibility combinations" :
             footer ? "long custom action remains clickable and narrow resize preserves the primary action" :
-            "picker loads saved icon layout, sort and group per directory and keeps them on a failed load");
+            "picker restores saved views through address jumps, back, forward, up and folder entry, even after a failed load");
         return passed && !error ? 0 : 1;
     }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--views-only") {

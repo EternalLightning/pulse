@@ -453,6 +453,34 @@ int RunNetworkRootDeletion(std::wstring drive_root) {
     return failures ? 1 : 0;
 }
 
+int RunRemovableDeletePlan(std::wstring root) {
+    using namespace pulse;
+    if (root.size() == 2 && root[1] == L':') root += L'\\';
+    if (root.size() != 3 || root[1] != L':' || root[2] != L'\\' ||
+        GetDriveTypeW(root.c_str()) != DRIVE_REMOVABLE) {
+        std::cerr << "[FAIL] --removable-plan requires a removable drive root with an unavailable Recycle Bin\n";
+        return 1;
+    }
+    ops::OpRequest request;
+    request.type = ops::OpType::RecycleDelete;
+    request.sources = {root + L".pulse-plan-only.txt",
+        std::filesystem::absolute(L"bench_data/.pulse-plan-only.txt").wstring()};
+    std::wstring error;
+    auto plan = ops::BuildDeletePlan(request, 1, error);
+    const bool mixed = error.empty() && plan.targets.size() == 2 &&
+        plan.targets[0].disposition == ops::DeleteDisposition::Permanent &&
+        plan.targets[0].reason == l10n::Get(l10n::StringId::DeleteReasonRemovable) &&
+        !plan.targets[0].reason.empty() &&
+        plan.targets[1].disposition == ops::DeleteDisposition::RecycleRequested;
+    ops::DeleteService service;
+    const auto decision = service.Prepare(std::move(plan));
+    const bool rejected = decision.decision == ops::DeleteDecision::AwaitingConfirmation &&
+        service.Resolve(decision.token, false) && !service.TakeAccepted(decision.token);
+    std::cout << (mixed && rejected ? "[PASS] " : "[FAIL] ")
+              << "unavailable removable recycle requests confirmation while preserving local recycle intent\n";
+    return mixed && rejected ? 0 : 1;
+}
+
 int RunNetworkDeletion() {
     using namespace pulse;
     const auto root = std::filesystem::absolute(std::filesystem::path(L"bench_data") /
@@ -720,6 +748,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--network-root") {
         const std::string argument(argv[2]);
         return RunNetworkRootDeletion(std::wstring(argument.begin(), argument.end()));
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--removable-plan") {
+        const std::string argument(argv[2]);
+        return RunRemovableDeletePlan(std::wstring(argument.begin(), argument.end()));
     }
     if (argc == 2 && std::string_view(argv[1]) == "--confirmation-identity") return RunConfirmationIdentity();
     if (argc == 2 && std::string_view(argv[1]) == "--index-validation") return RunIndexValidation();

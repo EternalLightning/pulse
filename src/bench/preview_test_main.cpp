@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../common/preview_extensions.h"
+#include "../fs/download_mark.h"
 #include "../ipc/preview_protocol.h"
 #include "../preview_host/video_codec.h"
 #include "../preview_host/svg_fallback.h"
@@ -267,6 +268,72 @@ bool RunThumbnailTransportTests();
 #include "thumbnail_replacement_cases.h"
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && wcscmp(argv[1], L"--download-mark-only") == 0) {
+        wchar_t temp[MAX_PATH]{};
+        GetTempPathW(ARRAYSIZE(temp), temp);
+        const auto root = std::wstring(temp) + L"PulseDownloadMark-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+        if (!CreateDirectoryW(root.c_str(), nullptr)) return 2;
+        const auto path = root + L"\\document.docx";
+        const auto replacement = root + L"\\replacement.docx";
+        const auto write_zone = [](const std::wstring& file, char zone) {
+            std::string mark = "[ZoneTransfer]\r\nZoneId=";
+            mark += zone;
+            return WriteBytes(file + L":Zone.Identifier", {mark.begin(), mark.end()});
+        };
+        FileIdentity original;
+        Check(WriteBytes(path, {'o', 'l', 'd'}) && write_zone(path, '2') &&
+              ReadPathFileIdentity(path, original) && !fs::ReadDownloadMark(path),
+              L"Trusted Sites zone does not require confirmation");
+        Check(write_zone(path, '3') && WriteBytes(path + L":FixtureMetadata", {'k'}),
+              L"write an Internet zone mark and unrelated metadata");
+        const auto first = fs::ReadDownloadMark(path);
+        Check(first && fs::ReadDownloadMark(path) && fs::UnblockDownload(path, *first) &&
+              !fs::ReadDownloadMark(path),
+              L"approval removes the recognized Internet mark");
+        FileIdentity after;
+        const HANDLE metadata = CreateFileW((path + L":FixtureMetadata").c_str(), GENERIC_READ,
+            FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Check(ReadPathFileIdentity(path, after) && after == original && metadata != INVALID_HANDLE_VALUE,
+              L"unblocking preserves the base file and its other streams");
+        if (metadata != INVALID_HANDLE_VALUE) CloseHandle(metadata);
+
+        const std::wstring wide_zone = L"\uFEFF[ZoneTransfer]\r\nZoneId=3\r\n";
+        const auto* wide_bytes = reinterpret_cast<const unsigned char*>(wide_zone.data());
+        Check(WriteBytes(path + L":Zone.Identifier",
+                  {wide_bytes, wide_bytes + wide_zone.size() * sizeof(wchar_t)}),
+              L"write a UTF-16 Internet mark");
+        const auto wide = fs::ReadDownloadMark(path);
+        Check(wide && fs::UnblockDownload(path, *wide) && !fs::ReadDownloadMark(path),
+              L"UTF-16 Internet marks are recognized and can be unblocked");
+
+        Check(write_zone(path, '4'), L"write a Restricted Sites zone mark");
+        const auto stale = fs::ReadDownloadMark(path);
+        Check(stale && WriteBytes(replacement, {'n', 'e', 'w'}) && write_zone(replacement, '3') &&
+              MoveFileExW(replacement.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) &&
+              !fs::UnblockDownload(path, *stale) && fs::ReadDownloadMark(path),
+              L"approval cannot unblock a different file placed at the same path");
+        DeleteFileW(replacement.c_str());
+        DeleteFileW(path.c_str());
+        Check(RemoveDirectoryW(root.c_str()) != 0, L"clean isolated download mark fixture");
+        return failed ? 1 : 0;
+    }
+    if (argc == 4 && wcscmp(argv[1], L"--word-content-only") == 0) {
+        Host host;
+        if (!host.Start()) return 2;
+        Result content, thumbnail, offline;
+        Check(host.Request(argv[2], content) &&
+              content.response.kind == ipc::PreviewContentKind::Text &&
+              content.response.bytes_read > 0 && content.text.find(argv[3]) != std::wstring::npos,
+              L"DOCX direct preview reads document text independently of the Office preview handler");
+        Check(host.Request(argv[2], thumbnail, MAXDWORD, 256, ipc::PreviewRequestKind::Thumbnail) &&
+              thumbnail.text.empty() && thumbnail.response.bytes_read == 0,
+              L"DOCX thumbnails do not extract document text");
+        Check(host.Request(argv[2], offline, FILE_ATTRIBUTE_OFFLINE) &&
+              offline.response.kind == ipc::PreviewContentKind::Unsupported && offline.text.empty(),
+              L"DOCX content preview does not open offline placeholders");
+        return failed ? 1 : 0;
+    }
     if (argc == 2 && wcscmp(argv[1], L"--svg-fallback-only") == 0) {
         for (bool thumbnail : {false, true}) {
             std::string calls;
@@ -468,6 +535,22 @@ int wmain(int argc, wchar_t** argv) {
         return failed ? 1 : 0;
     }
     if (argc == 2 && wcscmp(argv[1], L"--response-compatibility-only") == 0) {
+        ipc::PreviewRequest request;
+        ipc::PreviewResponse document;
+        document.kind = ipc::PreviewContentKind::Text;
+        document.text_chars = 12;
+        document.bytes_read = 256 * 1024;
+        ipc::PreviewResponseLayout layout;
+        Check(ipc::ValidatePreviewResponse(request, document, layout) &&
+              layout.allocation_budget == document.text_chars * sizeof(wchar_t),
+              L"document text accepts larger source reads while allocating only the response text");
+        document.text_chars = 32769;
+        Check(!ipc::ValidatePreviewResponse(request, document, layout),
+              L"large document reads do not increase the text payload limit");
+        document.text_chars = 12;
+        document.kind = ipc::PreviewContentKind::Hex;
+        Check(!ipc::ValidatePreviewResponse(request, document, layout),
+              L"hex previews retain the 32 KiB source read limit");
         wchar_t temp[MAX_PATH]{}; GetTempPathW(ARRAYSIZE(temp), temp);
         const std::wstring root = std::wstring(temp) + L"PulsePreviewResponse-" +
             std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());

@@ -545,6 +545,15 @@ void OpsManager::OpenWithApp(const std::wstring& app_exe, const std::wstring& fi
     EnqueueOpen(std::move(item));
 }
 
+void OpsManager::LaunchProgram(const std::wstring& path, const std::wstring& directory) {
+    if (path.empty()) return;
+    QueueItem item;
+    item.open_path = directory.empty() ? ParentOf(path) : directory;
+    item.open_file = path;
+    item.open_verb = L"open";
+    EnqueueOpen(std::move(item));
+}
+
 void OpsManager::ExecuteCommand(const std::wstring& command, const std::wstring& path) {
     std::wstring expanded = ExpandShellCommand(command, path);
     if (expanded.empty()) return;
@@ -603,12 +612,12 @@ void OpsManager::CancelCurrent() {
     if (transfer_active_.load()) {
         transfer_cancel_.store(true);
         transfer_pause_.store(false);
-        WakeTransferWaiter(transfer_control_mutex_, transfer_control_cv_);
         SetStatus([](OpStatus& status) {
             if (status.active) status.phase = OpPhase::Cancelling;
         });
     }
     shell_cancel_requested_ = true;
+    WakeTransferWaiter(transfer_control_mutex_, transfer_control_cv_);
     uint32_t id = current_req_id_.load();
     if (id != 0) ipc::ShellClient::Instance().Cancel(id);
 }
@@ -662,10 +671,15 @@ bool OpsManager::ResumeTask(uint64_t task_id) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!MatchesActiveTransferLocked(task_id) || transfer_cancel_.load()) return false;
-        transfer_pause_.store(false);
+        const ULONGLONG now = GetTickCount64();
+        if (transfer_pause_.exchange(false)) {
+            shell_transfer_rate_.Reset(now, status_.transferred_bytes);
+            status_.bytes_per_second = 0.0;
+            status_.eta_seconds = 0;
+        }
         status_.phase = OpPhase::Running;
         request = current_req_id_.load();
-        shell_activity_tick_ = GetTickCount64();
+        shell_activity_tick_ = now;
     }
     WakeTransferWaiter(transfer_control_mutex_, transfer_control_cv_);
     if (request) ipc::ShellClient::Instance().SetFileOperationPaused(request, false);

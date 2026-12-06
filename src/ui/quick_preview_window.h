@@ -75,6 +75,7 @@ private:
     void ResetView();
     void RecreateFormats();
     bool OfflinePlaceholder() const noexcept;
+    void ShowDownloadNotice(uint64_t generation);
     void ResetAnimation();
     void BeginVideo();
     void ResetPlayback();
@@ -174,6 +175,7 @@ private:
     WindowEffect effect_ = WindowEffect::MicaAlt;
     bool safe_mode_ = false;
     bool handler_immediate_ = false;
+    PreviewHandlerHost::State download_notice_ = PreviewHandlerHost::State::Idle;
     float scale_ = 1.0f;
     float text_scroll_ = 0.0f;
     SmoothScroll text_smooth_scroll_;

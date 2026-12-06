@@ -272,6 +272,7 @@ void CheckFailedRefreshPresentation(const std::function<void(bool, const char*)>
 int main(int argc, char* argv[]) {
     using namespace pulse::ui;
     const bool filter_only = argc > 1 && std::string_view(argv[1]) == "--filter-only";
+    const bool recycle_only = argc > 1 && std::string_view(argv[1]) == "--recycle-only";
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     OleInitialize(nullptr);
     pulse::compat::EnableDpiAwareness();
@@ -301,8 +302,11 @@ int main(int argc, char* argv[]) {
             compositor.RecreateTextFormats(scale);
             compositor.Resize(static_cast<int>(1000 * scale), static_cast<int>(720 * scale));
             const auto rect = D2D1::RectF(0, 0, 1000 * scale, 720 * scale);
-            for (const bool motion : {false, true}) for (int scenario = 0; scenario < 7; ++scenario) {
-                if (filter_only && scenario < 5) continue;
+            for (const bool motion : {false, true}) for (int scenario = 0; scenario < 8; ++scenario) {
+                const bool filtered = scenario == 5 || scenario == 6;
+                const bool recycle = scenario == 7;
+                if (filter_only && !filtered) continue;
+                if (recycle_only && scenario != 0 && !recycle) continue;
                 // A static scene starts without outgoing commands from a previous navigation.
                 MainRenderer renderer;
                 renderer.SetCompositor(&compositor);
@@ -315,7 +319,8 @@ int main(int argc, char* argv[]) {
                 vm.tabs.push_back({L"Empty state", true});
                 vm.pane.path = L"C:\\empty-state-fixture";
                 vm.pane.header_text = L"Empty state";
-                vm.pane.is_file_system = scenario <= 1 || scenario >= 5;
+                vm.pane.is_file_system = scenario <= 1 || filtered;
+                vm.pane.is_recycle = recycle;
                 vm.pane.can_create = scenario == 0;
                 vm.pane.is_recent = scenario == 2;
                 vm.pane.is_starred = scenario == 3;
@@ -325,14 +330,14 @@ int main(int argc, char* argv[]) {
                     vm.pane.banner_title = L"Cannot open";
                     vm.pane.banner_message = L"The system cannot find the path specified.";
                 }
-                if (scenario >= 5) vm.pane.filter_text = scenario == 5 ? L"no-match" : L"size:invalid";
+                if (filtered) vm.pane.filter_text = scenario == 5 ? L"no-match" : L"size:invalid";
                 if (scenario == 6) vm.pane.filter_error = L"Invalid filter: size:invalid";
                 const auto list = renderer.PaneListRect(vm.pane,
                     renderer.ContentRect(rect.right, rect.bottom));
                 const auto art = MakePaneEmptyLayout(list, scale, vm.pane.can_create ||
                     vm.pane.listing_failed || !vm.pane.filter_text.empty(),
                     scenario == 4 ? 320.0f / 240.0f : 512.0f / 360.0f).art;
-                if (scenario <= 1 || scenario >= 5) {
+                if (scenario <= 1 || filtered) {
                     const auto action = MakePaneEmptyLayout(list, scale, true).action;
                     const auto hit = renderer.HitTest(vm, rect,
                         (action.left + action.right) * 0.5f, (action.top + action.bottom) * 0.5f);
@@ -378,7 +383,14 @@ int main(int argc, char* argv[]) {
                     "illustration contains visible pixels rather than a stable blank region");
                 check(draw_failures == 0, "32 consecutive frames render and read back successfully");
                 check(changed_frames == 0, "static empty-state pixels remain identical across presented frames");
-                if (scenario >= 5) {
+                if (recycle && !IsHighContrast()) {
+                    size_t blue_pixels = 0;
+                    for (size_t i = 0; i + 3 < baseline.size(); i += 4)
+                        blue_pixels += baseline[i] >= baseline[i + 2] + 18;
+                    check(blue_pixels > baseline.size() / 80,
+                        "empty recycle bin visibly renders its blue-gray illustration");
+                }
+                if (filtered) {
                     check(EmptyStateRenderTest::FilterArtLoaded(renderer, scenario == 6),
                         "filter empty state draws the embedded illustration rather than a fallback glyph");
                     const auto& label = pulse::l10n::Get(pulse::l10n::StringId::ClearFilter);
@@ -392,7 +404,7 @@ int main(int argc, char* argv[]) {
         }
     }
     DestroyWindow(window);
-    if (!filter_only) CheckFailedRefreshPresentation(check, output);
+    if (!filter_only && !recycle_only) CheckFailedRefreshPresentation(check, output);
     SetEnvironmentVariableW(L"PULSE_TEST_HIDDEN_SHOT", nullptr);
     OleUninitialize();
     std::printf("%d checks, %d failures\n", checks, failures);

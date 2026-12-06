@@ -6,12 +6,16 @@
 #pragma once
 #include "ui_compositor.h"
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace pulse::ui {
 
 enum class SurfaceMotion { Fade, Forward, Backward };
+inline constexpr float kFolderNavigationTravelDip = 16.0f;
+inline constexpr float kFolderNavigationDurationMs = 200.0f;
+inline constexpr uint64_t kLoadingSurfaceGraceMs = 120;
 
 // Retain drawing commands rather than copying directory models or GPU pixels.
 // Only the previous and current visible surfaces are retained per pane.
@@ -21,12 +25,17 @@ public:
     bool pending = false;
 
     bool HasCurrent() const noexcept { return current_.get() != nullptr; }
+    bool HasCurrent(std::wstring_view key) const noexcept { return HasCurrent() && key_ == key; }
+    std::optional<float> IncomingOffset(const std::wstring& key) const {
+        return HasCurrent() && key != key_ ? std::nullopt : incoming_offset_;
+    }
 
     void Reset() {
         current_.reset(); previous_.reset(); key_.clear(); variant_.clear(); pending = false;
         owner_ = revision_ = 0;
         waiting_ = false;
         scroll_ = {};
+        incoming_offset_ = 0.0f;
     }
 
     template<class Draw>
@@ -71,13 +80,16 @@ public:
         const auto elapsed = now >= started_ ? now - started_ : 0;
         // Brief enumerations keep the old visual; slow folders reveal their
         // loading surface after a bounded grace period.
-        if (waiting_ && elapsed >= 120) { waiting_ = false; started_ = now; }
+        if (waiting_ && elapsed >= kLoadingSurfaceGraceMs) { waiting_ = false; started_ = now; }
         const float t = waiting_ ? 0.0f : std::clamp(
             static_cast<float>(now >= started_ ? now - started_ : 0) / duration, 0.0f, 1.0f);
         const float p = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
         if (t >= 1.0f) { previous_.reset(); pending = false; }
         // The incoming half keeps moving after the outgoing content is invisible.
         if (p >= 0.5f) previous_.reset();
+        if (!pending) incoming_offset_ = 0.0f;
+        else if (p > 0.5f) incoming_offset_ = direction_ * distance * (1.0f - p);
+        else incoming_offset_.reset();
 
         ComPtr<ID2D1Image> target;
         dc->GetTarget(&target);
@@ -104,7 +116,7 @@ public:
                   -direction_ * distance * p);
         }
         Image(dc, incoming.get(), bounds, std::max(0.0f, 2.0f * p - 1.0f),
-              direction_ * distance * (1.0f - p));
+              incoming_offset_.value_or(0.0f));
         dc->SetTarget(target.get());
         if (FAILED(composed->Close())) { Reset(); draw(); return; }
         dc->DrawImage(composed.get());
@@ -120,6 +132,7 @@ private:
     uint64_t started_ = 0;
     uint64_t owner_ = 0, revision_ = 0;
     float direction_ = 1.0f;
+    std::optional<float> incoming_offset_ = 0.0f;
     bool waiting_ = false;
 
     static void Image(ID2D1DeviceContext* dc, ID2D1Image* image, D2D1_RECT_F bounds,

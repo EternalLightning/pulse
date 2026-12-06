@@ -18,6 +18,7 @@ inline std::wstring ShellLaunchPipeName(DWORD broker, uint32_t request) {
 
 // These frames are private to the authenticated broker/worker connection.
 constexpr uint32_t kShellLaunchHeartbeat = 0x7fff0101;
+constexpr uint32_t kShellLaunchChooserPending = 0x7fff0102;
 
 class ShellLaunchProcesses {
 public:

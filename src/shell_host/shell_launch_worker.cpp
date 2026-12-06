@@ -6,10 +6,12 @@
 #include "../common/localization.h"
 #include "shell_launch_process.h"
 #include "shell_interaction_worker.h"
+#include "open_with_dialog.h"
 #include "ctx_session_process.h"
 #include "../common/current_user_security.h"
 #include "../common/path_utils.h"
 #include "../common/command_line.h"
+#include "../fs/drive_kind.h"
 #include "../ops/image_open.h"
 #ifdef PULSE_SHELL_LAUNCH_TESTING
 #include "../common/utf8_file.h"
@@ -150,6 +152,16 @@ std::wstring OpenWorkingDirectory(const std::wstring& path) {
     return full.substr(0, separator == 2 && full[1] == L':' ? 3 : separator);
 }
 
+bool IsUnassociatedFile(const std::wstring& path) {
+    const wchar_t* extension = PathFindExtensionW(path.c_str());
+    if (!*extension) return false;
+    DWORD length = 0;
+    if (AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_PROGID, extension, nullptr, nullptr,
+            &length) != HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION)) return false;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 bool SplitLaunchCommand(const std::wstring& command, std::wstring& executable,
                          std::wstring& parameters) {
     const auto begin = command.find_first_not_of(L" \t");
@@ -191,7 +203,8 @@ bool SplitLaunchCommand(const std::wstring& command, std::wstring& executable,
 
 HRESULT Execute(const ipc::ShellLaunchRequest& request, HWND owner, ComPtr<IDataObject>& data,
                 std::vector<std::unique_ptr<ops::ImageOpenSession>>& image_sessions,
-                std::wstring& detail, const std::function<bool()>& heartbeat) {
+                std::wstring& detail, const std::function<bool()>& heartbeat,
+                const std::function<bool(bool)>& chooser_pending) {
     if (request.kind == ipc::ShellLaunchKind::PickFile || request.kind == ipc::ShellLaunchKind::PickFolder)
         return PickShellPath(request, owner, detail);
     if (request.kind == ipc::ShellLaunchKind::ElevatedWait) return RunElevated(request, detail, heartbeat);
@@ -238,11 +251,16 @@ HRESULT Execute(const ipc::ShellLaunchRequest& request, HWND owner, ComPtr<IData
         return SHOpenFolderAndSelectItems(folder.get(), 1, &child, 0);
     }
     const bool properties = _wcsicmp(request.verb.c_str(), L"properties") == 0;
+    const bool eject = _wcsicmp(request.verb.c_str(), L"eject") == 0;
+    if (eject && (request.paths.size() != 1 || !request.executable.empty() ||
+                  !fs::IsOpticalDriveRoot(request.paths.front())))
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DRIVE);
     if (properties && request.paths.size() > 1) return MultiProperties(request.paths, data);
     const auto paths = request.executable.empty() ? request.paths : std::vector<std::wstring>{request.executable};
     for (const auto& original : paths) {
-        const auto path = pulse::path::StripExtendedPathPrefix(original);
-        const auto directory = request.directory.empty() && request.executable.empty()
+        const auto path = eject ? std::wstring{fs::DriveLetterOf(original), L':', L'\\'}
+                                : pulse::path::StripExtendedPathPrefix(original);
+        const auto directory = !eject && request.directory.empty() && request.executable.empty()
             ? OpenWorkingDirectory(path) : request.directory;
         if (_wcsicmp(request.verb.c_str(), L"openas") == 0 || _wcsicmp(request.verb.c_str(), L"openwith") == 0) {
             SHELLEXECUTEINFOW chooser{sizeof(chooser)};
@@ -274,8 +292,18 @@ HRESULT Execute(const ipc::ShellLaunchRequest& request, HWND owner, ComPtr<IData
         shell.lpParameters = request.parameters.empty() ? nullptr : request.parameters.c_str();
         shell.lpDirectory = directory.empty() ? nullptr : directory.c_str();
         shell.nShow = SW_SHOWNORMAL;
-        shell.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC | (properties ? SEE_MASK_INVOKEIDLIST : 0);
-        if (!ShellExecuteExW(&shell)) return ShellError();
+        shell.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC | ((properties || eject) ? SEE_MASK_INVOKEIDLIST : 0);
+        const bool ordinary_open = _wcsicmp(shell.lpVerb, L"open") == 0 &&
+            request.executable.empty() && request.parameters.empty();
+        if (!ordinary_open || !IsUnassociatedFile(path)) {
+            if (ShellExecuteExW(&shell)) continue;
+            const HRESULT error = ShellError();
+            if (!ordinary_open || error != HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION)) return error;
+        }
+        if (!chooser_pending(true)) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        const HRESULT result = ShowOpenWithDialog(path);
+        if (!chooser_pending(false)) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        if (FAILED(result)) return result;
     }
     return S_OK;
 }
@@ -406,6 +434,8 @@ int RunShellLaunchWorker(DWORD parent_pid, uint32_t request_id) {
                 ? E_ACCESSDENIED : Execute(request, owner, data, image_sessions, detail, [&] {
                 return WaitForSingleObject(parent.value, 0) == WAIT_TIMEOUT &&
                     Send(pipe.value, kShellLaunchHeartbeat, request_id, {});
+            }, [&](bool pending) {
+                return Send(pipe.value, kShellLaunchChooserPending, request_id, {static_cast<uint8_t>(pending)});
             });
     } catch (const std::bad_alloc&) { result = E_OUTOFMEMORY; }
     catch (...) { result = E_FAIL; }

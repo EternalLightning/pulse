@@ -23,7 +23,7 @@ namespace pulse::app {
 namespace {
 
 std::wstring WorkKey(const std::wstring& path, ui::SortColumn col,
-                     ui::SortDirection dir, FolderSortMode folders, bool preserve_order = false) {
+                     ui::SortDirection dir, FolderSortMode folders, bool preserve_order = false, uint64_t flat_view_id = 0) {
     std::wstring key = path;
     key.push_back(L'\x1f');
     key += std::to_wstring(static_cast<int>(col));
@@ -33,6 +33,7 @@ std::wstring WorkKey(const std::wstring& path, ui::SortColumn col,
     key += std::to_wstring(static_cast<int>(folders));
     key.push_back(L':');
     key += preserve_order ? L"1" : L"0";
+    if (flat_view_id) key += L":flat:" + std::to_wstring(flat_view_id);
     return key;
 }
 
@@ -212,22 +213,23 @@ void WorkerPool::Stop() {
 }
 
 uint64_t WorkerPool::Refresh(const std::wstring& path, ui::SortColumn col,
-                             ui::SortDirection dir, FolderSortMode folders, fs::SnapshotPtr cached) {
+                             ui::SortDirection dir, FolderSortMode folders, fs::SnapshotPtr cached, uint64_t flat_view_id) {
     const uint64_t gen = ++global_gen_;
     const auto state = state_;
     if (!state || !state->running) return 0;
-    const auto cache_write_ticket = fs::ReserveNetSnapshotWrite(path);
+    const auto cache_write_ticket = flat_view_id ? fs::NetSnapshotWriteTicket{} : fs::ReserveNetSnapshotWrite(path);
     std::lock_guard<std::mutex> lock(state->mutex);
     if (!state->running) return 0;
-    const std::wstring key = WorkKey(path, col, dir, folders);
+    const std::wstring key = WorkKey(path, col, dir, folders, false, flat_view_id);
     // Only the producer carries the group pointer; projections cannot form a cycle.
     WorkItem item{ path, key, gen, col, dir };
     item.folder_sort = folders;
     item.cache_write_ticket = cache_write_ticket;
-    item.cached_snapshot = std::move(cached);
-    item.provider_request = fs::IsUncPath(path) || fs::IsRecycleViewPath(path) ||
+    if (!flat_view_id) item.cached_snapshot = std::move(cached);
+    item.flat = flat_view_id != 0;
+    item.provider_request = item.flat || fs::IsUncPath(path) || fs::IsRecycleViewPath(path) ||
         fs::IsDevicePath(path) || fs::IsShellNamespacePath(path);
-    if (!fs::IsVirtualPath(path)) {
+    if (!item.flat && !fs::IsVirtualPath(path)) {
         std::shared_ptr<DirectoryWork> group;
         const auto previous = state->LatestDirectory(path);
         if (previous && std::none_of(previous->projections.begin(), previous->projections.end(),
@@ -259,21 +261,23 @@ uint64_t WorkerPool::Refresh(const std::wstring& path, ui::SortColumn col,
 }
 
 uint64_t WorkerPool::Project(const std::wstring& path, fs::SnapshotPtr facts,
-                              ui::SortColumn col, ui::SortDirection dir, FolderSortMode folders) {
+                              ui::SortColumn col, ui::SortDirection dir, FolderSortMode folders,
+                              uint64_t flat_view_id) {
     const uint64_t gen = ++global_gen_;
     const auto state = state_;
     if (!facts || !state || !state->running) return 0;
     std::lock_guard lock(state->mutex);
     if (!state->running) return 0;
-    const auto key = WorkKey(path, col, dir, folders);
+    const auto key = WorkKey(path, col, dir, folders, false, flat_view_id);
     if (const auto shared = state->CurrentProjection(path, key)) return shared;
-    const auto group = state->LatestDirectory(path);
+    const auto group = flat_view_id ? nullptr : state->LatestDirectory(path);
     state->current_gen[key] = gen;
     std::erase_if(state->queue, [&](const WorkItem& pending) {
         return !pending.directory_work && pending.request_key == key;
     });
     WorkItem item{path, key, gen, col, dir};
     item.folder_sort = folders;
+    item.flat = flat_view_id != 0;
     if (group) {
         item.cached_snapshot = std::move(facts);
         std::erase_if(group->projections,
@@ -385,6 +389,7 @@ WorkResult WorkerPool::Process(const std::shared_ptr<State>& state, const WorkIt
     res.sort_direction = item.sort_direction;
     res.folder_sort = item.folder_sort;
     res.preserve_order = item.preserve_order;
+    res.flat = item.flat;
     res.path = item.path;
     res.generation = item.generation;
     const auto cancelled = [&] { return IsCancelled(state, item); };
@@ -397,7 +402,7 @@ WorkResult WorkerPool::Process(const std::shared_ptr<State>& state, const WorkIt
         if (state->projections) ++*state->projections;
 #endif
         res.snapshot = ProjectDirectorySnapshot(res.facts, item.path, item.sort_column,
-            item.sort_direction, item.folder_sort, cancelled);
+            item.sort_direction, item.folder_sort, cancelled, item.flat);
         res.sort_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         res.cancelled = !res.snapshot || cancelled();
         if (res.cancelled) res.snapshot.reset();
@@ -479,7 +484,10 @@ WorkResult WorkerPool::Process(const std::shared_ptr<State>& state, const WorkIt
 #ifdef PULSE_WORKER_TESTING
             if (state->enumerations) ++*state->enumerations;
 #endif
-            if (!fs::EnumerateDirectory(item.path, *entries, cancelled)) {
+            const bool complete = item.flat
+                ? fs::EnumerateFlatDirectory(item.path, *entries, cancelled)
+                : fs::EnumerateDirectory(item.path, *entries, cancelled);
+            if (!complete) {
                 res.cancelled = true;
                 return res;
             }
@@ -529,7 +537,7 @@ WorkResult WorkerPool::Process(const std::shared_ptr<State>& state, const WorkIt
         if (state->projections) ++*state->projections;
 #endif
         res.snapshot = ProjectDirectorySnapshot(res.facts, item.path, item.sort_column,
-            item.sort_direction, item.folder_sort, cancelled);
+            item.sort_direction, item.folder_sort, cancelled, item.flat);
         if (!res.snapshot) { res.cancelled = true; res.snapshot.reset(); res.facts.reset(); return res; }
     }
     auto t3 = std::chrono::steady_clock::now();
@@ -566,7 +574,8 @@ void WorkerPool::Publish(const std::shared_ptr<State>& state, const WorkItem& it
             try { state->callback(std::move(res)); } catch (...) {}
         }
     }
-    if (!final || item.source_snapshot || !cache_snapshot || !fs::IsUncPath(cache_path) || IsCancelled(state, item)) return;
+    if (!final || item.flat || item.source_snapshot || !cache_snapshot ||
+        !fs::IsUncPath(cache_path) || IsCancelled(state, item)) return;
 #ifdef PULSE_WORKER_TESTING
     if (state->cache_write) { state->cache_write(); return; }
 #endif
@@ -629,6 +638,7 @@ void WorkerPool::WorkerThread(std::shared_ptr<State> state, bool local_owner) {
             result.sort_direction = request.sort_direction;
             result.folder_sort = request.folder_sort;
             result.preserve_order = request.preserve_order;
+            result.flat = request.flat;
             try { result = Process(state, request); }
             catch (const fs::EnumerationError& error) {
                 result.error = true;

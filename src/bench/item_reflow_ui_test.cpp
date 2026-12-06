@@ -246,10 +246,12 @@ int main(int argc, char** argv) {
         OleUninitialize();
         return result;
     }
-    if (argc > 2 && std::string_view(argv[2]) == "--view-mode-feedback-only") {
+    if (argc > 2 && (std::string_view(argv[2]) == "--view-mode-feedback-only" ||
+                     std::string_view(argv[2]) == "--view-mode-wheel-only")) {
         int result = 1;
         try {
-            result = ui::ItemReflowUiTest::RunViewModeFeedback(std::filesystem::path(argv[1]));
+            result = std::string_view(argv[2]) == "--view-mode-feedback-only"
+                ? ui::ItemReflowUiTest::RunViewModeFeedback(std::filesystem::path(argv[1])) : 0;
             result |= ui::ItemReflowUiTest::RunWheelFeedback(std::filesystem::path(argv[1])) ? 1 : 0;
         } catch (const std::exception& error) {
             std::printf("[FAIL] view-mode feedback exception: %s\n", error.what());
@@ -311,6 +313,95 @@ int main(int argc, char** argv) {
         ui::MainRenderer renderer;
         renderer.SetCompositor(&compositor);
         renderer.SetDetailsPanelVisible(false);
+        if (argc > 2 && std::string_view(argv[2]) == "--recycle-duplicates-only") {
+            compositor.RecreateTextFormats(1.0f);
+            ui::WindowViewModel vm;
+            vm.pane.path = L"pulse:recycle";
+            vm.pane.is_search = vm.pane.is_recycle = true;
+            vm.pane.view_mode = ui::ViewMode::Details;
+            auto snapshot = std::make_shared<std::vector<fs::DirEntry>>(2);
+            (*snapshot)[0].name = L"same.pdf";
+            (*snapshot)[0].full_path = L"C:\\fixture\\same.pdf";
+            (*snapshot)[0].size = 4096;
+            (*snapshot)[0].attrs = FILE_ATTRIBUTE_NORMAL;
+            (*snapshot)[1] = (*snapshot)[0];
+            (*snapshot)[0].recycle_path = L"C:\\$Recycle.Bin\\fixture\\$Rfirst.pdf";
+            (*snapshot)[1].recycle_path = L"C:\\$Recycle.Bin\\fixture\\$Rsecond.pdf";
+            vm.pane.snapshot = snapshot;
+            const auto rect = D2D1::RectF(0, 0, 1100, 820);
+            const auto theme = ui::MakeTheme(false, ui::HexColor(0x0078D4));
+            const auto frame = [&](uint64_t now, const wchar_t* filename) {
+                auto* dc = compositor.Dc();
+                dc->BeginDraw();
+                dc->Clear(theme.bg);
+                ui::ItemReflowUiTest::Draw(renderer, vm, rect, theme, now);
+                Check(SUCCEEDED(dc->EndDraw()), "render the duplicate recycle rows");
+                Check(WriteAnimationSnapshot(compositor, output / filename), "capture the recycle rows");
+                if (vm.pane.marquee_active) return;
+                const auto& surface = ui::ItemReflowUiTest::Surface(renderer);
+                const auto& slots = surface.Slots();
+                Check(slots.size() == 2 && std::all_of(slots.begin(), slots.end(), [&](const auto& slot) {
+                    const auto visual = surface.BackgroundVisual(slot.key, slot.bounds, slot.stripe);
+                    return visual.source == slot.source && visual.bounds.top == slot.bounds.top && visual.opacity == 1;
+                }), "same-name recycle rows paint at distinct positions with animation enabled");
+            };
+            frame(1000, L"recycle-duplicates.png");
+            vm.pane.marquee_active = true;
+            vm.pane.marquee_rect = D2D1::RectF(250, 350, 450, 500);
+            frame(1100, L"recycle-duplicates-marquee.png");
+            vm.pane.marquee_active = false;
+            frame(1200, L"recycle-duplicates-after-marquee.png");
+            vm.pane.snapshot = std::make_shared<const std::vector<fs::DirEntry>>(*snapshot);
+            frame(1300, L"recycle-duplicates-refreshed.png");
+            Check(ui::ItemReflowUiTest::Surface(renderer).RetainedRows() == std::vector<int>{0, 1},
+                "a refreshed snapshot retains both recycle rows");
+            renderer.SetCompositor(nullptr);
+            DestroyWindow(hwnd);
+            OleUninitialize();
+            return failures ? 1 : 0;
+        }
+        if (argc > 2 && std::string_view(argv[2]) == "--delete-exit-only") {
+            compositor.RecreateTextFormats(1.0f);
+            for (const bool recycle : {false, true}) {
+                ui::ItemReflowUiTest::Reset(renderer);
+                ui::WindowViewModel vm;
+                vm.pane.path = recycle ? L"pulse:recycle" : L"C:\\pulse-reflow-fixture";
+                vm.pane.is_file_system = !recycle;
+                vm.pane.is_search = vm.pane.is_recycle = recycle;
+                vm.pane.view_mode = ui::ViewMode::List;
+                const auto rect = D2D1::RectF(0, 0, 1100, 820);
+                const auto theme = ui::MakeTheme(false, ui::HexColor(0x0078D4));
+                const auto frame = [&](uint64_t now, const wchar_t* label) {
+                    compositor.Dc()->BeginDraw(); compositor.Dc()->Clear(theme.bg);
+                    ui::ItemReflowUiTest::Draw(renderer, vm, rect, theme, now);
+                    Check(SUCCEEDED(compositor.Dc()->EndDraw()), "render deletion through the pane renderer");
+                    if (label) Check(WriteAnimationSnapshot(compositor, output /
+                        (std::wstring(recycle ? L"recycle-" : L"folder-") + label + L".png")),
+                        "capture deletion frame");
+                };
+                Items(vm.pane, L"A");
+                vm.pane.selected_index = 0;
+                frame(1000, L"before");
+                Items(vm.pane, L"");
+                vm.pane.selected_index = -1;
+                frame(1100, L"start");
+                frame(1140, L"exit");
+                const auto entry = Entry(L'A');
+                const auto& motion = ui::ItemReflowUiTest::Surface(renderer);
+                const auto visual = motion.BackgroundVisual(entry.path + L"\n" + entry.name, {}, 0.0f);
+                float x = visual.bounds.left + 4.0f, y = visual.bounds.top + 4.0f;
+                Check(motion.Pending() && visual.exiting && visual.opacity > 0 && visual.opacity < 1 &&
+                    motion.HitTest(x, y) == -1, "the last removed row fades and is already noninteractive");
+                frame(1180, L"empty");
+                Check(!motion.Pending(), "the last row releases its animation at the exit deadline");
+                frame(1500, nullptr);
+                Check(!renderer.SurfaceAnimating(), "empty pane releases frame scheduling");
+            }
+            renderer.SetCompositor(nullptr);
+            DestroyWindow(hwnd);
+            OleUninitialize();
+            return failures ? 1 : 0;
+        }
         if (argc > 2 && (std::string(argv[2]) == "--profile" || std::string(argv[2]) == "--profile-no-zebra")) {
             Profile(compositor, renderer, std::string(argv[2]) == "--profile");
             renderer.SetCompositor(nullptr);

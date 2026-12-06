@@ -115,7 +115,7 @@ Tab::HistoryEntry CurrentHistoryEntry(const Tab& tab) {
 
 void RestoreHistoryEntry(Tab& tab, Tab::HistoryEntry entry) {
     tab.current_path = std::move(entry.path);
-    tab.file_groups_collapsed = false;
+    tab.file_groups.Reset();
     tab.search_origin_valid = IsSearchPath(tab.current_path) && entry.search_origin.has_value();
     tab.search_origin_path = tab.search_origin_valid ? std::move(*entry.search_origin) : std::wstring{};
     tab.pending_history_viewport = entry.viewport;
@@ -146,7 +146,7 @@ bool Tab::NavigateTo(const std::wstring& path, ui::SurfaceMotion motion) {
         search_origin_valid = false;
     }
     current_path = path;
-    file_groups_collapsed = false;
+    file_groups.Reset();
     ClearSelection();
     scroll_y = 0.0f;
     scroll_x = 0.0f;
@@ -156,6 +156,8 @@ bool Tab::NavigateTo(const std::wstring& path, ui::SurfaceMotion motion) {
     listing_failed = false;
     net_readonly = false;
     git_root.clear();
+    git_statuses.reset();
+    git_status_refresh.reset();
     cache_unix = 0;
     loading = true;
     return true;
@@ -178,8 +180,8 @@ void Tab::ClearEntryRenameHints() {
 void Tab::HoldEntryRename(const std::wstring& old_name, const std::wstring& new_name) {
     if (current_path.empty() || fs::IsVirtualPath(current_path) || !archive_file.empty() ||
         old_name.empty() || new_name.empty() ||
-        old_name.find_first_of(L"\\/") != std::wstring::npos ||
-        new_name.find_first_of(L"\\/") != std::wstring::npos) return;
+        (!FlatView() && (old_name.find_first_of(L"\\/") != std::wstring::npos ||
+                       new_name.find_first_of(L"\\/") != std::wstring::npos))) return;
     held_renames.push_back({ old_name, new_name });
 }
 
@@ -196,8 +198,8 @@ fs::SnapshotPtr Tab::PrepareEntrySnapshot(fs::SnapshotPtr fresh,
                                          std::wstring& focus_name) {
     const bool ordinary = !current_path.empty() && !fs::IsVirtualPath(current_path) &&
                           archive_file.empty();
-    if (ordinary && fresh) FollowEntryRenames(held_renames, *fresh, selected_names, focus_name);
-    if (ordinary && fresh) PruneEntryRenames(held_renames, *fresh);
+    if (ordinary && fresh) FollowEntryRenames(held_renames, *fresh, selected_names, focus_name, FlatView());
+    if (ordinary && fresh) PruneEntryRenames(held_renames, *fresh, FlatView());
     else held_renames.clear();
     return fresh;
 }
@@ -225,7 +227,7 @@ void Tab::SetSnapshot(fs::SnapshotPtr value) {
     if (!snapshot) return;
 
     for (const auto& entry : *snapshot) {
-        if (!AllowsAttributes(entry.attrs)) continue;
+        if (!AllowsAttributes(entry.attrs) || !AllowsAttributes(entry.ancestor_visibility)) continue;
         if (entry.is_dir) ++directory_count;
         else ++file_count;
     }
@@ -234,7 +236,16 @@ void Tab::SetSnapshot(fs::SnapshotPtr value) {
 bool Tab::EntryVisible(int index) const {
     if(index < 0 || static_cast<size_t>(index) >= EntryCount()) return false;
     if(content_results) return true;
-    return AllowsAttributes((*snapshot)[static_cast<size_t>(index)].attrs);
+    if (file_groups.HasCollapsedGroups() && EffectiveViewMode() == ui::ViewMode::Details) {
+        if (!view_projection || view_projection->key.snapshot != snapshot ||
+            view_projection->key.path != current_path || view_projection->key.filter != filter_text) return false;
+        const auto& rows = view_projection->rows;
+        const auto layout = file_groups.Positions(rows.groups);
+        if (layout && (!rows.reverse || layout->ToVisibleRow(*rows.groups, (*rows.reverse)[index]) < 0))
+            return false;
+    }
+    const auto& entry = (*snapshot)[static_cast<size_t>(index)];
+    return AllowsAttributes(entry.attrs) && AllowsAttributes(entry.ancestor_visibility);
 }
 
 bool Tab::AllowsAttributes(DWORD attrs) const {
@@ -267,6 +278,15 @@ void Tab::ClearSelection() {
     selection_anchor = -1;
     all_selected = false;
     selected.clear();
+}
+
+void Tab::PruneFileGroupSelection() {
+    if (!file_groups.HasCollapsedGroups() || !SelectedCount()) return;
+    ++selection_revision;
+    MaterializeSelection();
+    std::erase_if(selected, [&](int index) { return !EntryVisible(index); });
+    if (!selected.contains(selected_index)) selected_index = selected.empty() ? -1 : *selected.begin();
+    if (!selected.contains(selection_anchor)) selection_anchor = selected_index;
 }
 
 int Tab::CountBound() const {
@@ -325,7 +345,7 @@ void Tab::SelectRange(int from, int to) {
     to = std::clamp(to, 0, n - 1);
     all_selected = false;
     selected.clear();
-    if (!content_results && view_mode == ui::ViewMode::Details && view_projection &&
+    if (!content_results && EffectiveViewMode() == ui::ViewMode::Details && view_projection &&
         view_projection->key.snapshot == snapshot && view_projection->key.path == current_path &&
         view_projection->key.show_hidden == show_hidden_files &&
         view_projection->key.show_protected == show_protected_os_files && view_projection->rows.reverse) {
@@ -334,8 +354,10 @@ void Tab::SelectRange(int from, int to) {
         const int last = (*rows.reverse)[static_cast<size_t>(to)];
         if (last >= 0) {
             if (first < 0) first = last;
-            for (int row = std::min(first, last); row <= std::max(first, last); ++row)
-                selected.insert((*rows.grouped)[static_cast<size_t>(row)]);
+            for (int row = std::min(first, last); row <= std::max(first, last); ++row) {
+                const int index = (*rows.grouped)[static_cast<size_t>(row)];
+                if (EntryVisible(index)) selected.insert(index);
+            }
             selected_index = to;
             if (selection_anchor < 0) selection_anchor = from;
             return;
@@ -351,7 +373,7 @@ void Tab::SelectRange(int from, int to) {
 
 void Tab::SelectAll() {
     ++selection_revision;
-    if (!content_results && !ShowsEveryEntry()) {
+    if (!content_results && (!ShowsEveryEntry() || file_groups.HasCollapsedGroups())) {
         std::vector<int> visible;
         for (int i = 0; i < CountBound(); ++i) if (EntryVisible(i)) visible.push_back(i);
         SelectIndices(visible);
@@ -474,6 +496,8 @@ std::vector<int> Tab::SelectedIndices() const {
         return out;
     }
     out.assign(selected.begin(), selected.end());
+    if (file_groups.HasCollapsedGroups())
+        std::erase_if(out, [&](int index) { return !EntryVisible(index); });
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -531,12 +555,15 @@ void Tab::RemapSelection(const std::vector<std::wstring>& names, const std::wstr
     }
     std::unordered_set<std::wstring> want(names.begin(), names.end());
     for (int i = 0; i < n; ++i) {
-        if (!EntryVisible(i) || !want.contains(EntryAt(static_cast<size_t>(i)).name)) continue;
+        if (!EntryVisible(i)) continue;
+        const auto entry = EntryAt(static_cast<size_t>(i));
+        const auto& key = ListingKey(entry);
+        if (!want.contains(key)) continue;
         selected.insert(i);
-        if (EntryAt(static_cast<size_t>(i)).name == focus_name) selected_index = i;
+        if (key == focus_name) selected_index = i;
     }
     if (selected.empty()) {
-        SelectOnly(0);
+        if (!FlatView()) SelectOnly(0);
         return;
     }
     if (selected_index < 0) selected_index = *selected.begin();
@@ -902,26 +929,19 @@ void LayoutSplitTree(const SplitContainer& node, const D2D1_RECT_F& bounds, floa
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-static std::wstring ParentDir(std::wstring path) {
-    while (path.size() > 1 && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
-    const auto pos = path.find_last_of(L"\\/");
-    if (pos == std::wstring::npos || pos < 2) return {};
-    return path.substr(0, pos);
-}
-
-static std::wstring FindGitRootImpl(std::wstring path) {
-    path = pulse::path::StripExtendedPathPrefix(path);
-    for (int i = 0; i < 12 && !path.empty(); ++i) {
-        if (pulse::path::Exists(path + L"\\.git")) return path;
-        std::wstring parent = ParentDir(path);
-        if (parent.empty() || parent == path) break;
-        path = std::move(parent);
+std::wstring FindGitRoot(const std::wstring& path) {
+    if (path.empty() || fs::IsVirtualPath(path)) return {};
+    auto directory = fs::NormalizePath(path);
+    for (int depth = 0; depth < 12 && !directory.empty(); ++depth) {
+        auto metadata = directory;
+        if (!metadata.ends_with(L'\\')) metadata += L'\\';
+        metadata += L".git";
+        if (pulse::path::Exists(metadata)) return pulse::path::StripExtendedPathPrefix(directory);
+        auto parent = fs::ParentPath(directory);
+        if (parent == directory) break;
+        directory = std::move(parent);
     }
     return {};
-}
-
-std::wstring FindGitRoot(const std::wstring& path) {
-    return FindGitRootImpl(path);
 }
 
 std::wstring TabTitle(const std::wstring& path) {
@@ -1635,7 +1655,7 @@ static void CollectSnapshotMatches(const fs::SnapshotPtr& snapshot, const std::w
     for (size_t i = 0; i < snapshot->size(); ++i) {
         if ((i & 1023) == 0 && cancelled && cancelled()) return;
         const auto& e = (*snapshot)[i];
-        if (!bypass_visibility && !visibility.Includes(e.attrs)) continue;
+        if (!bypass_visibility && (!visibility.Includes(e.attrs) || !visibility.Includes(e.ancestor_visibility))) continue;
         if (!has_conditions) {
             out.push_back(static_cast<int>(i));
             continue;
@@ -1662,11 +1682,13 @@ void CollectFilterMatches(const Tab& tab, const PlacesCatalog* places, std::vect
     CollectSnapshotMatches(tab.snapshot, tab.current_path, {tab.show_hidden_files, tab.show_protected_os_files},
         model::CompileCatalogItemFilter(tab.filter_text, places),
         places ? places->display_aliases : model::DisplayAliasSnapshot{}, lookup, out);
+    if (tab.file_groups.HasCollapsedGroups())
+        std::erase_if(out, [&](int index) { return !tab.EntryVisible(index); });
 }
 
 static PaneProjection::Key MakePaneProjectionKey(const Tab& tab, const PlacesCatalog* places, SYSTEMTIME& today) {
     const auto grouping = !tab.current_path.empty() && !fs::IsVirtualPath(tab.current_path)
-        ? ui::ResolveFileGrouping(tab.view_mode, tab.group_mode, tab.sort_column, tab.sort_direction,
+        ? ui::ResolveFileGrouping(tab.EffectiveViewMode(), tab.group_mode, tab.sort_column, tab.sort_direction,
                                   tab.group_direction) : ui::FileGrouping{};
     if (grouping.mode == ui::GroupMode::DateModified) GetLocalTime(&today);
     const unsigned day = today.wYear * 10000u + today.wMonth * 100u + today.wDay;
@@ -1792,7 +1814,7 @@ void FillPaneViewModel(ui::PaneViewModel& out, const Pane& pane, const PlacesCat
     out.filter_map.reset();
     out.source_to_view.reset();
     out.date_groups.reset();
-    out.file_groups_collapsed = false;
+    out.file_group_positions.reset();
     out.tag_dots.reset();
     out.loading = tab->loading;
     out.projection_loading = false;
@@ -1815,6 +1837,8 @@ void FillPaneViewModel(ui::PaneViewModel& out, const Pane& pane, const PlacesCat
     if (out.is_home) out.can_go_up = false;
     out.is_file_system = !tab->current_path.empty() && !fs::IsVirtualPath(tab->current_path);
     out.cloud_status_column = out.is_file_system && IsUnderCloudFilesRoot(tab->current_path);
+    out.git_status_column = out.is_file_system && !tab->git_root.empty();
+    out.git_statuses = out.git_status_column ? tab->git_statuses : nullptr;
     out.can_create = out.is_file_system && !tab->net_readonly && !tab->listing_failed;
     out.curated_order = virtual_kind == L"starred" || virtual_kind == L"recent" || virtual_kind == L"changes";
     out.is_starred = virtual_kind == L"starred";
@@ -1851,7 +1875,8 @@ void FillPaneViewModel(ui::PaneViewModel& out, const Pane& pane, const PlacesCat
     out.selected_indices = tab->all_selected ? nullptr : &tab->selected;
     out.scroll_y = tab->scroll_y;
     out.scroll_x = tab->scroll_x;
-    out.view_mode = tab->view_mode;
+    out.flat_view = tab->FlatView();
+    out.view_mode = tab->EffectiveViewMode();
     out.view_mode_direct = tab->view_mode_direct;
     out.view_mode_revision = tab->view_mode_revision;
     out.view_generation = tab->view_generation;
@@ -1861,7 +1886,7 @@ void FillPaneViewModel(ui::PaneViewModel& out, const Pane& pane, const PlacesCat
     out.group_direction = tab->group_direction;
     out.details_column_dividers = tab->details_column_dividers;
     out.details_columns = tab->details_columns;
-    out.search_column_dividers = tab->search_column_dividers;
+    out.search_column_dividers = tab->FlatView() ? tab->flat_column_dividers : tab->search_column_dividers;
     FillColumnStripView(out.column_strip, *tab);
     out.focused = pane.focused;
     out.snapshot = tab->snapshot;
@@ -1897,7 +1922,7 @@ void FillPaneViewModel(ui::PaneViewModel& out, const Pane& pane, const PlacesCat
             out.filter_map = rows.grouped;
             out.source_to_view = rows.reverse;
             out.date_groups = rows.groups;
-            out.file_groups_collapsed = tab->file_groups_collapsed && rows.groups && !rows.groups->empty();
+            out.file_group_positions = tab->file_groups.Positions(rows.groups);
         } else {
             out.filter_map = rows.filtered;
             out.projection_identity_rows = pending && !rows.filtered;

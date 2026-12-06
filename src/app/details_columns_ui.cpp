@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "app_ui_schedule.h"
 #include "details_columns_ui.h"
 #include "app_internal.h"
 #include "../ui/details_column_labels.h"
@@ -10,10 +11,10 @@ void ShowDetailsColumnsMenu(AppState& s, POINT point, int pane_index) {
     if (!tab || !EnsureMenu(s)) return;
     ui::PaneViewModel vm;
     FillAppPaneViewModel(s, vm, *pane);
-    if (vm.is_search) return;
+    if (vm.HasPathColumn()) return;
     using K = model::DetailsColumnKind;
     auto prefs = tab->details_columns.configured ? tab->details_columns : model::DefaultDetailsColumns();
-    if (!vm.cloud_status_column && !prefs.show_cloud_on_local) std::erase(prefs.order, K::Cloud);
+    if (!vm.ShowStatusColumn() && !prefs.show_cloud_on_local) std::erase(prefs.order, K::Cloud);
     std::vector<ui::FluentMenuItem> items;
     for (size_t index = 2; index < model::kDetailsColumnCount; ++index) {
         const auto kind = static_cast<K>(index);
@@ -45,7 +46,7 @@ void ShowDetailsColumnsMenu(AppState& s, POINT point, int pane_index) {
         auto position = std::find(prefs.order.begin(), prefs.order.end(), kind);
         if (action % 10 == 1) {
             const bool show = position == prefs.order.end();
-            if (kind == K::Cloud) prefs.show_cloud_on_local = show && !vm.cloud_status_column;
+            if (kind == K::Cloud) prefs.show_cloud_on_local = show && !vm.ShowStatusColumn();
             if (show) prefs.order.push_back(kind);
             else prefs.order.erase(position);
         } else if (action % 10 == 2 && position != prefs.order.end() && position != prefs.order.begin() + 1)
@@ -55,6 +56,7 @@ void ShowDetailsColumnsMenu(AppState& s, POINT point, int pane_index) {
     }
     tab->details_columns = std::move(prefs);
     RememberFolderColumns(s, *tab);
+    PostMessageW(s.hwnd, WM_GIT_STATUS_CHANGED, 0, 0);
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
 }

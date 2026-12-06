@@ -11,6 +11,7 @@
 #include "../common/frame_profile.h"
 #include "cloud_status.h"
 #include "../fs/cloud_sync_probe.h"
+#include "../fs/device_path.h"
 #include "ui_renderer_internal.h"
 #include "item_reflow_rows.h"
 #include "../common/localization.h"
@@ -36,6 +37,21 @@
 #include <string_view>
 
 namespace pulse::ui {
+
+namespace {
+D2D1_COLOR_F GitStatusInk(wchar_t status, bool dark, D2D1_COLOR_F fallback) {
+    // VS Code's built-in Git decoration palette for light and dark themes.
+    switch (status) {
+    case L'M': return HexColor(dark ? 0xE2C08D : 0x895503);
+    case L'D': return HexColor(dark ? 0xC74E39 : 0xAD0707);
+    case L'U':
+    case L'R': return HexColor(dark ? 0x73C991 : 0x007100);
+    case L'A': return HexColor(dark ? 0x81B88B : 0x587C0C);
+    case L'!': return HexColor(dark ? 0xE4676B : 0xAD0707);
+    default: return fallback;
+    }
+}
+}
 
 float MainRenderer::ListRowHeightDip(const PaneViewModel& vm) const {
     if (DetailsShowsSnippet(vm)) return std::max(row_height_dip_, kDetailsSnippetMinRowDip);
@@ -344,19 +360,19 @@ D2D1_RECT_F MainRenderer::FilterEditRect(const D2D1_RECT_F& pane_bounds, float e
 
 MainRenderer::DetailsColumnLayout MainRenderer::DetailsColumns(
     const D2D1_RECT_F& pane_bounds, const PaneViewModel& vm) const {
-    auto columns = DetailsColumns(pane_bounds, vm.details_column_dividers, vm.is_search,
-                                  vm.search_column_dividers, vm.cloud_status_column);
-    if (!vm.is_search && vm.details_columns.configured && model::ValidDetailsColumns(vm.details_columns)) {
+    auto columns = DetailsColumns(pane_bounds, vm.details_column_dividers, vm.HasPathColumn(),
+                                  vm.search_column_dividers, vm.ShowStatusColumn());
+    if (!vm.HasPathColumn() && vm.details_columns.configured && model::ValidDetailsColumns(vm.details_columns)) {
         DetailsColumnLayout configured;
         configured.left = columns.left;
         configured.right = columns.right;
         configured.count = 1;
         configured.kinds[0] = ColumnKind::Name;
         const auto automatic = AutoColumnWidths();
-        const bool show_cloud = vm.cloud_status_column || vm.details_columns.show_cloud_on_local;
+        const bool show_status = vm.ShowStatusColumn() || vm.details_columns.show_cloud_on_local;
         float metadata = 0.0f;
         for (const auto kind : vm.details_columns.order) {
-            if (kind == ColumnKind::Name || (kind == ColumnKind::Cloud && !show_cloud)) continue;
+            if (kind == ColumnKind::Name || (kind == ColumnKind::Cloud && !show_status)) continue;
             float width = vm.details_columns.widths[static_cast<size_t>(kind)];
             if (width == 0.0f) {
                 switch (kind) {
@@ -388,7 +404,7 @@ MainRenderer::DetailsColumnLayout MainRenderer::DetailsColumns(
     }
     // Explicit divider positions remain a manual override. A drag starts by
     // capturing this measured layout, so the first movement does not jump.
-    const bool manual = vm.is_search
+    const bool manual = vm.HasPathColumn()
         ? std::any_of(vm.search_column_dividers.begin(), vm.search_column_dividers.end(), [](float v) { return v > 1.0f; })
         : std::any_of(vm.details_column_dividers.begin(), vm.details_column_dividers.end(), [](float v) { return v > 1.0f; });
     if (manual || !columns.Has(ColumnKind::Date) || !columns.Has(ColumnKind::Type) ||
@@ -439,7 +455,7 @@ float MainRenderer::ConfiguredColumnMinimumWidth(ColumnKind kind) const {
 void MainRenderer::ResizeConfiguredColumn(const D2D1_RECT_F& pane_bounds, PaneViewModel& vm,
                                           int divider_index, float cursor_x) const {
     const auto columns = DetailsColumns(pane_bounds, vm);
-    if (!vm.details_columns.configured || vm.is_search || divider_index < 0 ||
+    if (!vm.details_columns.configured || vm.HasPathColumn() || divider_index < 0 ||
         divider_index + 1 >= columns.count || scale_ <= 0.0f) return;
     const size_t left = static_cast<size_t>(divider_index);
     const size_t right = left + 1;
@@ -641,7 +657,7 @@ MainRenderer::DetailsColumnLayout MainRenderer::DetailsColumns(
 
 float MainRenderer::ListRowHeightDip(const PaneViewModel& vm, const D2D1_RECT_F& pane_bounds) const {
     const float base = ListRowHeightDip(vm);
-    if (vm.view_mode != ViewMode::Details || !vm.is_search || vm.content_results) return base;
+    if (vm.view_mode != ViewMode::Details || !vm.HasPathColumn() || vm.content_results) return base;
     return DetailsColumns(pane_bounds, vm).two_line ? std::max(base, kDetailsTwoLineMinRowDip) : base;
 }
 
@@ -769,20 +785,20 @@ bool MainRenderer::PointInItemName(const PaneViewModel& vm, const D2D1_RECT_F& f
     if (entry.name.empty()) return false;
     const auto display_name = DisplayRowName(vm, entry);
     const float extra_top = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
-    if (const auto* reflow = ItemReflowFor(vm, PaneListRect(pane_bounds, extra_top, vm.view_mode))) {
+    const auto list = PaneListRect(pane_bounds, extra_top, vm.view_mode);
+    if (const auto* reflow = ItemReflowFor(vm, list)) {
         if (reflow->HitTest(x, y) != source_index) return false;
     }
-    D2D1_RECT_F name = NameCellRect(
-        pane_bounds, view_index, vm.scroll_y, extra_top,
-        vm.view_mode, vm.scroll_x, vm.EntryCount(), vm.details_column_dividers,
-        vm.is_search, vm.search_column_dividers,
-        ListRowHeightDip(vm, PaneListRect(pane_bounds, extra_top, vm.view_mode)) * scale_,
-        vm.date_groups.get());
+    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
+    auto name = layout.NameRect(view_index);
     if (vm.view_mode == ViewMode::Details) {
         const auto actual = DetailsColumns(pane_bounds, vm);
         const auto defaults = DetailsColumns(pane_bounds, vm.details_column_dividers,
-                                            vm.is_search, vm.search_column_dividers);
-        name.right += actual.Width(ColumnKind::Name) - defaults.Width(ColumnKind::Name);
+                                            vm.HasPathColumn(), vm.search_column_dividers);
+        const float default_width = defaults.Width(ColumnKind::Name);
+        name.right = name.left + std::max(40.0f * scale_, default_width - 46.0f * scale_) +
+            actual.Width(ColumnKind::Name) - default_width;
+        name.bottom = std::min(name.bottom, layout.ClippedItemRect(view_index).bottom);
     }
     const bool icon_grid = vm.view_mode == ViewMode::ExtraLargeIcons ||
                            vm.view_mode == ViewMode::LargeIcons ||
@@ -870,19 +886,27 @@ void MainRenderer::DrawPane(const WindowViewModel& vm, const D2D1_RECT_F& rect, 
     const auto tab_index = static_cast<size_t>(vm.active_tab);
     const void* owner = tab_index < vm.tabs.size() ? vm.tabs[tab_index].identity : nullptr;
     const bool split = vm.pane_slots.size() > 1;
-    if (owner != pane_layout_owner_) {
-        pane_layout_surface_.Reset();
-        pane_layout_owner_ = owner;
-    }
+    const bool tab_changed = owner != pane_layout_owner_;
+    pane_layout_owner_ = owner;
 
-    // Retain the split drawing for collapse and an in-flight reversal.
-    if (owner && motion_enabled_ && !IsHighContrast() && vm.pane.rename_index < 0 &&
-        (split || pane_layout_surface_.HasCurrent())) {
+    // Retain both layouts so opening and collapsing start from the visible frame.
+    if (owner && motion_enabled_ && !IsHighContrast() && vm.pane.rename_index < 0) {
+        if (tab_changed) {
+            const bool layout_switch = pane_layout_surface_.HasCurrent() &&
+                (split || pane_layout_surface_.HasCurrent(L"split") || pane_layout_surface_.pending);
+            if (layout_switch) {
+                // The layout fade already carries the old titles and rows.
+                for (auto& surface : pane_title_surfaces_) surface.Reset();
+                for (auto& surface : pane_surfaces_) surface.Reset();
+            } else {
+                pane_layout_surface_.Reset();
+            }
+        }
         pane_layout_surface_.Paint(compositor_->Dc(), ContentRect(rect.right, rect.bottom),
             split ? L"split" : L"single", true, settings_switch_now_, true, 0.0f, 200.0f,
-            [&] { DrawPaneSlots(vm, rect, theme); });
+            [&] { DrawPaneSlots(vm, rect, theme); }, {}, false, SurfaceMotion::Fade,
+            reinterpret_cast<uintptr_t>(owner));
         surface_animating_ |= pane_layout_surface_.pending;
-        if (!split && !pane_layout_surface_.pending) pane_layout_surface_.Reset();
     } else {
         pane_layout_surface_.Reset();
         DrawPaneSlots(vm, rect, theme);
@@ -997,16 +1021,7 @@ void MainRenderer::DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewM
         }
         return;
     }
-    if (!pane.is_file_system) {
-        if (pane.is_recycle) {
-            fluent::EmptyStateSpec empty;
-            empty.bounds = bounds;
-            empty.glyph = L"\xE75C";
-            empty.title = pulse::l10n::Get(pulse::l10n::StringId::RecycleEmpty);
-            empty.message = pulse::l10n::Get(pulse::l10n::StringId::RecycleEmptyMessage);
-            painter_.DrawEmptyState(empty);
-            return;
-        }
+    if (!pane.is_file_system && !pane.is_recycle) {
         if (pane.is_starred || pane.is_recent) {
             const PaneEmptyLayout layout = MakePaneEmptyLayout(bounds, scale_, false);
             const float svg_opacity = theme.bg.r > 0.5f ? 0.68f : 1.0f;
@@ -1055,18 +1070,27 @@ void MainRenderer::DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewM
         return;
     }
 
-    const PaneEmptyLayout layout = MakePaneEmptyLayout(bounds, scale_, pane.can_create);
+    using I = pulse::l10n::StringId;
+    const PaneEmptyLayout layout = MakePaneEmptyLayout(bounds, scale_, pane.can_create && !pane.is_recycle);
     const float svgOpacity = theme.bg.r > 0.5f ? 0.68f : 1.0f;
-    if (!DrawEmptyStateSvg(layout.art, svgOpacity)) {
+    if (pane.is_recycle) {
+        if (IsHighContrast() || !painter_.DrawSvgResource(
+                IDR_RECYCLE_EMPTY_SVG, layout.art, nullptr, D2D1::SizeF(512, 360), svgOpacity)) {
+            const float icon = std::min(72.0f * scale_, layout.art.bottom - layout.art.top);
+            DrawIconText((layout.art.left + layout.art.right - icon) * 0.5f,
+                (layout.art.top + layout.art.bottom - icon) * 0.5f, icon, icon,
+                L"\xE75C", L"", IsHighContrast() ? theme.text : theme.text_secondary, 2.6f);
+        }
+    } else if (!DrawEmptyStateSvg(layout.art, svgOpacity)) {
         const float icon = std::min(72.0f * scale_, layout.art.bottom - layout.art.top);
         DrawFolderIcon((layout.art.left + layout.art.right - icon) * 0.5f,
                        (layout.art.top + layout.art.bottom - icon) * 0.5f, icon, theme);
     }
-    painter_.DrawText(pulse::l10n::Get(pulse::l10n::StringId::FolderEmpty), layout.title,
+    painter_.DrawText(pulse::l10n::Get(pane.is_recycle ? I::RecycleEmpty : I::FolderEmpty), layout.title,
                       compositor_->HeaderFormat(), theme.text,
                       fluent::HorizontalAlignment::Center);
     if (layout.show_message) {
-        painter_.DrawText(pulse::l10n::Get(pulse::l10n::StringId::FolderEmptyMessage), layout.message,
+        painter_.DrawText(pulse::l10n::Get(pane.is_recycle ? I::RecycleEmptyMessage : I::FolderEmptyMessage), layout.message,
                           compositor_->SmallFormat(), theme.text_secondary,
                           fluent::HorizontalAlignment::Center);
     }
@@ -1141,7 +1165,6 @@ void MainRenderer::DrawFileColumnHeader(const PaneViewModel& pane, const D2D1_RE
         fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         cx += cw;
     };
-    // The path column is display-only: never an active/clickable sort.
     for (int col = 0; col < columns.count; ++col) {
         const float cw = columns.widths[static_cast<size_t>(col)];
         switch (columns.kinds[static_cast<size_t>(col)]) {
@@ -1149,7 +1172,8 @@ void MainRenderer::DrawFileColumnHeader(const PaneViewModel& pane, const D2D1_RE
             drawCol(pulse::l10n::Get(pulse::l10n::StringId::ColumnName), SortColumn::Name, cw, false);
             break;
         case ColumnKind::Path:
-            drawCol(pulse::l10n::Get(pulse::l10n::StringId::ColumnPath), SortColumn::Path, cw, false);
+            drawCol(pulse::l10n::Get(pane.flat_view ? pulse::l10n::StringId::AdvSearchLocation
+                                                    : pulse::l10n::StringId::ColumnPath), SortColumn::Path, cw, false);
             break;
         case ColumnKind::Date:
             drawCol(pane.date_column_label.empty()
@@ -1166,13 +1190,19 @@ void MainRenderer::DrawFileColumnHeader(const PaneViewModel& pane, const D2D1_RE
         case ColumnKind::Cloud:
         case ColumnKind::Dimensions:
         case ColumnKind::Duration:
-        case ColumnKind::DateTaken:
+        case ColumnKind::DateTaken: {
+            const auto kind = columns.kinds[static_cast<size_t>(col)];
+            auto* format = compositor_->HeaderFormat();
+            const auto alignment = format->GetTextAlignment();
+            if (kind == ColumnKind::Cloud) format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             MakeBrush(dc, theme.text, brText_);
             DrawTextEndEllipsis(compositor_, theme.bg, dc, compositor_->DwriteFactory(),
-                compositor_->HeaderFormat(), brText_.get(), DetailsColumnLabel(columns.kinds[static_cast<size_t>(col)]),
+                format, brText_.get(), DetailsColumnLabel(kind),
                 cx + 8.0f * scale_, y, cw - 16.0f * scale_, column_header_height_);
+            if (kind == ColumnKind::Cloud) format->SetTextAlignment(alignment);
             cx += cw;
             break;
+        }
         }
     }
     MakeBrush(dc, theme.stroke_divider, brStrokeDivider_);
@@ -1207,7 +1237,8 @@ void MainRenderer::DrawSinglePane(const WindowViewModel& vm, const PaneViewModel
         pane_title_surfaces_[painting_pane_].Reset();
         auto& surface = pane_surfaces_[painting_pane_];
         surface.Paint(compositor_->Dc(), pane_rect, L"pulse:home", true,
-            settings_switch_now_, motion_enabled_ && !IsHighContrast(), 16 * scale_, 200, [&] {
+            settings_switch_now_, motion_enabled_ && !IsHighContrast(),
+            kFolderNavigationTravelDip * scale_, kFolderNavigationDurationMs, [&] {
                 DrawHome(vm, pane, pane_rect, pane_index, theme);
             }, {}, false, pane.navigation_motion, pane.navigation_owner, pane.navigation_revision);
         surface_animating_ |= surface.pending;
@@ -1427,9 +1458,9 @@ void MainRenderer::DrawSinglePane(const WindowViewModel& vm, const PaneViewModel
         }
         y += 36 * scale_;
     }
-    const auto transition_viewport = D2D1::RectF(x, y, x + w, bottom);
     auto& view_transition = view_mode_transitions_[painting_pane_];
-    const bool animate_view = motion_enabled_ && !IsHighContrast() && (pane.is_file_system || pane.is_query_search) &&
+    const bool animate_view = (!pane.file_group_positions || !pane.file_group_positions->animating) &&
+        motion_enabled_ && !IsHighContrast() && (pane.is_file_system || pane.is_query_search) &&
         (!pane.loading || pane.search_retaining_results) && !pane.is_recent && !pane.is_changes &&
         pane.rename_index < 0 && !pane.marquee_active && pane.EntryCount() > 0;
     if (ShowsColumnHeader(pane.view_mode)) {
@@ -1443,25 +1474,24 @@ void MainRenderer::DrawSinglePane(const WindowViewModel& vm, const PaneViewModel
     auto& surface = pane_surfaces_[painting_pane_];
     const float rows_top = y;
     const auto rows_viewport = D2D1::RectF(x, rows_top, x + w, bottom);
-    // Icon command lists replay after the row-recording clip has been popped.
-    // Keep that replay below the column labels, including during scrolling.
     dc->PushAxisAlignedClip(rows_viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     surface.Paint(dc, pane_rect, navigation_key, navigation_ready, settings_switch_now_,
-        motion_enabled_ && !IsHighContrast(), 16 * scale_, 200, [&] {
-            view_transition.Paint(dc, ViewModeTransitionIdentity(pane), pane.view_mode, transition_viewport,
+        motion_enabled_ && !IsHighContrast(), kFolderNavigationTravelDip * scale_, kFolderNavigationDurationMs, [&] {
+            view_transition.Render(dc, ViewModeTransitionIdentity(pane), pane.view_mode, rows_viewport,
                 D2D1::Point2F(pane.scroll_x, pane.scroll_y), pane.view_generation, settings_switch_now_,
-                animate_view, pane.view_mode_direct, [&] {
+                animate_view, pane.view_mode_direct, pane.view_mode_revision, [&] {
+                    return ViewModeFrameSignature(pane, theme, focused || !split, vm.hover_region, vm.hover_control_index);
+                }, [&] {
                     y = rows_top;
                     const float listH = bottom - y;
-                    dc->PushAxisAlignedClip(rows_viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     if (view_transition.Pending()) item_reflow_surfaces_[painting_pane_].Reset();
-                    DrawListItems(pane, x, y, w, listH, theme, vm.hover_region, vm.hover_control_index, focused || !split);
-                    if ((!pane.loading || pane.is_changes) && pane.EntryCount() == 0 && !pane.file_groups_collapsed &&
+                    const int hover_group = vm.hover_region == HitTestResult::FileGroupHeader && vm.hover_pane_index == pane_index
+                        ? vm.hover_control_index : -1;
+                    DrawListItems(pane, x, y, w, listH, theme, vm.hover_region, vm.hover_control_index, focused || !split, hover_group);
+                    if ((!pane.loading || pane.is_changes) && pane.EntryCount() == 0 && !pane.date_groups &&
                         !item_reflow_surfaces_[painting_pane_].Pending())
                         DrawPaneEmptyState(vm, pane, rows_viewport, pane_index, theme);
-                    dc->PopAxisAlignedClip();
-                }, pane.view_mode_revision, ViewModeFrameSignature(pane, theme, focused || !split,
-                    vm.hover_region, vm.hover_control_index), CanReuseViewModeFrame());
+                });
             RetainViewModeFrame(pane, view_transition);
             surface_animating_ |= view_transition.Pending();
     }, pane.is_file_system || pane.is_query_search ? L"items" :
@@ -1639,8 +1669,7 @@ D2D1_RECT_F MainRenderer::RenameFieldRect(const PaneViewModel& vm, const D2D1_RE
     if (!compositor_ || !compositor_->DwriteFactory() || source_index < 0) return {};
     const int view = vm.ViewIndex(source_index);
     if (view < 0) return {};
-    ViewLayout layout(vm.view_mode, list, vm.EntryCount(), vm.scroll_x, vm.scroll_y,
-                      scale_, ListRowHeightDip(vm, list), vm.date_groups.get());
+    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
     const D2D1_RECT_F nameRc = layout.NameRect(view);
     const float nameX = std::max(list.left, nameRc.left);
     const float textY = nameRc.top;
@@ -1650,7 +1679,9 @@ D2D1_RECT_F MainRenderer::RenameFieldRect(const PaneViewModel& vm, const D2D1_RE
         : nameRc.right;
     const float field_w = std::max(0.0f, std::min(list.right, nameColRight) - nameX);
     const float field_h = std::max(22.0f * scale_, std::min(textH, 30.0f * scale_));
-    return D2D1::RectF(nameX, textY, nameX + field_w, textY + field_h);
+    const float bottom = vm.file_group_positions && vm.file_group_positions->animating
+        ? std::min(textY + field_h, layout.ClippedItemRect(view).bottom) : textY + field_h;
+    return D2D1::RectF(nameX, textY, nameX + field_w, std::max(textY, bottom));
 }
 
 float MainRenderer::SelectionOpacity(const std::wstring& key, bool selected) {
@@ -1669,13 +1700,16 @@ D2D1_RECT_F MainRenderer::FileRowsRect(D2D1_RECT_F bounds, ViewMode mode) const 
 }
 
 ViewLayout MainRenderer::MakeFileLayout(const PaneViewModel& vm, const D2D1_RECT_F& rows,
-                                       float scroll_x, float scroll_y) const {
-    return ViewLayout(vm.view_mode, rows, vm.EntryCount(), scroll_x, scroll_y, scale_,
-        ListRowHeightDip(vm, rows), vm.date_groups.get());
+                                       float scroll_x, float scroll_y, bool paint_groups) const {
+    return ViewLayout(vm.view_mode, rows, paint_groups ? vm.GroupedEntryCount() : vm.EntryCount(),
+        scroll_x, scroll_y, scale_, ListRowHeightDip(vm, rows), vm.date_groups.get(),
+        vm.file_group_positions.get(), paint_groups);
 }
 
 void MainRenderer::DrawEmbeddedFileView(const PaneViewModel& vm, const D2D1_RECT_F& bounds,
-                                        const Theme& theme, bool focused, float scrollbar_hover) {
+                                        const Theme& theme, bool focused, float scrollbar_hover,
+                                        SurfaceTransition& navigation, const std::wstring& navigation_key,
+                                        bool animate, const std::function<void()>& draw_feedback) {
     surface_animating_ = false;
     std::erase_if(hover_tracks_, [&](const auto& entry) { return entry.second.frame != settings_switch_frame_; });
     ++settings_switch_frame_;
@@ -1691,7 +1725,12 @@ void MainRenderer::DrawEmbeddedFileView(const PaneViewModel& vm, const D2D1_RECT
     const auto rows = FileRowsRect(bounds, vm.view_mode);
     auto* dc = compositor_->Dc();
     dc->PushAxisAlignedClip(rows, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    DrawList(vm, rows.left, rows.top, rows.right - rows.left, rows.bottom - rows.top, theme, 0, -1, focused);
+    navigation.Paint(dc, bounds, navigation_key, !vm.loading, settings_switch_now_, animate,
+        kFolderNavigationTravelDip * scale_, kFolderNavigationDurationMs, [&] {
+            DrawList(vm, rows.left, rows.top, rows.right - rows.left, rows.bottom - rows.top, theme, 0, -1, focused);
+            draw_feedback();
+        }, {}, false, vm.navigation_motion, 0, 0, {vm.scroll_x, vm.scroll_y});
+    surface_animating_ |= navigation.pending;
     DrawScrollbar(vm, rows.left, rows.top, rows.right - rows.left, rows.bottom - rows.top, theme, scrollbar_hover);
     dc->PopAxisAlignedClip();
 }
@@ -1700,22 +1739,42 @@ void MainRenderer::DrawList(const PaneViewModel& vm, float x, float y, float w, 
                             const Theme& theme, int hover_region, int hover_control_index,
                             bool pane_focused) {
     auto& transition = view_mode_transitions_[painting_pane_];
-    const bool animate = motion_enabled_ && !IsHighContrast() && (vm.is_file_system || vm.is_query_search) &&
+    const bool animate = (!vm.file_group_positions || !vm.file_group_positions->animating) &&
+        motion_enabled_ && vm.picker_animation_enabled && !IsHighContrast() && (vm.is_file_system || vm.is_query_search) &&
         (!vm.loading || vm.search_retaining_results) && !vm.is_recent && !vm.is_changes &&
         vm.rename_index < 0 && !vm.marquee_active && vm.EntryCount() > 0;
-    transition.Paint(compositor_->Dc(), ViewModeTransitionIdentity(vm), vm.view_mode,
+    transition.Render(compositor_->Dc(), ViewModeTransitionIdentity(vm), vm.view_mode,
         D2D1::RectF(x, y, x + w, y + h), D2D1::Point2F(vm.scroll_x, vm.scroll_y),
-        vm.view_generation, settings_switch_now_, animate, vm.view_mode_direct, [&] {
+        vm.view_generation, settings_switch_now_, animate, vm.view_mode_direct, vm.view_mode_revision, [&] {
+            return ViewModeFrameSignature(vm, theme, pane_focused, hover_region, hover_control_index);
+        }, [&] {
             if (transition.Pending()) item_reflow_surfaces_[painting_pane_].Reset();
             DrawListItems(vm, x, y, w, h, theme, hover_region, hover_control_index, pane_focused);
-        }, vm.view_mode_revision, ViewModeFrameSignature(vm, theme, pane_focused, hover_region, hover_control_index), CanReuseViewModeFrame());
+        });
     RetainViewModeFrame(vm, transition);
     surface_animating_ |= transition.Pending();
 }
 
+namespace {
+class GroupRowLayer {
+public:
+    GroupRowLayer(ID2D1DeviceContext* dc, const ViewLayout& layout, int row, bool animating) {
+        if (!animating) return;
+        const float expansion = layout.GroupExpansion(layout.GroupForRow(row));
+        if (expansion >= 1.0f) return;
+        dc_ = dc;
+        dc_->PushLayer(D2D1::LayerParameters(layout.ClippedItemRect(row), nullptr,
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::Matrix3x2F::Identity(), expansion), nullptr);
+    }
+    ~GroupRowLayer() { if (dc_) dc_->PopLayer(); }
+private:
+    ID2D1DeviceContext* dc_ = nullptr;
+};
+}
+
 void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, float w, float h,
                                 const Theme& theme, int hover_region, int hover_control_index,
-                                bool pane_focused) {
+                                bool pane_focused, int hover_group) {
     painted_name_truncation_[painted_name_pane_].clear();
     profile::PaintProfileProbe paint_profile;
     profile::PaintProfileProbe list_profile;
@@ -1733,10 +1792,13 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         if (UsesThumbnails(vm.view_mode)) thumbnail_cache_.Warm();
         return;
     }
-    const size_t entryCount = vm.EntryCount();
+    const size_t entryCount = vm.GroupedEntryCount();
+    const size_t visibleCount = vm.EntryCount();
     const D2D1_RECT_F viewport = D2D1::RectF(x, y, x + w, y + h);
-    const auto layout = MakeFileLayout(vm, viewport, vm.scroll_x, vm.scroll_y);
-    const auto [startIdx, endIdx] = layout.VisibleRange();
+    const auto layout = MakeFileLayout(vm, viewport, vm.scroll_x, vm.scroll_y, true);
+    const auto [startIdx, endIdx] = vm.file_group_positions ? std::pair{-1, -1} : layout.VisibleRange();
+    const auto [first_group, end_group] = layout.VisibleGroups();
+    const bool group_motion = vm.file_group_positions && vm.file_group_positions->animating;
     list_profile.Mark(profile::PaintPhase::ListLayout);
     // One neighboring page supplies old positions for rows crossing the viewport
     // edge. Never retain or materialize an entire large directory for motion.
@@ -1748,17 +1810,21 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
             [](const DateGroup& group, int first) { return group.first < first; });
     };
     auto& view_transition = view_mode_transitions_[painting_pane_];
-    const bool animate_items = !vm.file_groups_collapsed && !view_transition.Pending() && motion_enabled_ && !IsHighContrast() && (vm.is_file_system || vm.is_query_search) &&
+    const bool animate_items = !group_motion && !view_transition.Pending() && motion_enabled_ &&
+        vm.picker_animation_enabled && !IsHighContrast() &&
+        (vm.embedded_picker || vm.is_file_system || vm.is_query_search || vm.is_recycle || fs::IsDevicePath(vm.path)) &&
         (!vm.loading || vm.search_retaining_results) && !vm.is_recent &&
         !vm.is_changes && vm.rename_index < 0 && !vm.marquee_active &&
         motion_last - motion_first < 512;
     const auto motion_context = ItemReflowContext(vm);
+    const auto scroll = D2D1::Point2F(vm.scroll_x, vm.scroll_y);
     auto& hover_layout = list_hover_layouts_[painting_pane_];
     const auto previous_viewport = hover_layout.viewport;
     const bool animate_row_hover = hover_layout.context == motion_context &&
+        hover_layout.scroll.x == scroll.x && hover_layout.scroll.y == scroll.y &&
         previous_viewport.left == viewport.left && previous_viewport.top == viewport.top &&
         previous_viewport.right == viewport.right && previous_viewport.bottom == viewport.bottom;
-    if (!animate_row_hover) hover_layout = {motion_context, viewport};
+    if (!animate_row_hover) hover_layout = {motion_context, viewport, scroll};
     const auto row_hover_opacity = [&](const std::wstring& key, bool hovered, float enter_ms, float exit_ms) {
         // Scrolling moves the rows under a stationary pointer; old highlights must not follow them.
         if (!animate_row_hover)
@@ -1766,12 +1832,24 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         return HoverOpacity(key, hovered, enter_ms, exit_ms);
     };
     const uint64_t revision = vm.content_results ? vm.content_results->Revision() : vm.view_generation;
+    const bool revision_changed = !reflow.SameRevision(vm.snapshot.get(), vm.filter_map.get(), visibleCount, revision);
+    const bool picker_projection = vm.embedded_picker && revision != 0 &&
+        revision == vm.picker_projection_revision && revision_changed;
+    const bool followed_viewport = vm.embedded_picker && (picker_projection || reflow.Pending()) &&
+        reflow.FollowViewport(motion_context, viewport);
+    const bool preserve_scroll = picker_projection || followed_viewport;
     std::vector<int> paint_rows;
     const int paint_first = animate_items ? motion_first : startIdx;
     const int paint_last = animate_items ? motion_last : endIdx;
     for (int i = paint_first; i >= 0 && i <= paint_last; ++i) paint_rows.push_back(i);
-    if (animate_items && reflow.Matches(motion_context, viewport)) {
-        if (!reflow.SameRevision(vm.snapshot.get(), vm.filter_map.get(), entryCount, revision))
+    if (vm.file_group_positions) {
+        for (size_t group = first_group; group < end_group; ++group) {
+            const auto [first, end] = layout.VisibleGroupRows(group);
+            for (int row = first; row < end; ++row) paint_rows.push_back(row);
+        }
+    }
+    if (animate_items && !vm.file_group_positions && reflow.Matches(motion_context, viewport, scroll, preserve_scroll)) {
+        if (revision_changed || followed_viewport)
             reflow.SetRetainedRows(FindRetainedReflowRows(vm, reflow, viewport));
         for (int row : reflow.RetainedRows()) {
             if (row >= 0 && static_cast<size_t>(row) < entryCount &&
@@ -1783,11 +1861,12 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
     if (animate_items) {
         motion_slots.reserve(paint_rows.size());
         for (int i : paint_rows) {
-            const int source = vm.SourceIndex(i);
+            const int source = vm.GroupedSourceIndex(i);
             if (source < 0) continue;
             if (vm.content_results && !vm.content_results->Ready(static_cast<size_t>(source))) continue;
             const auto& entry = MakeVisibleEntry(vm, static_cast<size_t>(source));
-            const auto key = entry.path + L"\n" + entry.name;
+            const auto& path = ItemReflowPath(vm, static_cast<size_t>(source), entry.path);
+            const auto key = path + L"\n" + entry.name;
             const auto bounds = layout.ItemRect(i);
             const auto previous = reflow.BackgroundVisual(key, bounds, 0).bounds;
             const auto visible = [&](D2D1_RECT_F rc) {
@@ -1802,7 +1881,9 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
             motion_slots.push_back({key, bounds, source, wrap_rows, stripe});
         }
         if (vm.view_mode == ViewMode::Details && vm.date_groups) {
-            for (auto it = first_group_at(motion_first); it != vm.date_groups->end() && it->first <= motion_last; ++it) {
+            const auto first = vm.file_group_positions ? vm.date_groups->begin() + first_group : first_group_at(motion_first);
+            const auto end = vm.file_group_positions ? vm.date_groups->begin() + end_group : first_group_at(motion_last + 1);
+            for (auto it = first; it != end; ++it) {
                 const auto& group = *it;
                 const auto header = layout.GroupHeaderRect(static_cast<size_t>(it - vm.date_groups->begin()));
                 const auto key = L"group:" + std::to_wstring(static_cast<int>(group.mode)) + L":" +
@@ -1812,12 +1893,13 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         }
     }
     list_profile.Mark(profile::PaintPhase::ListSlots);
-    reflow.Begin(motion_slots, motion_context, viewport, settings_switch_now_, animate_items);
-    reflow.SetRevision(vm.snapshot.get(), vm.filter_map.get(), entryCount, revision);
+    reflow.Begin(motion_slots, motion_context, viewport, settings_switch_now_, animate_items, scroll,
+        visibleCount, preserve_scroll);
+    reflow.SetRevision(vm.snapshot.get(), vm.filter_map.get(), visibleCount, revision);
     const uint64_t paint_revision = (icon_cache_.ContentRevision() * 1099511628211ull) ^
         thumbnail_cache_.ContentRevision() ^ (vm.tag_catalog ? vm.tag_catalog->TagRevision() : 0);
     reflow.SetPaintRevision(paint_revision);
-    if (reflow.Pending()) view_transition.SuppressCapture();
+    if (reflow.Pending()) view_transition.Reset();
     surface_animating_ |= reflow.Pending();
     list_profile.Mark(profile::PaintPhase::ListMotion);
     const DetailsColumnLayout detailsColumns = DetailsColumns(viewport, vm);
@@ -1844,23 +1926,26 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         };
         reflow.PaintRemovedBackgrounds(dc, paint_shade);
         for (int i : paint_rows) {
-            const int source = vm.SourceIndex(i);
+            const int source = vm.GroupedSourceIndex(i);
             if (source < 0 || (vm.content_results && !vm.content_results->Ready(static_cast<size_t>(source)))) continue;
             const auto cell = layout.ItemRect(i);
             const auto& entry = MakeVisibleEntry(vm, static_cast<size_t>(source));
-            const auto key = entry.path + L"\n" + entry.name;
+            const auto& path = ItemReflowPath(vm, static_cast<size_t>(source), entry.path);
+            const auto key = path + L"\n" + entry.name;
             if (animate_items && !reflow.ShouldPaint(key, cell)) continue;
             if (!animate_items && (cell.bottom < y || cell.top > y + h)) continue;
             const auto row_key = std::to_wstring(painting_pane_) + L":" + vm.path + L":" +
-                entry.path + L":" + entry.name + L":" + std::to_wstring(source);
+                path + L":" + entry.name + L":" + std::to_wstring(source);
             const float selection = SelectionOpacity(row_key, vm.IsRowSelected(source));
+            const GroupRowLayer group_clip(dc, layout, i, group_motion);
             reflow.PaintBackground(dc, key, cell, layout.IsStripedRow(i) ? 1.0f : 0.0f,
                 [&](D2D1_RECT_F visual, float presence) {
                     paint_shade(visual, presence * (1 - selection));
                 });
         }
     }
-    if (entryCount == 0 && !vm.file_groups_collapsed) return;
+    reflow.PaintRemovedRows(dc, layout.Metrics().column_major || iconGrid);
+    if (entryCount == 0 && !vm.date_groups) return;
 
     if (detailsView && vm.date_groups) {
         const l10n::StringId bucket_labels[] = {
@@ -1869,24 +1954,35 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
             l10n::StringId::DateEarlierThisMonth, l10n::StringId::DateOlder};
         // A header exiting from an earlier position may still be visible during reflow.
         const bool moving_headers = reflow.Pending();
-        const float group_height = kDateGroupHeaderDip * scale_;
-        const auto collapsed_group_at = [&](float offset) {
-            const size_t index = static_cast<size_t>(std::max(0.0f, offset) / group_height);
-            return vm.date_groups->begin() + std::min(index, vm.date_groups->size());
-        };
-        const auto first_group = vm.file_groups_collapsed ? collapsed_group_at(vm.scroll_y) :
-            moving_headers ? vm.date_groups->begin() : first_group_at(startIdx);
-        const auto last_group = vm.file_groups_collapsed ? collapsed_group_at(vm.scroll_y + h + group_height) :
-            moving_headers ? vm.date_groups->end() : first_group_at(endIdx + 1);
-        for (auto it = first_group; it != last_group; ++it) {
-            const auto& group = *it;
-            const auto header_bounds = layout.GroupHeaderRect(static_cast<size_t>(it - vm.date_groups->begin()));
+        const size_t first = moving_headers ? 0 : first_group;
+        const size_t end = moving_headers ? vm.date_groups->size() : end_group;
+        for (size_t index = first; index < end; ++index) {
+            const auto& group = (*vm.date_groups)[index];
+            const auto header_bounds = layout.GroupHeaderRect(index);
             const float top = header_bounds.top;
             if (!moving_headers && (header_bounds.bottom < y || top > y + h)) continue;
             const auto key = L"group:" + std::to_wstring(static_cast<int>(group.mode)) + L":" +
                 std::to_wstring(group.bucket) + L":" + group.label;
             if (moving_headers && !reflow.ShouldPaint(key, header_bounds)) continue;
             reflow.Paint(dc, key, header_bounds, [&] {
+            const bool hovered = hover_group >= 0 && static_cast<size_t>(hover_group) == index;
+            const bool high_contrast_hover = hovered && IsHighContrast();
+            const auto ink = high_contrast_hover ? theme.text_selected : theme.text;
+            const auto hover_key = std::to_wstring(painting_pane_) + L":file-" + key;
+            const float hover = HoverOpacity(hover_key, hovered);
+            if (hover > 0.0f)
+                painter_.FillRoundedRect(header_bounds, theme.radius_control * scale_,
+                    WithAlpha(theme.fill_hover, theme.fill_hover.a * hover));
+            const float middle = (header_bounds.top + header_bounds.bottom) * 0.5f;
+            const auto icon = D2D1::RectF(header_bounds.left + 4.0f * scale_, middle - 8.0f * scale_,
+                header_bounds.left + 20.0f * scale_, middle + 8.0f * scale_);
+            D2D1_MATRIX_3X2_F transform;
+            dc->GetTransform(&transform);
+            dc->SetTransform(D2D1::Matrix3x2F::Rotation(90.0f * layout.GroupExpansion(index),
+                D2D1::Point2F((icon.left + icon.right) * 0.5f, middle)) * transform);
+            DrawIconText(icon.left, icon.top, icon.right - icon.left, icon.bottom - icon.top,
+                kIconChevronRight, L"", high_contrast_hover ? ink : theme.text_secondary, 1.0f);
+            dc->SetTransform(transform);
             wchar_t count[48]{};
             swprintf_s(count, l10n::Get(group.count == 1
                 ? l10n::StringId::DateGroupOneFormat
@@ -1895,16 +1991,16 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
                 ? bucket_labels[std::min<size_t>(group.bucket, 5)]
                 : group.bucket == 0 ? l10n::StringId::TypeFolder : l10n::StringId::TypeFile;
             const std::wstring title = (group.label.empty() ? l10n::Get(label_id) : group.label) + L"  " + count;
-            const D2D1_RECT_F text = D2D1::RectF(header_bounds.left + 8.0f * scale_,
-                top + 6.0f * scale_, header_bounds.right - 8.0f * scale_, header_bounds.bottom - 4.0f * scale_);
-            MakeBrush(dc, theme.text, brText_);
+            const D2D1_RECT_F text = D2D1::RectF(header_bounds.left + 26.0f * scale_,
+                top + 5.0f * scale_, header_bounds.right - 8.0f * scale_, header_bounds.bottom - 5.0f * scale_);
+            MakeBrush(dc, ink, brText_);
             DrawTextEndEllipsis(compositor_, theme.bg, dc, compositor_->DwriteFactory(), compositor_->TextFormat(), brText_.get(),
                 title, text.left, text.top, std::max(0.0f, text.right - text.left), text.bottom - text.top);
             const float title_width = MeasureTextWidth(compositor_->DwriteFactory(),
                 compositor_->TextFormat(), title);
-            MakeBrush(dc, theme.stroke_divider, brStrokeDivider_);
+            MakeBrush(dc, high_contrast_hover ? ink : theme.stroke_divider, brStrokeDivider_);
             FillRect(dc, brStrokeDivider_.get(), text.left + title_width + 12.0f * scale_,
-                top + 21.0f * scale_, std::max(0.0f, text.right - text.left - title_width - 12.0f * scale_), scale_);
+                middle - scale_ * 0.5f, std::max(0.0f, text.right - text.left - title_width - 12.0f * scale_), scale_);
             });
         }
     }
@@ -1912,7 +2008,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
     uint32_t prefetch_pixels = 0;
     for (int i : paint_rows) {
         const D2D1_RECT_F cell = layout.ItemRect(i);
-        const int src = vm.SourceIndex(i);
+        const int src = vm.GroupedSourceIndex(i);
         if (src < 0) continue;
         if(vm.content_results && !vm.content_results->Ready(static_cast<size_t>(src))) {
             vm.content_results->Prefetch(static_cast<size_t>(src));
@@ -1923,9 +2019,10 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
             continue;
         }
         const ListEntryView& e = MakeVisibleEntry(vm, static_cast<size_t>(src));
-        const auto motion_key = e.path + L"\n" + e.name;
+        const auto& path = ItemReflowPath(vm, static_cast<size_t>(src), e.path);
+        const auto motion_key = path + L"\n" + e.name;
         const auto row_key = std::to_wstring(painting_pane_) + L":" + vm.path + L":" +
-            e.path + L":" + e.name + L":" + std::to_wstring(src);
+            path + L":" + e.name + L":" + std::to_wstring(src);
         const auto fading = [&](const std::wstring& key) {
             const auto track = hover_tracks_.find(key);
             return track != hover_tracks_.end() && track->second.animation.value > 0;
@@ -1935,6 +2032,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         if (animate_items && !reflow.ShouldPaint(motion_key, cell)) continue;
         if (!animate_items && (cell.right < x || cell.left > x + w ||
             cell.bottom < y || cell.top > y + h)) continue;
+        const GroupRowLayer group_clip(dc, layout, i, group_motion);
         if (reflow.Pending() && UsesThumbnails(vm.view_mode) && !e.record_only) {
             const auto icon = layout.IconRect(i);
             long pixels = std::lround(std::min(std::round(icon.right - icon.left),
@@ -2048,26 +2146,25 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         iconRect.top = std::round(iconRect.top);
         iconRect.right = iconRect.left + snappedIconW;
         iconRect.bottom = iconRect.top + snappedIconH;
-        const float iconX = iconRect.left;
-        const float iconY = iconRect.top;
         const float renderedIconSize = std::min(snappedIconW, snappedIconH);
         long requestedPixels = std::lround(renderedIconSize);
         if (vm.view_mode == ViewMode::ExtraLargeIcons || vm.view_mode == ViewMode::LargeIcons)
             requestedPixels = std::max(256l, requestedPixels);
         else if (vm.view_mode == ViewMode::MediumIcons)
             requestedPixels = std::max(128l, requestedPixels);
-        view_transition.Icon(dc, motion_key, iconRect, src, [&] {
-        if (ghosted) dc->PushLayer(D2D1::LayerParameters(iconRect, nullptr,
-            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.55f), nullptr);
-        if (UsesThumbnails(vm.view_mode))
-            prefetch_pixels = static_cast<uint32_t>(std::clamp(requestedPixels, 32l, 512l));
-        const bool drewThumbnail = !e.record_only && UsesThumbnails(vm.view_mode) &&
-            thumbnail_cache_.Draw(dc, iconRect, e.path, e.attrs,
-                static_cast<uint32_t>(std::clamp(requestedPixels, 32l, 512l)),
-                vm.view_generation, e.modified_value, e.size_value)
-                == PreviewDrawResult::Bitmap;
-        if (!drewThumbnail) DrawEntryIcon(e, iconX, iconY, renderedIconSize, row_theme);
-        if (ghosted) dc->PopLayer();
+        view_transition.DrawIcon(dc, src, iconRect, [&](const D2D1_RECT_F& painted_icon) {
+            if (ghosted) dc->PushLayer(D2D1::LayerParameters(painted_icon, nullptr,
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.55f), nullptr);
+            if (UsesThumbnails(vm.view_mode))
+                prefetch_pixels = static_cast<uint32_t>(std::clamp(requestedPixels, 32l, 512l));
+            const bool drewThumbnail = !e.record_only && UsesThumbnails(vm.view_mode) &&
+                thumbnail_cache_.Draw(dc, painted_icon, e.path, e.attrs,
+                    static_cast<uint32_t>(std::clamp(requestedPixels, 32l, 512l)),
+                    vm.view_generation, e.modified_value, e.size_value)
+                    == PreviewDrawResult::Bitmap;
+            if (!drewThumbnail) DrawEntryIcon(e, painted_icon.left, painted_icon.top,
+                std::min(painted_icon.right - painted_icon.left, painted_icon.bottom - painted_icon.top), row_theme);
+            if (ghosted) dc->PopLayer();
         });
 
         float nameX = nameRc.left;
@@ -2184,7 +2281,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
                     trail.name_x, nameLine.snippet_y, trail.line_w, nameLine.snippet_h);
             } else if (rowPathLine) {
                 const float lineW = std::max(0.0f, nameColRight - trail.name_x);
-                const auto [head, last] = MiddleEllipsisPath(FolderOf(e.path), lineW,
+                const auto [head, last] = MiddleEllipsisPath(DetailsRowLocation(vm, e), lineW,
                     [&](const std::wstring& s) { return CellTextWidth(s, true); });
                 MakeBrush(dc, row_theme.text_secondary, brTextSecondary_);
                 DrawTextRect(dc, compositor_->SmallFormat(), brTextSecondary_.get(),
@@ -2236,9 +2333,16 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
                 const float avail = std::max(0.0f, colW - textInset * 2.0f);
                 if (avail <= 1.0f) continue;
                 switch (detailsColumns.kinds[static_cast<size_t>(col)]) {
+                case ColumnKind::Cloud:
+                    if (const auto status = vm.GitStatusForRow(e)) {
+                        const auto ink = IsHighContrast() ? row_theme.text : GitStatusInk(status, theme.bg.r < 0.5f, secondary);
+                        MakeBrush(dc, ink, brTextSecondary_);
+                        draw_detail_text(std::wstring_view(&status, 1), left, avail, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        MakeBrush(dc, secondary, brTextSecondary_);
+                    }
+                    break;
                 case ColumnKind::Path: {
-                    // Keep the drive and the nearest folders; elide the middle.
-                    const auto [head, last] = MiddleEllipsisPath(FolderOf(e.path), avail,
+                    const auto [head, last] = MiddleEllipsisPath(DetailsRowLocation(vm, e), avail,
                         [&](const std::wstring& s) { return CellTextWidth(s); });
                     if (last.empty()) {
                         draw_detail_text(fit(head, avail), left, avail, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -2431,7 +2535,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
             if (trail.show_more)
                 draw_action(trail.more, L":more-hot", moreHot, more_opacity, false, L"\xE712", L"...", row_theme.text_secondary, 0.72f);
         }
-        }, cache_row);
+        }, cache_row, vm.IsRowSelected(src));
     }
     if (AnimationPixelCacheEnabled()) reflow.FinishFrame(dc);
 
@@ -2512,7 +2616,7 @@ bool MainRenderer::PaneScrollbarGeometry(const PaneViewModel& vm, const D2D1_REC
     const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
     const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
     const auto list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    ViewLayout layout(vm.view_mode, list, vm.EntryCount(), vm.scroll_x, vm.scroll_y, scale_, ListRowHeightDip(vm, list), vm.date_groups.get());
+    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
     max_scroll = layout.MaxScrollY();
     const auto metrics = ComputeScrollbar(list.bottom - list.top, layout.ContentHeight(),
                                            vm.scroll_y, layout.Metrics().cell_height);
@@ -2528,7 +2632,7 @@ float MainRenderer::MaxScrollForPane(const PaneViewModel& vm, const D2D1_RECT_F&
     const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
     const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
     D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    ViewLayout layout(vm.view_mode, list, vm.EntryCount(), vm.scroll_x, vm.scroll_y, scale_, ListRowHeightDip(vm, list), vm.date_groups.get());
+    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
     return layout.MaxScrollY();
 }
 
@@ -2538,7 +2642,7 @@ float MainRenderer::MaxScrollXForPane(const PaneViewModel& vm,
     const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
     const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
     D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    ViewLayout layout(vm.view_mode, list, vm.EntryCount(), vm.scroll_x, vm.scroll_y, scale_, ListRowHeightDip(vm, list), vm.date_groups.get());
+    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
     return layout.MaxScrollX();
 }
 
@@ -2548,8 +2652,8 @@ D2D1_RECT_F MainRenderer::ItemRectInPane(const PaneViewModel& vm,
     const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
     const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
     D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    ViewLayout layout(vm.view_mode, list, vm.EntryCount(), vm.scroll_x, vm.scroll_y, scale_, ListRowHeightDip(vm, list), vm.date_groups.get());
-    return layout.ItemRect(view_index);
+    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
+    return layout.ClippedItemRect(view_index);
 }
 
 int MainRenderer::MoveViewIndex(const PaneViewModel& vm, const D2D1_RECT_F& full_bounds,
@@ -2557,7 +2661,7 @@ int MainRenderer::MoveViewIndex(const PaneViewModel& vm, const D2D1_RECT_F& full
     const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
     const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
     D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    ViewLayout layout(vm.view_mode, list, vm.EntryCount(), vm.scroll_x, vm.scroll_y, scale_, ListRowHeightDip(vm, list), vm.date_groups.get());
+    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
     return layout.MoveIndex(current, dx, dy);
 }
 
@@ -2565,7 +2669,7 @@ int MainRenderer::PageDelta(const PaneViewModel& vm, const D2D1_RECT_F& full_bou
     const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
     const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
     D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    ViewLayout layout(vm.view_mode, list, vm.EntryCount(), vm.scroll_x, vm.scroll_y, scale_, ListRowHeightDip(vm, list), vm.date_groups.get());
+    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
     return layout.PageDelta();
 }
 
@@ -2574,24 +2678,26 @@ std::pair<int, int> MainRenderer::VisibleRangeInPane(
     const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
     const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
     D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    ViewLayout layout(vm.view_mode, list, vm.EntryCount(), vm.scroll_x, vm.scroll_y, scale_, ListRowHeightDip(vm, list), vm.date_groups.get());
+    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
     return layout.VisibleRange();
 }
 
 std::wstring MainRenderer::ItemReflowContext(const PaneViewModel& vm) {
+    if (vm.embedded_picker)
+        return vm.path + L"\n" + std::to_wstring(static_cast<int>(vm.view_mode));
     return (vm.is_query_search ? std::wstring(L"pulse:search") : vm.path) + L"\n" +
         std::to_wstring(static_cast<int>(vm.view_mode)) + L":" +
         std::to_wstring(static_cast<int>(vm.sort_column)) + L":" +
         std::to_wstring(static_cast<int>(vm.sort_direction)) + L":" +
         std::to_wstring(static_cast<int>(vm.group_mode)) + L":" +
-        std::to_wstring(static_cast<int>(vm.group_direction)) + L":" +
-        std::to_wstring(vm.scroll_x) + L":" + std::to_wstring(vm.scroll_y);
+        std::to_wstring(static_cast<int>(vm.group_direction));
 }
 
 const ItemReflowSurface* MainRenderer::ItemReflowFor(const PaneViewModel& vm, D2D1_RECT_F viewport) const {
+    if (vm.file_group_positions && vm.file_group_positions->animating) return nullptr;
     const auto context = ItemReflowContext(vm);
     for (const auto& surface : item_reflow_surfaces_)
-        if (surface.Pending() && surface.Matches(context, viewport) &&
+        if (surface.Pending() && surface.Matches(context, viewport, {vm.scroll_x, vm.scroll_y}) &&
             surface.SameRevision(vm.snapshot.get(), vm.filter_map.get(), vm.EntryCount(),
                 vm.content_results ? vm.content_results->Revision() : vm.view_generation))
             return &surface;
@@ -2612,6 +2718,8 @@ std::wstring MainRenderer::ViewModeTransitionIdentity(const PaneViewModel& vm) c
 
 uint64_t MainRenderer::ViewModeFrameSignature(const PaneViewModel& vm, const Theme& theme, bool focused,
                                              int hover_region, int hover_control_index) const {
+    if (std::any_of(hover_tracks_.begin(), hover_tracks_.end(),
+            [](const auto& item) { return item.second.animation.Pending(); })) return 0;
     uint64_t value = 1469598103934665603ull;
     const auto mix = [&](uint64_t part) { value = (value ^ part) * 1099511628211ull; };
     mix(vm.selection_revision); mix(vm.view_generation); mix(static_cast<uint64_t>(vm.view_mode));
@@ -2627,11 +2735,6 @@ uint64_t MainRenderer::ViewModeFrameSignature(const PaneViewModel& vm, const The
         mix(std::hash<float>{}(color.b)); mix(std::hash<float>{}(color.a));
     }
     return value ? value : 1;
-}
-
-bool MainRenderer::CanReuseViewModeFrame() const {
-    return std::none_of(hover_tracks_.begin(), hover_tracks_.end(),
-        [](const auto& item) { return item.second.animation.Pending(); });
 }
 
 void MainRenderer::RetainViewModeFrame(const PaneViewModel& vm, const ViewModeTransition& transition) {
@@ -2651,19 +2754,6 @@ void MainRenderer::RetainViewModeFrame(const PaneViewModel& vm, const ViewModeTr
     });
 }
 
-const ViewModeTransition* MainRenderer::ViewModeTransitionFor(const PaneViewModel& vm, D2D1_RECT_F viewport) const {
-    const auto identity = ViewModeTransitionIdentity(vm);
-    for (const auto& transition : view_mode_transitions_) {
-        const auto scroll = D2D1::Point2F(vm.scroll_x, vm.scroll_y);
-        auto with_header = viewport;
-        if (ShowsColumnHeader(vm.view_mode)) with_header.top -= column_header_height_;
-        if (transition.Matches(identity, vm.view_mode, viewport, scroll, vm.view_generation) ||
-            transition.Matches(identity, vm.view_mode, with_header, scroll, vm.view_generation))
-            return &transition;
-    }
-    return nullptr;
-}
-
 int MainRenderer::ItemFromPointInPane(const PaneViewModel& vm,
                                       const D2D1_RECT_F& full_bounds,
                                       float x, float y) const {
@@ -2675,17 +2765,21 @@ int MainRenderer::ItemFromPointInPane(const PaneViewModel& vm,
 
 int MainRenderer::FileItemFromPoint(const PaneViewModel& vm, const ViewLayout& layout,
                                      const D2D1_RECT_F& list, float x, float y) const {
-    if (const auto* transition = ViewModeTransitionFor(vm, list)) {
-        const int source = transition->HitTest(x, y);
-        if (source >= 0) return vm.ViewIndex(source) >= 0 ? source : -1;
-    }
     if (const auto* reflow = ItemReflowFor(vm, list)) {
         const int source = reflow->HitTest(x, y);
+        if (vm.embedded_picker) return vm.ViewIndex(source) >= 0 ? source : -1;
         return source >= 0 && vm.SourceIndex(layout.HitTest(x, y)) == source ? source : -1;
     }
     int idx = layout.HitTest(x, y);
     if (idx < 0) return -1;
     return vm.SourceIndex(idx);
+}
+
+D2D1_RECT_F MainRenderer::EmbeddedFileItemRect(const PaneViewModel& vm, const ViewLayout& layout,
+                                              const D2D1_RECT_F& rows, int row) const {
+    const auto bounds = layout.ItemRect(row);
+    if (const auto* reflow = ItemReflowFor(vm, rows)) return reflow->ItemRect(vm.SourceIndex(row), bounds);
+    return bounds;
 }
 
 } // namespace pulse::ui

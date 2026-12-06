@@ -791,6 +791,41 @@ struct ShellIconCacheTestAccess {
               "ordinary small Shell icon preserves its original padding");
         check(256, RECT{}, 256, false,
               "empty icon does not produce invalid crop");
+        {
+            ShellIconCache fit_cache;
+            fit_cache.SetDeviceContext(context.get());
+            fit_cache.worker_ = std::make_shared<ShellIconCache::WorkerState>();
+            const auto list_id = static_cast<uint32_t>(fit_cache.ImageListId(32));
+            ipc::ShellIconPixels wide{list_id, 16, 8, 64, std::vector<uint8_t>(16 * 8 * 4, 255)};
+            fit_cache.worker_->generic_index[L"<dir>"] = 1;
+            fit_cache.worker_->pixels[1] = std::make_shared<const std::vector<ipc::ShellIconPixels>>(
+                std::vector<ipc::ShellIconPixels>{std::move(wide)});
+            ComPtr<ID2D1Bitmap1> target, readable;
+            const auto format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+            bool fits = SUCCEEDED(context->CreateBitmap(D2D1::SizeU(32, 32), nullptr, 0,
+                D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, format), &target)) &&
+                SUCCEEDED(context->CreateBitmap(D2D1::SizeU(32, 32), nullptr, 0,
+                    D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, format), &readable));
+            if (fits) {
+                context->SetTarget(target.get());
+                context->BeginDraw();
+                context->Clear(D2D1::ColorF(0, 0.0f));
+                fits = fit_cache.Draw(context.get(), D2D1::RectF(0, 0, 32, 32), L"", L"", true, FILE_ATTRIBUTE_DIRECTORY);
+                fits = SUCCEEDED(context->EndDraw()) && fits;
+                context->SetTarget(nullptr);
+                D2D1_MAPPED_RECT mapped{};
+                fits = fits && SUCCEEDED(readable->CopyFromBitmap(nullptr, target.get(), nullptr)) &&
+                    SUCCEEDED(readable->Map(D2D1_MAP_OPTIONS_READ, &mapped));
+                if (fits) {
+                    const auto alpha = [&](unsigned x, unsigned y) { return mapped.bits[y * mapped.pitch + x * 4 + 3]; };
+                    fits = alpha(1, 16) == 255 && alpha(30, 16) == 255 && alpha(16, 9) == 255 &&
+                        alpha(16, 22) == 255 && alpha(16, 6) == 0 && alpha(16, 25) == 0;
+                    readable->Unmap();
+                }
+            }
+            std::printf("[%s] rectangular Shell artwork renders centered without vertical stretching\n", fits ? "PASS" : "FAIL");
+            ok &= fits;
+        }
         if (native_archives) {
             CreateDirectoryW(L"bench_data\\shell_icon_fixture", nullptr);
             for (const wchar_t* extension : {L"zip", L"7z"}) {

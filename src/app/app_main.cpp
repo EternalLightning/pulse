@@ -236,6 +236,8 @@ bool Render(AppState& s, bool schedule_frame) {
     if (s.showFps) UpdateProcessMetrics(s);
     PrepareViewState(s);
     ui::WindowViewModel vm = BuildVm(s);
+    s.renderer.TickDetailsSections(vm, animation_now, static_cast<float>(s.compositor.Width()),
+        s.renderer.MotionEnabled() && !hc);
     const bool surface_scroll_animating = TickAppSurfaceScroll(s, vm, ui::AnimationTimeMs());
     const bool column_scroll_animating = TickColumnStripScroll(s, vm, ui::AnimationTimeMs());
     s.renderer.TickSurfaceScroll(ui::AnimationTimeMs());
@@ -315,7 +317,7 @@ bool Render(AppState& s, bool schedule_frame) {
         s.lastFps = 0;
     }
     s.ui_schedule.animation_active = tray_animating || pane_animating || visual_animating || terminal_animating ||
-        s.sidebarProjectAnimation.Pending() ||
+        s.sidebarProjectAnimation.Pending() || s.sidebarStarredAnimation.Pending() ||
         s.stagingTrayAnimation.Pending() ||
         address_animating || s.scrollAnimating || surface_scroll_animating || column_scroll_animating ||
         s.renderer.SurfaceScrollAnimating() || s.renderer.TabIndicatorAnimating() || s.renderer.TabCloseAnimating() ||
@@ -326,6 +328,7 @@ bool Render(AppState& s, bool schedule_frame) {
 }
 
 static void RestoreWindowPreferences(AppState& state, const app::WindowSessionSnapshot& session) {
+    state.core.local_window_placement = {session.window_rect, session.maximized};
     state.darkMode = session.dark;
     state.sidebarCollapsedMask = static_cast<uint32_t>(session.sidebar_collapsed);
     state.sidebarHiddenMask = static_cast<uint32_t>(session.sidebar_hidden);
@@ -344,11 +347,10 @@ static void RestoreWindowPreferences(AppState& state, const app::WindowSessionSn
 
 static app::WindowSessionSnapshot CaptureWindowPreferences(AppState& s, HWND hwnd) {
     app::WindowSessionSnapshot snap;
-    WINDOWPLACEMENT wp{ sizeof(wp) };
-    if (GetWindowPlacement(hwnd, &wp)) {
-        snap.window_rect = wp.rcNormalPosition;
-        snap.maximized = IsZoomed(hwnd) || app::WindowPlacementRestoresMaximized(wp);
-    }
+    auto& placement = s.core.local_window_placement;
+    placement.Remember(hwnd, !s.resized_off_console && app::IsLocalDesktopSession());
+    snap.window_rect = placement.rect;
+    snap.maximized = placement.maximized;
     snap.dark = s.darkMode;
     snap.sidebar_collapsed = static_cast<int>(s.sidebarCollapsedMask);
     snap.sidebar_hidden = static_cast<int>(s.sidebarHiddenMask);
@@ -431,6 +433,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         s = reinterpret_cast<AppState*>(cs->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(s));
         s->hwnd = hwnd;
+        s->resized_off_console = !app::IsLocalDesktopSession();
         if (!s->core.instance) s->core.instance = cs->hInstance;
         s->core.windows.Add(hwnd, s);
         if (!s->core.global_ui_owner) s->core.global_ui_owner = hwnd;
@@ -474,7 +477,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         s->renderer.SetCompositor(&s->compositor);
         s->renderer.SetScale(s->scale);
         s->renderer.SetIconNotifyWindow(hwnd);
-        s->folderSizes.SetChangeNotify(hwnd, WM_UI_KICK);
+        s->folderSizes.SetChangeNotify(hwnd, WM_FOLDER_SIZES_CHANGED);
         s->ui_schedule.NoteActivity(GetTickCount64());
 
         s->window_tabs.EnsureDefault();
@@ -484,7 +487,10 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         s->window_tabs.before_close = [s](app::LayoutTab& layout) {
             StopEmbeddedTerminal(layout);
             for (const auto& pane : layout.panes) {
-                if (pane) TeardownTabSearch(*s, pane->view);
+                if (!pane) continue;
+                const auto& tab = pane->view;
+                if (tab.FlatView()) s->worker.Cancel(tab.flat_view_root, tab.pending_generation);
+                TeardownTabSearch(*s, pane->view);
             }
         };
         BindCurrentLayout(*s);
@@ -939,6 +945,10 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_EXITSIZEMOVE:
         if (s) {
+            if (app::IsLocalDesktopSession()) {
+                s->resized_off_console = false;
+                s->core.local_window_placement.Remember(hwnd, true);
+            }
             s->ui_schedule.frame_wait_suspended = false;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -1132,7 +1142,10 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     case WM_SHOWWINDOW:
-        if (s && !wParam) s->renderer.ReleaseHiddenWindowResources();
+        if (s) {
+            if (!wParam) s->renderer.ReleaseHiddenWindowResources();
+            PostMessageW(hwnd, WM_MAIN_VISIBILITY_CHANGED, 0, 0);
+        }
         // Sent before the window becomes visible; restore full rate right away.
         if (s && wParam && !IsIconic(hwnd)) SyncUiScheduling(*s);
         break;
@@ -1189,8 +1202,18 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             CancelSettingsPointer(*s);
             if (s->operationCenter) s->operationCenter->Hide(false);
             s->compositor.Resize(LOWORD(lParam), HIWORD(lParam));
-            s->maximized = (wParam == SIZE_MAXIMIZED);
-            if (wParam != SIZE_MINIMIZED && IsWindowVisible(hwnd)) SyncUiScheduling(*s);
+            const bool maximized = wParam == SIZE_MAXIMIZED;
+            if (wParam != SIZE_MINIMIZED) {
+                // Windows can leave the remote size in place after the console reconnects.
+                s->resized_off_console |= !app::IsLocalDesktopSession();
+                if (!s->resized_off_console && maximized != s->maximized)
+                    s->core.local_window_placement.Remember(hwnd, true);
+            }
+            s->maximized = maximized;
+            const bool visible = wParam != SIZE_MINIMIZED && IsWindowVisible(hwnd);
+            if (visible != s->ui_schedule.main_visible)
+                PostMessageW(hwnd, WM_MAIN_VISIBILITY_CHANGED, 0, 0);
+            if (visible) SyncUiScheduling(*s);
             if (s->addressEditing) LayoutAddressEditor(*s);
             if (s->filterEditing && !s->filterFocusPending) LayoutFilterEditor(*s);
             if (!s->tagRenameId.empty()) LayoutTagRenameOverlay(*s);
@@ -1233,8 +1256,27 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     case WM_UI_KICK:
-        if (s) s->ui_schedule.NoteActivity(GetTickCount64());
-        return s ? WndProcImpl(hwnd, WM_TIMER, kTimerUi, 0) : 0;
+        if (s && !s->exit_requested) DrainDirNotifies(*s);
+        return 0;
+
+    case WM_FOLDER_SIZES_CHANGED:
+        if (s && !s->exit_requested && s->folderSizes.TakeChanged()) {
+            QueueFolderSizeSort(*s);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+
+    case WM_GIT_STATUS_CHANGED:
+        if (s && !s->exit_requested && TickGitStatus(*s)) InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+
+    case WM_MAIN_VISIBILITY_CHANGED:
+        if (s && !s->exit_requested) {
+            s->ui_schedule.main_visible = IsWindowVisible(hwnd) && !IsIconic(hwnd);
+            UpdateOperationWindow(*s, false);
+            if (TickGitStatus(*s)) InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
 
     case WM_TIMER: {
         if (s && s->ui_schedule.stopped) return 0;
@@ -1314,13 +1356,8 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (TickCloudStatus(*s)) dirty = true;
             if (s->systemIntegration.Tick(*s)) dirty = true;
             if (TickChangeTracking(*s)) dirty = true;
-            if (s->folderSizes.TakeChanged()) {
-                QueueFolderSizeSort(*s);
-                dirty = true;
-            }
-            if (ApplyFolderSizeSort(*s)) dirty = true;
-            DrainDirNotifies(*s);
             const ULONGLONG now = GetTickCount64();
+            PollUnwatchedDirectories(*s, now);
             if (RunUiDeadlines(*s, now)) dirty = true;
             // Probe stalled animation presentation at maintenance rate, never
             // spin WM_PAINT when the swap chain is occluded or unavailable.
@@ -1331,7 +1368,14 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             PumpNetworkLocations(*s);
             if (app::PumpTrayMetadata(s->tray, s->worker, s->tray_metadata)) dirty = true;
             if (TickAddressSearchMaintenance(*s, now)) dirty = true;
-            if (RefreshContentResults(*s)) dirty = true;
+            if (const auto* active = ActiveTab(*s); active && active->search_content_active &&
+                !active->content_total_files && IsWindowVisible(hwnd) && !IsIconic(hwnd) &&
+                s->renderer.MotionEnabled()) {
+                RECT status{};
+                GetClientRect(hwnd, &status);
+                status.top = std::max<LONG>(0, status.bottom - static_cast<LONG>(32 * s->scale));
+                InvalidateRect(hwnd, &status, FALSE);
+            }
             if (PumpRecycleRefresh(*s, now)) dirty = true;
             if (s->home_catalog.ConsumeUpdate()) dirty = true;
             MaybePrefetchCtxMenu(*s);
@@ -1346,8 +1390,6 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 }
             }
             QueueVisibleTagDiscovery(*s);
-            UpdateOperationWindow(*s, false);
-            PumpPermissionOperationPrompt(*s);
             if (dirty) InvalidateRect(hwnd, nullptr, FALSE);
             SyncUiScheduling(*s);
         }
@@ -1566,6 +1608,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (s) {
             ProcessPendingResults(*s);
             ClampScroll(*s);
+            TickGitStatus(*s);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -1646,8 +1689,13 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                                 const auto parent = fs::ParentPath(completed.sources[i]);
                                 if (_wcsicmp(parent.c_str(), fs::ParentPath(completed.destinations[i]).c_str()) == 0) {
                                     ForEachPane(*s, [&](app::Pane& pane) {
-                                        if (auto* tab = pane.ActiveTab(); tab &&
-                                            _wcsicmp(tab->current_path.c_str(), parent.c_str()) == 0) {
+                                        auto* tab = pane.ActiveTab();
+                                        if (!tab) return;
+                                        if (tab->FlatView()) {
+                                            const auto source = fs::NormalizePath(completed.sources[i]);
+                                            if (!pulse::path::RelativeDescendantPath(tab->current_path, source).empty())
+                                                tab->HoldEntryRename(source, fs::NormalizePath(completed.destinations[i]));
+                                        } else if (_wcsicmp(tab->current_path.c_str(), parent.c_str()) == 0) {
                                             tab->HoldEntryRename(PathFindFileNameW(completed.sources[i].c_str()),
                                                                  PathFindFileNameW(completed.destinations[i].c_str()));
                                         }
@@ -1907,11 +1955,11 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if(s) CompleteContentSelection(*s);
         return 0;
     case WM_CONTENT_SEARCH: {
-        if (!s) return 0;
+        if (!s || s->exit_requested) return 0;
         index::ContentSearchUpdate update;
         while (s->contentSearch.TakeUpdate(update))
             ApplyContentSearchUpdate(*s, std::move(update));
-        RefreshContentResults(*s);
+        if (RefreshContentResults(*s)) s->hitTestVmValid = false;
         return 0;
     }
 
@@ -2059,6 +2107,8 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 StopShellRegistryWatch();
             }
             s->watches.Stop();
+            s->flat_watches.Stop();
+            StopGitStatus(*s);
             s->folderSizes.Stop();
             s->settings.ResetUi();
             s->settings.Stop();
@@ -2160,6 +2210,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_PAINT ||
                     msg == WM_SHOWWINDOW || msg == WM_ACTIVATE || msg == WM_COMMAND)
                     state->ui_schedule.NoteActivity(GetTickCount64());
+                if (msg == WM_KEYDOWN || msg == WM_COMMAND || msg == WM_LBUTTONDOWN ||
+                    msg == WM_LBUTTONUP || msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) {
+                    if (const auto* tab = ActiveTab(*state); tab && tab->content_results &&
+                        tab->content_focus_selection != tab->selection_revision) RefreshContentResults(*state);
+                }
                 SyncUiScheduling(*state);
             }
         }
@@ -2585,14 +2640,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     wc.lpszClassName = app::SingleInstanceCoordinator::WindowClassName();
     RegisterClassExW(&wc);
 
-    int x = CW_USEDEFAULT, y = CW_USEDEFAULT, w = (int)(1600 * state.scale), h = (int)(960 * state.scale);
-    if (session.window_rect.right > session.window_rect.left &&
-        session.window_rect.bottom > session.window_rect.top) {
-        const RECT restored = app::ConstrainRestoredWindowRect(session.window_rect);
-        x = restored.left;
-        y = restored.top;
-        w = restored.right - restored.left;
-        h = restored.bottom - restored.top;
+    int x = CW_USEDEFAULT, y = CW_USEDEFAULT, w = 1600, h = 960;
+    RECT placement{};
+    const bool saved_placement = session.window_rect.right > session.window_rect.left &&
+        session.window_rect.bottom > session.window_rect.top;
+    if (saved_placement) placement = app::ConstrainRestoredWindowRect(session.window_rect);
+    const bool default_placement = !saved_placement && !state.shot.active && !state.menushot &&
+        !state.colorpickshot && !state.colorpickdialog && app::PrimaryInitialWindowRect(placement);
+    if (saved_placement || default_placement) {
+        x = placement.left;
+        y = placement.top;
+        w = placement.right - placement.left;
+        h = placement.bottom - placement.top;
     }
     if (state.shot.active && state.shot.width > 0 && state.shot.height > 0) {
         w = state.shot.width;

@@ -7,6 +7,7 @@
 #include "animation_snapshot.h"
 #include "banner_motion_cases.h"
 #include "tooltip_motion_cases.h"
+#include "../ui/terminal_surface.h"
 #include "../ui/ui_renderer_internal.h"
 
 namespace pulse::ui {
@@ -83,10 +84,41 @@ struct AdditionalMotionUiTest {
             r.TickDetailsPanelAnimation(2400, rect.right, true);
             r.TickDetailsPanelAnimation(2700, rect.right, false); draw(L"panel-open");
             check(!r.details_open_motion_.Pending(), "disabled panel motion settles immediately");
-            r.TickDetailsPanelAnimation(2800, 800 * scale, true);
+
+            TerminalSurface terminal;
+            const auto details_width = r.DetailsPanelWidth(rect.right);
+            const auto terminal_close = r.TerminalCloseRect(rect.right, rect.bottom);
+            const auto close_x = (terminal_close.left + terminal_close.right) * 0.5f;
+            const auto close_y = (terminal_close.top + terminal_close.bottom) * 0.5f;
+            r.SetTerminalPanelVisible(true);
+            r.SetDetailsPanelVisible(false);
+            vm.terminal = &terminal;
+            vm.details_visible = false;
+            r.TickDetailsPanelAnimation(2800, rect.right, true); draw(nullptr);
+            check(r.DetailsPanelWidth(rect.right) == details_width && r.SidePanelContentOpacity() < 1 &&
+                r.HitTest(vm, rect, close_x, close_y).region == HitTestResult::TerminalClose,
+                "terminal becomes interactive at the start of the content fade without a width jump");
+            r.TickDetailsPanelAnimation(2855, rect.right, true); draw(L"terminal-fade");
+            const float intermediate_width = r.DetailsPanelWidth(rect.right);
+            check(r.SidePanelContentOpacity() > 0.65f && r.SidePanelContentOpacity() < 1 &&
+                intermediate_width != details_width && r.SurfaceAnimating(),
+                "terminal content fades in over the current animated width");
+            r.SetTerminalPanelVisible(false);
+            r.SetDetailsPanelVisible(true);
+            vm.terminal = nullptr;
+            vm.details_visible = true;
+            r.TickDetailsPanelAnimation(2855, rect.right, true); draw(L"details-fade");
+            check(r.DetailsPanelWidth(rect.right) == intermediate_width && r.SidePanelContentOpacity() < 1 &&
+                r.HitTest(vm, rect, close_x, close_y).region != HitTestResult::TerminalClose,
+                "rapid reversal preserves width and immediately returns interaction to details");
+            r.TickDetailsPanelAnimation(3100, rect.right, true); draw(nullptr);
+            check(r.SidePanelContentOpacity() == 1 && !r.SurfaceAnimating() &&
+                r.DetailsPanelWidth(rect.right) == details_width, "mode swap reaches full opacity and releases frames");
+
+            r.TickDetailsPanelAnimation(3200, 800 * scale, true);
             check(r.DetailsPanelWidth(800 * scale) == 0 && !r.details_open_motion_.Pending(), "narrow layout hides the panel without a frame chain");
             r.SetDetailsPanelVisible(false); vm.details_visible = false;
-            r.TickDetailsPanelAnimation(2900, rect.right, false); draw(nullptr);
+            r.TickDetailsPanelAnimation(3300, rect.right, false); draw(nullptr);
             vm.pane.view_mode = ViewMode::MediumIcons; draw(nullptr);
             check(r.pane_surfaces_[0].pending, "changing view mode starts a content transition at the same path");
             Sleep(65); draw(L"view-middle");

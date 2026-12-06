@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "device_operations.h"
+#include "device_open.h"
 #include <shellapi.h>
 #include "../common/file_name.h"
 #include "../common/portable_device_item.h"
@@ -125,7 +126,8 @@ HRESULT ExecuteDeviceOperation(const DeviceOperation& request, std::vector<std::
         ComPtr<IFileOperation> operation;
         hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&operation));
         if (SUCCEEDED(hr) && request.owner) hr = operation->SetOwnerWindow(request.owner);
-        if (SUCCEEDED(hr)) hr = operation->SetOperationFlags(FOF_NOCONFIRMATION);
+        // The device provider deletes the folder tree. Shell must not revisit its removed children.
+        if (SUCCEEDED(hr)) hr = operation->SetOperationFlags(FOF_NOCONFIRMATION | FOF_NORECURSION);
         if (SUCCEEDED(hr)) hr = operation->DeleteItems(items.Get());
         return SUCCEEDED(hr) ? ops::PerformShellOperation(operation.Get()) : hr;
     }
@@ -152,6 +154,18 @@ HRESULT ExecuteDeviceOperation(const DeviceOperation& request, std::vector<std::
         if (SUCCEEDED(hr)) hr = operation->NewItem(folder.Get(), FILE_ATTRIBUTE_DIRECTORY,
             request.name.c_str(), nullptr, nullptr);
         return SUCCEEDED(hr) ? ops::PerformShellOperation(operation.Get(), folder.Get(), &completed_names) : hr;
+    }
+    if (verb == L"open" && pidls.size() == 1) {
+        ComPtr<IShellItem> item;
+        hr = items->GetItemAt(0, &item);
+        if (FAILED(hr)) return hr;
+        SFGAOF attrs = 0;
+        if (SUCCEEDED(item->GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM, &attrs)) &&
+            !(attrs & (SFGAO_FOLDER | SFGAO_FILESYSTEM))) {
+            const auto name = portable_device::ShellItemName(item.Get());
+            if (name.find(L'.') == std::wstring::npos && path::IsValidFileName(name))
+                return OpenDeviceFileWith(items.Get(), name);
+        }
     }
     ComPtr<IContextMenu> menu;
     hr = items->BindToHandler(nullptr, BHID_SFUIObject, IID_PPV_ARGS(&menu));

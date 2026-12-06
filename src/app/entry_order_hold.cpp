@@ -13,11 +13,11 @@ namespace {
 using EntryLookup = std::unordered_map<std::wstring, size_t>;
 using RenameLookup = std::unordered_map<std::wstring, std::wstring>;
 
-EntryLookup IndexNames(const std::vector<fs::DirEntry>& entries) {
+EntryLookup IndexNames(const std::vector<fs::DirEntry>& entries, bool full_paths) {
     EntryLookup lookup;
     lookup.reserve(entries.size());
     for (size_t index = 0; index < entries.size(); ++index)
-        lookup.emplace(entries[index].name, index);
+        lookup.emplace(full_paths ? entries[index].full_path : entries[index].name, index);
     return lookup;
 }
 
@@ -46,26 +46,28 @@ size_t FindRenamedEntry(const std::wstring& name, const EntryLookup& entries,
 
 void FollowEntryRenames(const std::vector<EntryRenameHint>& renames,
                        const std::vector<fs::DirEntry>& fresh,
-                       std::vector<std::wstring>& selected_names, std::wstring& focus_name) {
-    const auto entries = IndexNames(fresh);
+                       std::vector<std::wstring>& selected_names, std::wstring& focus_name, bool full_paths) {
+    if (renames.empty()) return;
+    const auto entries = IndexNames(fresh, full_paths);
     const auto renamed = IndexRenames(renames);
     const auto follow = [&](std::wstring& name) {
         if (name.empty()) return;
         const size_t index = FindRenamedEntry(name, entries, renamed);
-        if (index != SIZE_MAX) name = fresh[index].name;
+        if (index != SIZE_MAX) name = full_paths ? fresh[index].full_path : fresh[index].name;
     };
     for (auto& name : selected_names) follow(name);
     follow(focus_name);
 }
 
 void PruneEntryRenames(std::vector<EntryRenameHint>& renames,
-                      const std::vector<fs::DirEntry>& fresh) {
+                      const std::vector<fs::DirEntry>& fresh, bool full_paths) {
+    if (renames.empty()) return;
     std::unordered_map<std::wstring, size_t> latest;
     for (size_t index = 0; index < renames.size(); ++index)
         latest[renames[index].old_name] = index;
     std::vector<bool> pending(renames.size(), false);
     for (const auto& entry : fresh) {
-        std::wstring key = entry.name;
+        std::wstring key = full_paths ? entry.full_path : entry.name;
         for (;;) {
             const auto next = latest.find(key);
             if (next == latest.end() || pending[next->second]) break;

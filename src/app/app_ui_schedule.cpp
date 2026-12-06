@@ -5,6 +5,7 @@
 
 #include "app_ui_schedule.h"
 #include "app_internal.h"
+#include "folder_sizes_ui.h"
 #include "app_terminal.h"
 #include "../ui/terminal_surface.h"
 
@@ -110,6 +111,10 @@ void SyncUiScheduling(AppState& s) {
         plan.Include(s.addressHistoryDue);
         if (s.renameClickCandidate) plan.Include(s.renameClickDue);
         plan.Include(s.context_menu.NextRefreshDeadline());
+        if (!s.size_patches.empty()) plan.Include(s.ui_schedule.directory_patch_due);
+        if (s.folder_size_sort_pending)
+            plan.Include(s.folder_size_sort_due ? s.folder_size_sort_due : now);
+        plan.Include(s.ui_schedule.operation_window_due);
         if (visible) {
             if (s.hoverRegion && s.tooltipText.empty() && s.hoverSince &&
                 s.ui_schedule.tooltip_checked_since != s.hoverSince)
@@ -129,6 +134,14 @@ void SyncUiScheduling(AppState& s) {
 bool RunUiDeadlines(AppState& s, uint64_t now) {
     s.appPrefs.SaveIfDue(now);
     bool dirty = TickAddressSearchDeadlines(s, now);
+    if (s.ui_schedule.directory_patch_due && s.ui_schedule.directory_patch_due <= now)
+        DrainDirNotifies(s);
+    if (s.folder_size_sort_pending && s.folder_size_sort_due <= now) {
+        dirty |= ApplyFolderSizeSort(s);
+        if (s.folder_size_sort_pending) s.folder_size_sort_due = now + 100;
+    }
+    if (s.ui_schedule.operation_window_due && s.ui_schedule.operation_window_due <= now)
+        UpdateOperationWindow(s, false);
     dirty |= TickFilterEditor(s, now);
     const int refreshes = s.context_menu.ConsumeDueRefreshes(now);
     for (int i = 0; i < refreshes; ++i) {

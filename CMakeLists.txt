@@ -435,6 +435,7 @@ if(PULSE_APP_SOURCES)
     endif()
     target_sources(pulse PRIVATE src/app/pulse.rc)
     set_property(SOURCE src/app/pulse.rc APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/recycle-empty-state.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/no-filter-results-state.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/invalid-filter-state.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/global-search-logo.png"
@@ -458,6 +459,14 @@ if(PULSE_APP_SOURCES)
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fluent/panel_right_24_color.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/delete_color_dark.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/group.svg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/size_small.svg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/size_medium.svg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/size_large.svg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/size_extra_large.svg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/size_small_filled.svg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/size_medium_filled.svg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/size_large_filled.svg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/size_extra_large_filled.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fluent/toolbar_customize_16_regular.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fluent/panel_right_contract_24_color.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fluent/pc_24_color.svg"
@@ -535,9 +544,11 @@ target_link_libraries(pulse_worker_lifecycle_test PRIVATE pulse_localization ole
 add_executable(pulse_fs_worker_cancel_test
     src/bench/fs_enumeration_worker_test.cpp src/app/app_worker.cpp src/model/entry_sort.cpp
     src/app/link_resolve.cpp src/fs/fs_enum.cpp src/fs/fs_snapshot.cpp
-    src/fs/fs_recycle.cpp src/fs/fs_net_cache.cpp)
+    src/fs/fs_recycle.cpp src/fs/fs_net_cache.cpp
+    src/app/device_registry.cpp src/fs/device_path.cpp src/fs/device_shell.cpp)
 target_compile_definitions(pulse_fs_worker_cancel_test PRIVATE PULSE_WORKER_TESTING=1 PULSE_NET_CACHE_TESTING=1)
-target_link_libraries(pulse_fs_worker_cancel_test PRIVATE pulse_localization ole32 shell32 uuid shlwapi netapi32 pulse_shell_query_client)
+target_link_libraries(pulse_fs_worker_cancel_test PRIVATE pulse_localization ole32 shell32 uuid shlwapi netapi32
+    propsys cfgmgr32 pulse_shell_query_client)
 add_executable(pulse_fs_watch_lifecycle_test
     src/bench/fs_watch_lifecycle_test.cpp src/fs/fs_watch.cpp src/fs/fs_enum.cpp)
 target_compile_definitions(pulse_fs_watch_lifecycle_test PRIVATE PULSE_FS_WATCH_TESTING=1)
@@ -671,10 +682,11 @@ target_link_libraries(pulse_shell_request_ownership_test PRIVATE ole32 shell32 u
 # ---- Pulse.Preview.exe: thumbnail decoding / Shell provider isolation ----
 add_executable(pulse_preview WIN32 src/preview_host/main.cpp src/preview_host/video_codec.cpp
     src/preview_host/svg_raster.cpp src/preview_host/metafile_raster.cpp
-    src/preview_host/jpeg_embedded_preview.cpp src/preview_host/image_decoder.cpp)
+    src/preview_host/jpeg_embedded_preview.cpp src/preview_host/image_decoder.cpp
+    src/index/office_ooxml.cpp)
 set_target_properties(pulse_preview PROPERTIES OUTPUT_NAME "Pulse.Preview")
 # gdiplus renders WMF/EMF, including the EMF+ records Office clip art uses.
-target_link_libraries(pulse_preview PRIVATE ole32 shell32 gdi32 uuid windowscodecs propsys advapi32 gdiplus)
+target_link_libraries(pulse_preview PRIVATE ole32 shell32 gdi32 uuid windowscodecs propsys advapi32 gdiplus xmllite)
 # SVG previews are rasterized with Direct2D, but d2d1/d3d11/dxgi are
 # deliberately not linked: implicit imports would load them at every preview
 # host start-up (the first preview of any file type) while only SVG needs them.
@@ -1008,6 +1020,9 @@ add_executable(pulse_locked_operation_test
     src/ops/recycle_undo_validation.cpp src/ipc/shell_client.cpp src/fs/fs_enum.cpp src/fs/fs_recycle.cpp)
 target_link_libraries(pulse_locked_operation_test PRIVATE
     pulse_localization ole32 shell32 uuid bcrypt advapi32 shlwapi netapi32 mpr rstrtmgr)
+
+add_executable(pulse_window_placement_test src/bench/window_placement_test.cpp)
+target_include_directories(pulse_window_placement_test PRIVATE src)
 
 add_executable(pulse_operation_records_test
     src/bench/operation_records_test.cpp src/ops/ops_manager.cpp
@@ -1463,7 +1478,8 @@ if(PULSE_BUILD_ARCHITECTURE_FIXTURES)
         src/ui/preview_handler_host.cpp src/ui/video_preview.cpp src/ui/window_material.cpp
         src/ui/fluent_menu.cpp src/ui/edit_host.cpp src/ui/ui_compositor.cpp
         src/ui/fluent_components.cpp src/ui/typography.cpp src/ui/tab_shape.cpp
-        src/ui/dialog_lifecycle.cpp src/ops/clipboard.cpp)
+        src/ui/dialog_lifecycle.cpp src/ui/file_operation_dialog.cpp src/ui/window_helpers.cpp
+        src/ops/clipboard.cpp src/ops/file_lock_owner.cpp)
     target_link_libraries(pulse_playback_ui_test PRIVATE ${architecture_libraries})
     pulse_enable_lumatext(pulse_playback_ui_test)
     add_dependencies(pulse_playback_ui_test pulse_preview)

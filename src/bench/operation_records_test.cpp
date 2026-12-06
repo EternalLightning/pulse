@@ -45,6 +45,20 @@ struct OperationRecordsTestProbe {
         manager.transfer_active_.store(false);
     }
 
+    static void SeedTransferRate(OpsManager& manager) {
+        manager.shell_transfer_rate_.Reset(1000, 0);
+        manager.shell_transfer_rate_.Observe(2000, 4096, 16384);
+        manager.SetStatus([&](OpStatus& status) {
+            status.transferred_bytes = 4096;
+            status.total_bytes = 16384;
+            status.bytes_per_second = status.peak_bytes_per_second = manager.shell_transfer_rate_.speed();
+            status.eta_seconds = manager.shell_transfer_rate_.eta_seconds();
+        });
+    }
+    static bool RateReset(const OpsManager& manager) {
+        return manager.shell_transfer_rate_.speed() == 0 && manager.shell_transfer_rate_.eta_seconds() == 0;
+    }
+
     static bool Paused(const OpsManager& manager) { return manager.transfer_pause_.load(); }
     static bool Cancelled(const OpsManager& manager) { return manager.transfer_cancel_.load(); }
     static void Republish(OpsManager& manager) {
@@ -116,8 +130,17 @@ int main(int argc, char** argv) {
         !Probe::Paused(manager) && !Probe::Cancelled(manager),
         "stale task IDs cannot pause, resume or cancel the active transfer");
     Check(!manager.CancelTask(queued), "queued cancellation does not mutate the operation queue");
+    Probe::SeedTransferRate(manager);
+    Check(manager.Status().eta_seconds == 3, "fixture has a pre-pause ETA");
     Check(manager.PauseTask(current) && Probe::Paused(manager), "matching active transfer can be paused");
     Check(manager.ResumeTask(current) && !Probe::Paused(manager), "matching active transfer can be resumed");
+    const auto resumed = manager.Status();
+    Check(resumed.eta_seconds == 0 && resumed.bytes_per_second == 0 && Probe::RateReset(manager) &&
+        resumed.transferred_bytes == 4096 && resumed.total_bytes == 16384 && resumed.peak_bytes_per_second > 0,
+        "resume clears old ETA and rate while preserving progress and recorded peak");
+    Probe::SeedTransferRate(manager);
+    Check(manager.ResumeTask(current) && manager.Status().eta_seconds == 3,
+        "duplicate resume does not reset a running transfer rate");
     Check(manager.CancelTask(current) && Probe::Cancelled(manager) && !Probe::Paused(manager) &&
         manager.Status().phase == OpPhase::Cancelling && !manager.PauseTask(current),
         "matching cancellation clears pause and cannot be reversed by a later pause");

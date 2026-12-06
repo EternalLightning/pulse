@@ -23,6 +23,7 @@
 #include "fluent_components.h"
 #include "smooth_scroll.h"
 #include "edit_frame_scheduler.h"
+#include "binary_transition.h"
 
 #include <dwrite_3.h>
 #include <chrono>
@@ -44,6 +45,15 @@ struct FluentMenuSwatch {
     std::wstring glyph;
 };
 
+struct FluentMenuChoice {
+    int command;
+    std::wstring text;
+    std::wstring glyph;
+    int icon_resource = 0;
+    int selected_icon_resource = 0;
+    bool operator==(const FluentMenuChoice&) const = default;
+};
+
 struct FluentMenuItem {
     int command = 0;              // app-defined verb id; 0 is never returned
     std::wstring text;
@@ -60,9 +70,13 @@ struct FluentMenuItem {
     bool secondary = false;
     bool radio = false;            // selected single-choice item: filled dot, never a checkmark
     bool radio_group = false;      // reserve a leading selection-dot column (left of the icon)
+    bool active_choice = false;
     fluent::MenuPictogram pictogram = fluent::MenuPictogram::None;
     D2D1_COLOR_F swatch_color{};
     std::vector<FluentMenuSwatch> quick_swatches;
+    std::vector<FluentMenuChoice> choices;
+    int selected_choice = -1;
+    bool choice_slider = false;
     // Non-empty => a flyout header. Hover/click/→ opens its children;
     // the header itself never returns a command. Children may nest.
     std::vector<FluentMenuItem> children;
@@ -70,6 +84,7 @@ struct FluentMenuItem {
     bool shortcut_inline = false; // Search paths follow a shared, compact filename column.
     int trailing_command = 0;     // Optional hover-revealed close action at the right edge.
     std::wstring tooltip;
+    std::wstring icon_path{};
 };
 
 // Windowless menu layout + hit-testing (theme.row_menu = 36 DIP rows).
@@ -83,7 +98,8 @@ public:
     int WidthPx() const { return width_; }
     int HeightPx() const { return height_; }
     float InlineLabelWidthPx() const { return inline_label_width_; }
-    float RowHeightPx() const { return row_h_; }
+    float RowHeightPx(int row = -1) const;
+    void SetSliderReveal(float progress);
     int Count() const { return (int)items_.size(); }
     const FluentMenuItem* At(int i) const;
     bool LabelTruncated(int i) const;
@@ -107,6 +123,7 @@ private:
     float pad_v_ = 4.0f;      // surface inner padding (DIP*scale)
     float sep_h_ = 5.0f;      // separator slot height (line + gaps)
     float inline_label_width_ = 0.0f;
+    float slider_reveal_ = -1.0f;
     int width_ = 0;
     int height_ = 0;
 };
@@ -133,8 +150,10 @@ public:
     using CommandFn = std::function<bool(int command)>;
     int TrackPopup(POINT screen_pt, std::vector<FluentMenuItem> items,
                    FilterFn filter = nullptr, bool top_center = false, CommandFn command = nullptr);
-    int TrackToolbarPopup(POINT screen_pt, std::vector<FluentMenuItem> items);
-    int TrackDropdown(RECT control_rect, std::vector<FluentMenuItem> items);
+    using PathIconProvider = std::function<ID2D1Bitmap*(HWND, const std::wstring&, float)>;
+    int TrackToolbarPopup(POINT screen_pt, std::vector<FluentMenuItem> items,
+                          PathIconProvider path_icon = {}, CommandFn command = {});
+    int TrackDropdown(RECT control_rect, std::vector<FluentMenuItem> items, CommandFn command = {});
 
     // Renders the menu to a PNG without showing it (GUI verification helper).
     bool SaveDebugSnapshot(const wchar_t* png_path, std::vector<FluentMenuItem> items,
@@ -223,15 +242,17 @@ private:
     bool HandleMenuKey(WPARAM key);
     void RevealSubRow(int depth);
     void RefreshSubmenus();
-    void LayoutWindow(POINT screen_pt);
+    void LayoutWindow(POINT screen_pt, bool place_window = true);
     void RefreshFilter();
     int RunModalLoop();
     bool AnimationsEnabled() const;
     void BeginDismiss();
     bool TickAnimation();
+    bool TickSliderReveal(uint64_t now);
     bool TickScroll(uint64_t now);
     void StopScroll();
     void OnMouse(POINT client_pt, bool button_up);
+    void BeginSliderDrag(POINT client_pt);
     void UpdateHover(int row, int swatch = -1);
     float BodyHeightPx() const;
     void UpdateTooltip(int row, int depth = -1);
@@ -261,6 +282,9 @@ private:
     D2D1_COLOR_F accent_{};
 
     FluentMenuModel model_;
+    BinaryTransition slider_reveal_;
+    int slider_drag_row_ = -1;
+    PathIconProvider path_icon_;
     FilterFn filter_fn_;
     CommandFn command_fn_;
     std::wstring filter_query_;

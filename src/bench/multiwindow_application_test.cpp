@@ -517,7 +517,7 @@ int RunAppLifecycleChecks() {
     state.watches.Stop();
     { std::ofstream added(root / L"folder" / L"unwatched.txt"); added << "watch fallback"; }
     state.last_unc_poll = GetTickCount64() - 1001;
-    DrainDirNotifies(state);
+    PollUnwatchedDirectories(state, GetTickCount64());
     Check(Wait([&] {
         const auto* tab = ActiveTab(state);
         if (!tab || tab->loading) return false;

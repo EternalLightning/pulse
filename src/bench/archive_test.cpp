@@ -921,6 +921,30 @@ void RecoveryTests() {
 }
 #endif
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--split-only") {
+        const auto root = fs::absolute(fs::path(L"bench_data") / (L"archive-split-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
+        fs::create_directories(root / L"source");
+        const std::string data(16000, 'a');
+        std::ofstream(root / L"source/payload.txt", std::ios::binary) << data;
+        const auto archive = root / L"split.7z.001";
+        Check(Pack(root / L"split.7z", root / L"source", L"-mx=0 -v4k") &&
+            fs::exists(root / L"split.7z.002"), "create a real multipart archive");
+        Check(IsArchivePath(archive.wstring()) && IsArchivePath(L"split.001") &&
+            !IsArchivePath(L"split.7z.002"), "route only the head volume to the archive browser");
+        const auto listing = ListArchive(archive.wstring());
+        Check(listing.entries.size() == 1 && listing.entries.front().path == L"payload.txt",
+            "list members from the head volume");
+        std::wstring error;
+        const auto output = root / L"output";
+        const bool extracted = ExtractArchive(archive.wstring(), output.wstring(), {}, L"", error);
+        std::ifstream file(output / L"payload.txt", std::ios::binary);
+        const std::string actual{std::istreambuf_iterator<char>(file), {}};
+        Check(extracted && actual == data, "extract the complete payload across volumes");
+        file.close();
+        fs::remove_all(root);
+        return failures ? 1 : 0;
+    }
     pulse::l10n::Initialize(nullptr, L"zh-CN");
     std::cout << std::unitbuf;
     if (argc == 2 && std::wstring_view(argv[1]) == L"--member-names-only") {

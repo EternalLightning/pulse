@@ -46,6 +46,62 @@ bool Exact(const std::filesystem::path& path) {
     if (find == INVALID_HANDLE_VALUE) return false;
     FindClose(find); return path.filename().wstring() == data.cFileName;
 }
+void CheckRenameConflicts(OpsManager& ops, const std::filesystem::path& root) {
+    const auto source = root / L"conflict-source.txt", target = root / L"conflict-target.txt";
+    const auto displaced = root / L"displaced.txt";
+    const auto contents = [](const std::filesystem::path& path) {
+        std::ifstream file(path);
+        std::string value;
+        file >> value;
+        return value;
+    };
+    std::ofstream(source) << "source";
+    std::ofstream(target) << "existing";
+    const auto rename = [&](ConflictChoice choice, bool change_target = false) {
+        const auto before = ops.Status().completed_ops;
+        OpRequest request;
+        request.type = OpType::Rename;
+        request.sources = {source.wstring()};
+        request.new_name = target.filename().wstring();
+        ops.Submit(request);
+        const auto deadline = GetTickCount64() + 5000;
+        while (GetTickCount64() < deadline && ops.Status().completed_ops == before) {
+            if (const auto conflict = ops.PendingConflict()) {
+                Check(conflict->rename && conflict->source_size == 6 && conflict->destination_size == 8,
+                    "rename conflict reports both files before mutation");
+                if (change_target) {
+                    std::filesystem::rename(target, displaced);
+                    std::ofstream(target) << "new";
+                }
+                ops.ResolveConflict(conflict->token, choice, false);
+                return Wait(ops, before);
+            }
+            Sleep(5);
+        }
+        ops.CancelCurrent();
+        return false;
+    };
+    Check(rename(ConflictChoice::Cancel) && ops.Status().phase == OpPhase::Cancelled &&
+        contents(source) == "source" && contents(target) == "existing", "cancel preserves both files");
+    ops.DrainCompletions();
+    Check(rename(ConflictChoice::KeepBoth) && ops.Status().phase == OpPhase::Completed && !Exact(source) &&
+        contents(target) == "existing", "keep both preserves the target and renames the source");
+    const auto completed = ops.DrainCompletions();
+    Check(completed.size() == 1 && completed.front().destinations.size() == 1 &&
+        contents(completed.front().destinations.front()) == "source", "report the actual alternate name");
+    const auto before = ops.Status().completed_ops;
+    ops.Undo();
+    Check(Wait(ops, before) && contents(source) == "source" && contents(target) == "existing",
+        "undo keep both restores the source name");
+    Check(rename(ConflictChoice::Replace, true) && ops.Status().phase == OpPhase::Failed &&
+        contents(source) == "source" && contents(target) == "new" && contents(displaced) == "existing",
+        "replacement refuses a different file at the target path");
+    std::ofstream(target) << "existing";
+    Check(rename(ConflictChoice::Replace) && ops.Status().phase == OpPhase::Completed && !Exact(source) &&
+        contents(target) == "source", "replace renames the source over the confirmed target");
+    if (ops.Status().phase != OpPhase::Completed)
+        std::printf("[DIAG] replacement HRESULT=%08lx\n", ops.Status().failure_hr);
+}
 int RunRenameDelete(const std::filesystem::path& parent = L"bench_data") {
     const auto root = std::filesystem::absolute(parent) /
         (L"rename-delete-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
@@ -306,6 +362,14 @@ int main(int argc, char** argv) {
         (L"rename-ops-" + std::to_wstring(GetCurrentProcessId())));
     std::filesystem::create_directories(root / L"child");
     auto make = [&](const wchar_t* name) { std::ofstream(root / name) << "fixture"; };
+    if (argc == 2 && std::string_view(argv[1]) == "--conflict-only") {
+        OpsManager ops;
+        ops.Start([] {});
+        CheckRenameConflicts(ops, root);
+        ops.Stop();
+        std::filesystem::remove_all(root);
+        return failures ? 1 : 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--shell-roundtrip") {
         OpsManager roundtrip;
         roundtrip.Start([] {});
@@ -413,15 +477,7 @@ int main(int argc, char** argv) {
     Check(Wait(ops, count_before) && ops.Status().phase == OpPhase::Failed &&
         Exact(root / L"second.txt") && Exact(root / L"third.txt") && !std::filesystem::exists(root / L"multi.txt"),
         "single rename rejects multiple sources without changing files");
-    make(L"conflict-source.txt"); make(L"conflict-target.txt");
-    // A collision must never enter the Shell host's silent replacement path.
-    rename(L"conflict-source.txt", L"conflict-target.txt");
-    std::printf("[INFO] conflict result source=%d target=%d phase=%d\n", Exact(root / L"conflict-source.txt"),
-        Exact(root / L"conflict-target.txt"), static_cast<int>(ops.Status().phase));
-    Check(Exact(root / L"conflict-source.txt") && Exact(root / L"conflict-target.txt") &&
-        ops.Status().phase == OpPhase::Failed && !ops.Status().last_error.empty() &&
-        ops.Status().last_error != pulse::l10n::Get(pulse::l10n::StringId::OperationWorkerNotStarted),
-        "existing target rejected without replacing either file");
+    CheckRenameConflicts(ops, root);
     make(L"locked.txt");
     HANDLE locked = CreateFileW((root / L"locked.txt").c_str(), GENERIC_READ, FILE_SHARE_READ,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);

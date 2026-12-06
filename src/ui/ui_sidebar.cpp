@@ -317,7 +317,7 @@ void MainRenderer::DrawSidebar(const WindowViewModel& vm, const D2D1_RECT_F& rec
         const auto& item = vm.sidebar[slot.group].items[slot.item];
         SidebarRowLayer row_layer(dc, slot.rc, item.presence);
         fluent::ControlState state;
-        state.selected = item.exiting || PathIsSelfOrChild(item.path, vm.pane.path);
+        state.selected = (item.exiting && item.transient_project) || PathIsSelfOrChild(item.path, vm.pane.path);
         state.hovered = !item.exiting && (IsHovered(vm, HitTestResult::SidebarItem, slot.run) ||
             IsHovered(vm, HitTestResult::SidebarItemExpand, slot.run));
         // Rows of the section being reordered stay lit like its header, and the
@@ -445,8 +445,9 @@ void MainRenderer::DrawSidebar(const WindowViewModel& vm, const D2D1_RECT_F& rec
                         expand_rc.right - expand_rc.left, expand_rc.bottom - expand_rc.top,
                         4.0f * scale_);
                 }
-                const float expansion = DisclosureProgress(L"sidebar-disclosure:" +
-                    std::to_wstring(vm.sidebar[slot.group].id) + L":" + item.path, item.expanded);
+                const float expansion = item.disclosure_progress >= 0.0f ? item.disclosure_progress :
+                    DisclosureProgress(L"sidebar-disclosure:" + std::to_wstring(vm.sidebar[slot.group].id) +
+                                       L":" + item.path, item.expanded);
                 D2D1_MATRIX_3X2_F transform;
                 dc->GetTransform(&transform);
                 dc->SetTransform(D2D1::Matrix3x2F::Rotation(90.0f * expansion,

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -30,7 +31,7 @@ struct ExplorerWindowTakeover::Shared {
     std::mutex mutex;
     std::atomic<uint64_t> next_token{1};
     std::vector<ExplorerTakeoverRequest> requests;
-    std::map<uint64_t, bool> acknowledgments;
+    std::map<uint64_t, std::optional<HWND>> acknowledgments;
     std::set<uint64_t> outstanding;
     bool scoped = false;
     std::map<HWND, std::pair<DWORD, uint64_t>> allowed_windows;
@@ -173,7 +174,7 @@ struct Candidate {
     Snapshot snapshot;
     uint64_t token = 0;
     uint64_t replaces_token = 0;
-    bool delivered = false;
+    std::optional<HWND> delivered_to;
 };
 class Events final : public IDispatch {
 public:
@@ -304,6 +305,18 @@ bool CommitClose(ExplorerWindowTakeover::Shared& shared, uint64_t token) {
     ++shared.close_attempts;
     return true;
 }
+void TransferForeground(HWND source, HWND destination) {
+    DWORD pid = 0;
+    if (!destination || !GetWindowThreadProcessId(destination, &pid) || pid != GetCurrentProcessId() ||
+        !IsWindowVisible(destination) || !IsWindowEnabled(destination) || IsIconic(destination) ||
+        GetForegroundWindow() != source || SetForegroundWindow(destination)) return;
+    // Explorer still owns the foreground input queue. Share it only for the activation, before Quit.
+    const DWORD foreground_thread = GetWindowThreadProcessId(source, nullptr);
+    const DWORD worker_thread = GetCurrentThreadId();
+    if (!foreground_thread || !AttachThreadInput(worker_thread, foreground_thread, TRUE)) return;
+    if (GetForegroundWindow() == source) SetForegroundWindow(destination);
+    AttachThreadInput(worker_thread, foreground_thread, FALSE);
+}
 bool SubmitCandidate(ExplorerWindowTakeover::Shared& shared, Candidate& candidate) {
     std::lock_guard lock(shared.mutex);
     if (shared.requests.size() >= 128 || shared.outstanding.size() >= 128 || shared.stop) return false;
@@ -352,7 +365,7 @@ void ReplaceCandidate(Candidate& candidate, Snapshot snapshot,
     CancelToken(shared, old_token);
     candidate.token = 0;
     candidate.replaces_token = old_token;
-    candidate.delivered = false;
+    candidate.delivered_to.reset();
     candidate.snapshot = std::move(snapshot);
     candidate.stable_since = candidate.discovered = now;
 }
@@ -417,20 +430,16 @@ HRESULT ScanCandidates(IShellWindows* windows, ObservationEvents& observer,
                 else if (decision == explorer_takeover::PendingDecision::Replace) {
                     ReplaceCandidate(candidate, std::move(snapshot), shared, now);
                 } else {
-                    bool answered = false, delivered = false;
                     {
                         std::lock_guard lock(shared.mutex);
                         const auto answer = shared.acknowledgments.find(candidate.token);
                         if (answer != shared.acknowledgments.end()) {
-                            answered = true; delivered = answer->second;
+                            candidate.delivered_to = answer->second;
+                            retire = !candidate.delivered_to;
                             shared.acknowledgments.erase(answer);
                         }
                     }
-                    if (answered) {
-                        if (!delivered) retire = true;
-                        else candidate.delivered = true;
-                    }
-                    if (!retire && candidate.delivered) {
+                    if (!retire && candidate.delivered_to) {
                         Snapshot final_snapshot;
                         explorer_takeover::SourceObservation final_observation;
                         const bool final_readable = FreshSource(windows, candidate, observer, native_required,
@@ -446,6 +455,7 @@ HRESULT ScanCandidates(IShellWindows* windows, ObservationEvents& observer,
                         } else {
                             if (explorer_takeover::CanCloseAfterAcknowledgment(final_observation, true, shared.stop) &&
                                 CommitClose(shared, candidate.token)) {
+                                TransferForeground(candidate.id.hwnd, *candidate.delivered_to);
                                 const HRESULT closed = candidate.browser->Quit();
                                 shared.error = closed;
                                 if (FAILED(closed)) ++shared.close_failures;
@@ -627,12 +637,12 @@ std::vector<ExplorerTakeoverRequest> ExplorerWindowTakeover::DrainRequests() {
     });
     return requests;
 }
-void ExplorerWindowTakeover::Acknowledge(uint64_t token, bool delivered) {
+void ExplorerWindowTakeover::Acknowledge(uint64_t token, bool delivered, HWND destination) {
     std::lock_guard lifecycle(lifecycle_);
     if (!shared_ || shared_->stop) return;
     { std::lock_guard lock(shared_->mutex);
         if (!shared_->outstanding.contains(token)) return;
-        shared_->acknowledgments.emplace(token, delivered);
+        shared_->acknowledgments.emplace(token, delivered ? std::optional{destination} : std::nullopt);
     }
     SetEvent(shared_->wake);
 }

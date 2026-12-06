@@ -24,7 +24,7 @@ void MainRenderer::DrawPaneHeaderIcon(const D2D1_RECT_F& rc, PaneHeaderIcon icon
     case PaneHeaderIcon::MediumIcons: command = I::Grid; break;
     case PaneHeaderIcon::More: command = I::More; break;
     case PaneHeaderIcon::Split: command = I::Split; break;
-    case PaneHeaderIcon::View: command = I::Details; break;
+    case PaneHeaderIcon::View: command = command_icons::FromGlyph(command_icons::kDetailsViewGlyph); break;
     case PaneHeaderIcon::Filter: command = I::Filter; break;
     }
     MakeBrush(dc, color, brText_);

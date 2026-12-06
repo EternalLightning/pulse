@@ -6,7 +6,9 @@
 #include "../common/localization.h"
 #include "shell_thumbnail_bitmap.h"
 #include "../fs/cloud_state.h"
+#include "../fs/download_mark.h"
 #include "../ipc/preview_protocol.h"
+#include "../index/office_ooxml.h"
 #include "../common/current_user_security.h"
 #include "../common/path_utils.h"
 #include "../common/preview_extensions.h"
@@ -48,6 +50,8 @@ bool IsOfflinePlaceholder(DWORD attrs) {
 }
 
 #ifndef PULSE_GIF_DECODER_TESTING
+constexpr size_t kTextPreviewMaxChars = 12000;
+
 std::wstring ExtensionOf(const std::wstring& path) {
     const size_t slash = path.find_last_of(L"\\/");
     const size_t dot = path.find_last_of(L'.');
@@ -162,9 +166,8 @@ bool DecodeText(const std::vector<uint8_t>& bytes, std::wstring& text, bool& tru
     for (wchar_t& c : text) {
         if (c < 0x20 && c != L'\r' && c != L'\n' && c != L'\t') c = L'\xFFFD';
     }
-    constexpr size_t kMaxChars = 12000;
-    if (text.size() > kMaxChars) {
-        ipc::TruncatePreviewString(text, kMaxChars);
+    if (text.size() > kTextPreviewMaxChars) {
+        ipc::TruncatePreviewString(text, kTextPreviewMaxChars);
         truncated = true;
     }
     if (!text.empty() && text.back() >= 0xD800 && text.back() <= 0xDBFF) {
@@ -262,7 +265,8 @@ std::vector<PreviewPropertyValue> ReadProperties(const std::wstring& path) {
     if (FAILED(SHGetPropertyStoreFromParsingName(shell_path.c_str(), nullptr, GPS_BESTEFFORT,
                                                  IID_PPV_ARGS(&store)))) return out;
     const std::wstring extension = ExtensionOf(path);
-    if (IsOneOf(extension, {L".jpg", L".jpeg", L".png", L".gif", L".bmp", L".tif", L".tiff", L".webp", L".heic"})) {
+    if (preview::IsJpegExtension(extension) ||
+        IsOneOf(extension, {L".png", L".gif", L".bmp", L".tif", L".tiff", L".webp", L".heic"})) {
         AddProperty(store.Get(), PKEY_Image_Dimensions, l10n::StringId::PreviewPropertyDimensions, out);
         AddProperty(store.Get(), PKEY_Photo_DateTaken, l10n::StringId::PreviewPropertyDateTaken, out);
         AddProperty(store.Get(), PKEY_Photo_CameraModel, l10n::StringId::PreviewPropertyCamera, out);
@@ -604,6 +608,9 @@ static bool MakeShellThumbnail(const std::wstring& path, DWORD attrs, UINT pixel
         }
         return HbitmapToBgra(bitmap, true, out, width, height, stride, alpha);
     }
+    // A cached image is safe to reuse. Creating a new Shell preview of a
+    // marked download requires the same approval as formatted preview.
+    if (!bitmap && fs::ReadDownloadMark(path)) return false;
     if (!bitmap && !FromThumbnailProvider(item.Get(), pixels, bitmap, alpha))
         bitmap = nullptr;
     if (!bitmap && (!FromThumbnailCache(item.Get(), pixels, false, bitmap, alpha) || !bitmap))
@@ -691,7 +698,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
                 const bool thumbnail = req.kind == ipc::PreviewRequestKind::Thumbnail;
                 if (thumbnail && !gif) {
                     made = MakeShellThumbnail(path, req.attrs, cap, pixels, w, h, stride, true);
-                    if (!made && IsOneOf(extension, {L".jpg", L".jpeg", L".jpe", L".jfif"})) {
+                    if (!made && preview::IsJpegExtension(extension)) {
                         preview::JpegEmbeddedPreview embedded;
                         if (preview::ReadJpegEmbeddedPreview(path, req.attrs, cap, embedded)) {
                             made = DecodeImage(path, req.attrs, cap, pixels, w, h, stride,
@@ -768,11 +775,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
                     pixels, w, h, stride, source_w, source_h, &errorText);
                 if (made) response.kind = ipc::PreviewContentKind::Bitmap;
             } else if (IsKnownShellPreview(extension)) {
-                made = MakeShellThumbnail(path, req.attrs,
-                                          ipc::ClampPreviewPixelSize(req.pixel_size, false),
-                                          pixels, w, h, stride);
-                if (made) response.kind = ipc::PreviewContentKind::Bitmap;
-                else errorText = L"provider-failed";
+                index::DocumentReadMetrics document_metrics;
+                if (req.kind == ipc::PreviewRequestKind::Content && extension == L".docx" &&
+                    SUCCEEDED(index::ExtractOfficeOpenXml(path, previewText, {}, false, &document_metrics,
+                                                          kTextPreviewMaxChars))) {
+                    truncated = previewText.size() > kTextPreviewMaxChars;
+                    ipc::TruncatePreviewString(previewText, kTextPreviewMaxChars);
+                    bytesRead = static_cast<uint32_t>(document_metrics.stream_bytes);
+                    response.kind = ipc::PreviewContentKind::Text;
+                    made = true;
+                } else {
+                    made = MakeShellThumbnail(path, req.attrs,
+                                              ipc::ClampPreviewPixelSize(req.pixel_size, false),
+                                              pixels, w, h, stride);
+                    if (made) response.kind = ipc::PreviewContentKind::Bitmap;
+                    else errorText = L"provider-failed";
+                }
             } else {
                 made = MakeTextOrHex(path, req.attrs, response.kind, previewText,
                                      bytesRead, truncated);

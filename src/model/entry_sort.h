@@ -29,6 +29,6 @@ bool EntryLess(const fs::DirEntry& a, const fs::DirEntry& b,
 // Capture the preference once per sort; comparators must not read mutable state.
 bool EntryLess(const fs::DirEntry& a, const fs::DirEntry& b,
                SortColumn col, SortDirection dir, FolderSortMode folders,
-               std::wstring_view parent = {});
+               std::wstring_view parent = {}, bool flat = false);
 
 } // namespace pulse::model

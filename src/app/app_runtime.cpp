@@ -3,6 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
+#include "app_ui_schedule.h"
 #include "archive_navigation.h"
 #include "shell_selection.h"
 #include "../ops/archive.h"
@@ -270,13 +271,32 @@ std::vector<std::wstring> VisibleFolderPaths(const AppState& s) {
 void SyncVisibleWatches(AppState& s) {
     s.systemIntegration.Publish(s);
     const HWND hwnd = s.hwnd;
-    s.watches.Sync(VisibleFolderPaths(s), [&s, hwnd](const std::wstring& path, bool overflow,
-                                              std::vector<fs::DirNotifyEvent> events) {
+    PostMessageW(hwnd, WM_GIT_STATUS_CHANGED, 0, 0);
+    const auto notify = [&s, hwnd](const std::wstring& path, bool overflow,
+                                  std::vector<fs::DirNotifyEvent> events, bool flat) {
         std::lock_guard<std::mutex> lock(s.notify_mu);
         const bool first = s.notify_queue.empty();
-        s.notify_queue.push_back({path, overflow, std::move(events)});
+        s.notify_queue.push_back({path, overflow, std::move(events), flat});
         if (first) PostMessageW(hwnd, WM_UI_KICK, 0, 0);
+    };
+    std::vector<std::wstring> normal_paths, flat_paths;
+    if (const auto* layout = LiveLayout(static_cast<const AppState&>(s))) {
+        std::vector<app::Pane*> visible;
+        if (layout->root) layout->root->CollectPanes(visible);
+        else for (const auto& pane : layout->panes) visible.push_back(pane.get());
+        for (const auto* pane : visible) {
+            const auto* tab = pane ? pane->ActiveTab() : nullptr;
+            if (!tab || tab->current_path.empty() || fs::IsVirtualPath(tab->current_path)) continue;
+            auto& paths = tab->FlatView() ? flat_paths : normal_paths;
+            paths.push_back(tab->current_path);
+        }
+    }
+    s.watches.Sync(normal_paths, [notify](const auto& path, bool overflow, auto events) {
+        notify(path, overflow, std::move(events), false);
     });
+    s.flat_watches.Sync(flat_paths, [notify](const auto& path, bool overflow, auto events) {
+        notify(path, overflow, std::move(events), true);
+    }, true);
 }
 
 void BindCurrentLayout(AppState& s) {
@@ -326,8 +346,8 @@ void SelectLaunchedFile(AppState& s, const ResolvedOpenTarget& target, app::Tab*
     // A filter that currently excludes (or cannot resolve) the requested row
     // must not gain an invisible selection through later listing restoration.
     if (!delivered && !tab->filter_text.empty()) return;
-    tab->pending_selected_name = target.file_leaf;
-    tab->pending_selected_names = {target.file_leaf};
+    tab->pending_selected_name = tab->FlatView() ? fs::NormalizePath(target.file_path) : target.file_leaf;
+    tab->pending_selected_names = {tab->pending_selected_name};
     tab->pending_ensure_selection_visible = true;
 }
 
@@ -418,7 +438,7 @@ D2D1_RECT_F ListRect(const AppState& s) {
     if (tab) {
         // Only project geometry inputs; building the full VM here can recurse
         // through details-panel layout and materialize snapshot-derived data.
-        layout.view_mode = tab->view_mode;
+        layout.view_mode = tab->EffectiveViewMode();
         layout.banner_message = tab->banner_message;
         if (const auto& banner = tab->banner_animation; banner.MatchesPath(tab->current_path)) {
             layout.banner_message = banner.message;
@@ -1620,6 +1640,7 @@ static void PublishReadyPaneProjections(AppState& s) {
         app::FillPaneViewModel(before, *pane, &s.places, submit);
         if (!app::PaneProjectionReady(*tab)) continue;
         app::SyncPaneProjection(*tab, &s.places, submit, true);
+        tab->PruneFileGroupSelection();
         ui::PaneViewModel after;
         app::FillPaneViewModel(after, *pane, &s.places, submit);
         if (tab->pending_view_projection) continue;
@@ -1733,9 +1754,18 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     s.changes.visible_paths.clear();
     s.changes.visible_badges.clear();
     s.home_catalog.FillDriveLabels(s.sidebar);
+    const auto fold_now = app::PaneAnimationTimeMs();
+    const bool animate_sidebar = s.renderer.MotionEnabled() && !s.shot_high_contrast && !ui::IsHighContrast();
+    constexpr int starred_id = static_cast<int>(app::SidebarSectionId::Starred);
+    const bool starred_disclosure_visible = !(s.sidebarHiddenMask & (1u << starred_id)) &&
+        !s.sidebar.starred.empty() && !ui::SidebarRailLayout(
+            s.renderer.EffectiveSidebarWidth(static_cast<float>(s.compositor.Width())), s.scale);
+    s.sidebarStarredAnimation.Tick(s.starredExpanded, fold_now, animate_sidebar && starred_disclosure_visible,
+                                   ui::BinaryTransition::kDisclosureMs);
+    const float starred_progress = s.sidebarStarredAnimation.value;
     ui::WindowViewModel vm = app::BuildWindowViewModel(*s.pane, s.sidebar,
         s.pane->focused, s.maximized, s.darkMode, &s.places, s.sidebarCollapsedMask,
-        s.sidebarHiddenMask, s.starredExpanded, &s.sidebarOrder,
+        s.sidebarHiddenMask, starred_disclosure_visible && starred_progress > 0.0f, &s.sidebarOrder,
         s.sidebarQuickAccessHiddenMask, include_status, ProjectionSubmitter(s));
     vm_profile.Mark(profile::VmPhase::Base);
     vm.details_motion_sampled = true;
@@ -1743,13 +1773,17 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
         s.ctxMenuPrefs.BuiltinOrder(app::BuiltinMenuSurface::RowButtons));
     const auto command_context = BuildCommandContext(s);
     vm.toolbar_order.clear();
-    for (const int command : s.appPrefs.toolbar_order)
-        if (app::FindCommandDescriptor(command)) vm.toolbar_order.push_back(command);
-    s.renderer.SetToolbarOrder(vm.toolbar_order);
-    for (const int command : vm.toolbar_order) {
-        const auto item = app::BuildCommandMenuItem(command, command_context);
-        vm.toolbar_commands.push_back({command, item.text, item.glyph, item.enabled, item.pictogram, item.checked});
+    for (const int command : s.appPrefs.toolbar_order) {
+        if (const auto* program = app::FindToolbarProgram(s.appPrefs.toolbar_programs, command)) {
+            vm.toolbar_commands.push_back({command, app::ToolbarProgramLabel(program->path), app::kToolbarProgramGlyph,
+                true, ui::fluent::MenuPictogram::None, false, program->path});
+        } else if (app::FindCommandDescriptor(command)) {
+            const auto item = app::BuildCommandMenuItem(command, command_context);
+            vm.toolbar_commands.push_back({command, item.text, item.glyph, item.enabled, item.pictogram, item.checked, {}});
+        } else continue;
+        vm.toolbar_order.push_back(command);
     }
+    s.renderer.SetToolbarOrder(vm.toolbar_order);
     vm.can_paste = command_context.can_paste;
     vm.selection_has_drive_root = command_context.selection_has_drive_root;
     constexpr int toolbar_commands[] = {app::CmdCut, app::CmdCopy, app::CmdPaste,
@@ -1764,11 +1798,17 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
         else if (task.phase == ops::OpPhase::Failed) vm.operation_failed = true;
     }
     vm_profile.Mark(profile::VmPhase::Operations);
-    const ULONGLONG fold_now = app::PaneAnimationTimeMs();
     for (auto& group : vm.sidebar) {
         if (group.id == static_cast<int>(app::SidebarSectionId::QuickAccess)) {
-            s.sidebarProjectAnimation.Apply(group, fold_now,
-                s.renderer.MotionEnabled() && !s.shot_high_contrast && !ui::IsHighContrast());
+            s.sidebarProjectAnimation.Apply(group, fold_now, animate_sidebar);
+        } else if (group.id == starred_id && !group.items.empty()) {
+            group.items.front().expanded = s.starredExpanded;
+            group.items.front().disclosure_progress = starred_progress;
+            for (auto& item : group.items) {
+                if (!item.starred_child) continue;
+                item.presence = starred_progress;
+                item.exiting = !s.starredExpanded;
+            }
         }
         group.expansion = group.collapsed ? 0.0f : 1.0f;
         if (const auto it = s.sidebarFoldTracks.find(group.id); it != s.sidebarFoldTracks.end()) {
@@ -2125,13 +2165,17 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     for (auto& slot : vm.pane_slots) {
         s.home_catalog.Fill(slot.pane, &s.places);
         slot.pane.network_discovery_disabled = vm.pane.network_discovery_disabled;
-        if (slot.pane.is_home) {
-            slot.pane.scroll_y = std::clamp(slot.pane.scroll_y, 0.0f, s.renderer.MaxScrollForPane(slot.pane, slot.rect));
+        if (slot.pane.is_home || slot.pane.file_group_positions) {
+            const float maximum = s.renderer.MaxScrollForPane(slot.pane, slot.rect);
+            slot.pane.scroll_y = std::clamp(slot.pane.scroll_y, 0.0f, maximum);
             const auto index = static_cast<int>(&slot - vm.pane_slots.data());
             if (auto* pane = PaneAtSlot(s, index)) {
                 if (auto* tab = pane->ActiveTab()) tab->scroll_y = slot.pane.scroll_y;
             }
-            if (slot.focused) vm.pane.scroll_y = slot.pane.scroll_y;
+            if (slot.focused) {
+                vm.pane.scroll_y = slot.pane.scroll_y;
+                if (slot.pane.file_group_positions) s.scrollTargetY = std::min(s.scrollTargetY, maximum);
+            }
         }
     }
     if (vm.pane.is_home) {
@@ -2313,6 +2357,8 @@ std::wstring TooltipForHover(AppState& s) {
     case R::NavRefresh: return text(I::Refresh);
     case R::BreadcrumbSegment: return s.hoverLabel;
     case R::CustomToolbarCommand: {
+        if (const auto* program = app::FindToolbarProgram(s.appPrefs.toolbar_programs, s.hoverControlIndex))
+            return app::ToolbarProgramLabel(program->path);
         const auto* descriptor = app::FindCommandDescriptor(s.hoverControlIndex);
         if (!descriptor) return L"";
         auto label = l10n::Get(descriptor->label);
@@ -2424,13 +2470,17 @@ std::wstring TooltipForHover(AppState& s) {
                     fs::CloudSyncProbe::Instance().Lookup(full, modified)));
             }
             // Narrow panes drop columns; keep their facts reachable on hover.
-            if (tab->view_mode == ui::ViewMode::Details) {
+            if (tab->EffectiveViewMode() == ui::ViewMode::Details) {
                 using K = ui::MainRenderer::ColumnKind;
                 const uint32_t shown = s.renderer.PaintedColumnMask(std::max(0, s.hoverPaneIndex));
                 auto hidden = [&](K kind) { return shown && !(shown & (1u << static_cast<uint32_t>(kind))); };
                 std::wstring view_kind;
                 app::ParsePulsePath(tab->current_path, &view_kind, nullptr);
                 const bool search = view_kind == L"search";
+                if (tab->FlatView()) {
+                    const auto relative = pulse::path::RelativeParentPath(tab->flat_view_root, full);
+                    if (!relative.empty()) tooltip.append(L"  ").append(relative);
+                }
                 if (search && hidden(K::Path) && !full.empty()) {
                     const size_t slash = full.find_last_of(L'\\');
                     if (slash != std::wstring::npos && slash > 0)

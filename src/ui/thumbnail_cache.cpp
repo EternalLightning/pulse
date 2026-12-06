@@ -5,10 +5,12 @@
 
 #include "thumbnail_cache.h"
 #include "thumbnail_disk_cache.h"
+#include "../common/preview_extensions.h"
 #include "../fs/cloud_state.h"
 #include "../ipc/preview_response.h"
 #include <algorithm>
 #include <chrono>
+#include <cwctype>
 
 namespace pulse::ui {
 namespace {
@@ -271,10 +273,10 @@ bool ThumbnailCache::Prefetch(const std::wstring& path, DWORD attrs, uint32_t pi
     // Restrict speculative work to cheap still-image formats.
     const auto dot = path.find_last_of(L'.');
     if (dot == std::wstring::npos) return true;
-    const auto ext = path.substr(dot);
-    if (_wcsicmp(ext.c_str(), L".jpg") && _wcsicmp(ext.c_str(), L".jpeg") &&
-        _wcsicmp(ext.c_str(), L".png") && _wcsicmp(ext.c_str(), L".bmp") &&
-        _wcsicmp(ext.c_str(), L".webp")) return true;
+    auto ext = path.substr(dot);
+    for (wchar_t& ch : ext) ch = static_cast<wchar_t>(std::towlower(ch));
+    if (!preview::IsJpegExtension(ext) && !preview::IsOneOf(ext, {L".png", L".bmp", L".webp"}))
+        return true;
     std::lock_guard lock(mutex_);
     const auto key = Key(path, pixels, modified, size) + L":thumbnail";
     if (items_.contains(key) || pending_.contains(key)) return true;

@@ -83,10 +83,6 @@ bool Append(std::wstring& dest, std::wstring_view text) {
     return true;
 }
 
-bool Separator(std::wstring& dest) {
-    return dest.empty() || dest.back() == L'\n' || Append(dest, L"\n");
-}
-
 bool Namespace(std::wstring_view ns, std::wstring_view family) {
     constexpr std::wstring_view transitional = L"http://schemas.openxmlformats.org/";
     constexpr std::wstring_view strict = L"http://purl.oclc.org/ooxml/";
@@ -136,7 +132,8 @@ bool Classify(std::wstring_view type, Part& part) {
 struct Element { std::wstring name; bool word = false; bool drawing = false; bool sheet = false; bool ppt = false; };
 
 HRESULT ReadPart(const Part& part, ULONGLONG& remaining, std::vector<std::wstring>& shared,
-                 size_t& shared_chars, std::wstring& output, DocumentLiteralMatch& match, DocumentReadMetrics& metrics) {
+                 size_t& shared_chars, std::wstring& output, DocumentLiteralMatch& match,
+                 DocumentReadMetrics& metrics, size_t prefix_limit) {
     DocumentMetricScope timing(metrics.parts_inclusive_us);
     DocumentMetricScope opening(metrics.part_open_us);
     ComPtr<IStream> source;
@@ -161,6 +158,13 @@ HRESULT ReadPart(const Part& part, ULONGLONG& remaining, std::vector<std::wstrin
     bool in_cell = false;
     bool in_item = false;
     unsigned phonetic_depth = 0;
+    const auto append_output = [&](std::wstring_view text) {
+        if (prefix_limit) text = text.substr(0, prefix_limit - output.size());
+        return Append(output, text);
+    };
+    const auto separate_output = [&] {
+        return output.empty() || output.back() == L'\n' || append_output(L"\n");
+    };
     auto end_element = [&](const Element& element) -> HRESULT {
         if (element.sheet && element.name == L"rPh") --phonetic_depth;
         if (part.kind == Kind::Shared && element.sheet && element.name == L"si") {
@@ -179,15 +183,15 @@ HRESULT ReadPart(const Part& part, ULONGLONG& remaining, std::vector<std::wstrin
                     index = index * 10 + static_cast<size_t>(ch - L'0');
                 }
                 if (index >= shared.size()) return kInvalid;
-                if (!Append(output, shared[index])) return kLimit;
-            } else if (!Append(output, cell)) return kLimit;
-            if (!Separator(output)) return kLimit;
+                if (!append_output(shared[index])) return kLimit;
+            } else if (!append_output(cell)) return kLimit;
+            if (!separate_output()) return kLimit;
             in_cell = false;
         }
         if ((element.word && element.name == L"p") || (element.drawing && element.name == L"p") ||
             (part.kind == Kind::PptComments && element.ppt && element.name == L"text") ||
             (part.kind == Kind::XComments && element.sheet && element.name == L"comment")) {
-            if (!Separator(output)) return kLimit;
+            if (!separate_output()) return kLimit;
         }
         return S_OK;
     };
@@ -226,11 +230,11 @@ HRESULT ReadPart(const Part& part, ULONGLONG& remaining, std::vector<std::wstrin
                 cell_type = Attribute(reader.Get(), L"t");
             }
             if (part.kind == Kind::Workbook && element.sheet && element.name == L"sheet") {
-                if (!Append(output, Attribute(reader.Get(), L"name")) || !Separator(output)) return kLimit;
+                if (!append_output(Attribute(reader.Get(), L"name")) || !separate_output()) return kLimit;
             }
             if ((element.word && (element.name == L"tab" || element.name == L"br" || element.name == L"cr")) ||
                 (element.drawing && element.name == L"br")) {
-                if (!Append(output, L"\n")) return kLimit;
+                if (!append_output(L"\n")) return kLimit;
             }
             if (reader->IsEmptyElement()) {
                 if (FAILED(hr = end_element(element))) return hr;
@@ -255,16 +259,18 @@ HRESULT ReadPart(const Part& part, ULONGLONG& remaining, std::vector<std::wstrin
                        (part.kind == Kind::Slide && element.drawing && element.name == L"t") ||
                        (part.kind == Kind::PptComments && element.ppt && element.name == L"text") ||
                        (part.kind == Kind::XComments && !phonetic_depth && element.sheet && element.name == L"t")) {
-                if (!Append(output, text)) return kLimit;
+                if (!append_output(text)) return kLimit;
             }
         }
+        if (prefix_limit && output.size() == prefix_limit) return S_FALSE;
     }
     if (FAILED(hr)) return hr;
     if (!root_seen || !stack.empty() || in_cell || in_item) return kInvalid;
-    return Separator(output) ? S_OK : kLimit;
+    return separate_output() ? S_OK : kLimit;
 }
 
-HRESULT Extract(const std::wstring& path, std::wstring& output, DocumentLiteralMatch& match, DocumentReadMetrics& metrics) {
+HRESULT Extract(const std::wstring& path, std::wstring& output, DocumentLiteralMatch& match,
+                DocumentReadMetrics& metrics, size_t prefix_limit) {
     DocumentMetricScope package_timing(metrics.package_us);
     ComPtr<IOpcFactory> factory;
     HRESULT hr = CoCreateInstance(__uuidof(OpcFactory), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
@@ -311,9 +317,9 @@ HRESULT Extract(const std::wstring& path, std::wstring& output, DocumentLiteralM
     std::vector<std::wstring> shared;
     size_t shared_chars = 0;
     for (const Part& part : parts) {
-        hr = ReadPart(part, remaining, shared, shared_chars, output, match, metrics);
+        hr = ReadPart(part, remaining, shared, shared_chars, output, match, metrics, prefix_limit);
         if (FAILED(hr)) return hr;
-        if (hr == S_FALSE || match.Found(output)) return S_OK;
+        if (hr == S_FALSE || (prefix_limit && output.size() == prefix_limit) || match.Found(output)) return S_OK;
     }
     return S_OK;
 }
@@ -321,14 +327,16 @@ HRESULT Extract(const std::wstring& path, std::wstring& output, DocumentLiteralM
 }
 
 HRESULT ExtractOfficeOpenXml(const std::wstring& path, std::wstring& output,
-                            std::wstring_view stop_needle, bool case_sensitive, DocumentReadMetrics* metrics) {
+                            std::wstring_view stop_needle, bool case_sensitive, DocumentReadMetrics* metrics,
+                            size_t prefix_chars) {
     DocumentReadMetrics local_metrics;
     if (metrics) *metrics = {};
     output.clear();
     try {
         std::wstring result;
         DocumentLiteralMatch match(stop_needle, case_sensitive);
-        const HRESULT hr = Extract(path, result, match, metrics ? *metrics : local_metrics);
+        const size_t prefix_limit = prefix_chars ? (std::min)(prefix_chars, kMaxChars - 1) + 1 : 0;
+        const HRESULT hr = Extract(path, result, match, metrics ? *metrics : local_metrics, prefix_limit);
         if (SUCCEEDED(hr)) output.swap(result);
         return hr;
     } catch (const std::bad_alloc&) {

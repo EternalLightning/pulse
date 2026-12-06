@@ -75,7 +75,7 @@ enum MenuCmd : int {
     CmdTabGroupNewTab = 98,
     CmdTabGroupUngroup,
     CmdTabGroupClose,
-    CmdDetailsPanel,        // view menu: right details panel toggle
+    CmdDetailsPanel,        // toolbar: right details panel toggle
     CmdDetailsComputeSize,  // details "更多": compute folder size in place
     CmdDetailsShellMenu,    // details "更多": open the Explorer context menu
     CmdTabNewRight,         // tab menu: new tab to the right
@@ -142,6 +142,8 @@ enum MenuCmd : int {
     CmdPasteShortcut = 5802,
     CmdExpandFileGroups = 5803,
     CmdCollapseFileGroups = 5804,
+    CmdFlatView = 5805,
+    CmdEjectDrive = 5806,
     // Explorer integration (优化.md §7): registry static verbs bound to the
     // current selection (+index into the StaticVerb list) and pulse_shell
     // IContextMenu session items (+host menu id, up to 0x7FFF).
@@ -170,6 +172,7 @@ std::vector<ui::FluentMenuItem> BuildItemMenu(bool can_undo, const std::wstring&
                                               bool folder = false);
 void OrganizeItemMenu(std::vector<ui::FluentMenuItem>& items);
 void RestrictDriveItemMenu(std::vector<ui::FluentMenuItem>& items, bool single_drive);
+void AppendEjectDriveCommand(std::vector<ui::FluentMenuItem>& items, bool optical_drive);
 
 struct Tab;
 std::wstring TextCompareMenuPath(const Tab& tab);
@@ -199,15 +202,17 @@ std::vector<ui::FluentMenuItem> BuildBackgroundMenu(bool can_paste, bool can_und
                                                     const std::wstring& undo_label,
                                                     bool can_paste_shortcut = false);
 std::vector<ui::FluentMenuItem> BuildHomeBackgroundMenu();
+enum class FileGroupsMenuState { Expanded, Collapsed, Mixed };
+
 struct BackgroundViewOptions {
     ui::ViewMode view_mode = ui::ViewMode::Details;
     ui::SortColumn sort_column = ui::SortColumn::Name;
     ui::SortDirection sort_direction = ui::SortDirection::Asc;
     ui::GroupMode group_mode = ui::GroupMode::Auto;
     ui::SortDirection group_direction = ui::SortDirection::Desc;
-    std::optional<bool> file_groups_collapsed;
+    std::optional<FileGroupsMenuState> file_groups;
     int folder_sort = 0; // 0 folders first, 1 follow direction, 2 mixed
-    bool details_panel = false;
+    std::optional<bool> flat_view;
     bool can_sort = true;
     bool indexed_search = false;
     bool show_path = false;
@@ -226,16 +231,18 @@ std::vector<ui::FluentMenuItem> BuildRecyclePlaceMenu(bool can_empty);
 // Toolbar "新建▾" dropdown (reuses the same FluentMenu component).
 std::vector<ui::FluentMenuItem> BuildNewMenu();
 
-std::vector<ui::FluentMenuItem> BuildBreadcrumbMenu(bool filesystem, bool drive = false);
+std::vector<ui::FluentMenuItem> BuildBreadcrumbMenu(bool filesystem, bool drive = false,
+                                                   bool optical_drive = false);
 
 // Split-button layout presets.
 std::vector<ui::FluentMenuItem> BuildSplitMenu(int current_preset, const CommandContext& context = {});
 std::vector<ui::FluentMenuItem> BuildDirectorySyncMenu(const CommandContext& context);
 std::vector<ui::FluentMenuItem> BuildViewMenu(ui::ViewMode current_mode,
-                                              bool details_panel = false);
+                                              std::optional<bool> flat_view = std::nullopt,
+                                              std::optional<bool> terminal_panel = std::nullopt);
 std::vector<ui::FluentMenuItem> BuildGroupingMenu(ui::GroupMode mode,
                                                 ui::SortDirection direction, bool enabled,
-                                                std::optional<bool> collapsed = std::nullopt);
+                                                std::optional<FileGroupsMenuState> state = std::nullopt);
 
 // Ctrl+K / address omnibar: verbs + index hits + recent folders at the end.
 struct OmnibarQuery {

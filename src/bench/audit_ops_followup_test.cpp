@@ -354,7 +354,25 @@ void PermanentPlanScaling(const fs::path& root) {
         bool ordered = plan.targets.size() == count;
         for (size_t i = 0; ordered && i < count; ++i) ordered = plan.targets[i].path == request.sources[i];
         Check(error.empty() && ordered, "large permanent sibling selection retains every target in request order");
+
+        std::vector<std::wstring> confirmed;
+        confirmed.reserve(count);
+        for (auto it = request.sources.rbegin(); it != request.sources.rend(); ++it)
+            confirmed.push_back(pulse::fs::NormalizePath(*it));
+        const auto match_start = Clock::now();
+        const bool complete = IsDeleteSnapshotComplete(plan, confirmed);
+        const auto logical = MapDeletedTargets(plan, confirmed);
+        const auto match_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - match_start);
+        std::cout << "[TIME] " << count << " confirmed delete paths matched in " << match_elapsed.count() << " ms\n";
+        Check(complete && logical == request.sources, "bulk confirmations match normalized paths in request order");
     }
+
+    DeletePlan pair;
+    pair.targets = {{L"original.txt", {L"C:\\fixture\\$Rpair", L"C:\\fixture\\$Ipair"}, DeleteDisposition::Permanent, {}}};
+    const std::vector<std::wstring> partial{L"C:/fixture/$Rpair", L"C:\\fixture\\$ipair"};
+    Check(!IsDeleteSnapshotComplete(pair, partial) &&
+        MapDeletedTargets(pair, partial) == std::vector<std::wstring>{L"original.txt"},
+        "unconfirmed case-distinct metadata keeps a recycle pair incomplete");
 }
 void RemoteLikeDeletionPlan() {
     using namespace pulse;

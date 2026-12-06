@@ -32,6 +32,9 @@ inline constexpr wchar_t kColumnsViewGlyph[] = L"\xF309";
 inline constexpr wchar_t kAdvancedSearchGlyph[] = L"\xF30A";
 inline constexpr wchar_t kOperationCenterGlyph[] = L"\xF30B";
 inline constexpr wchar_t kCustomizeCommandsGlyph[] = L"\xF30C";
+inline constexpr wchar_t kTilesViewGlyph[] = L"\xF30D";
+inline constexpr wchar_t kListViewGlyph[] = L"\xF30E";
+inline constexpr wchar_t kEjectGlyph[] = L"\u23CF";
 
 enum class Icon {
     None, Add, Close, Minimize, Maximize, Restore, Back, Forward, Up,
@@ -44,7 +47,7 @@ enum class Icon {
     Undo, SelectAll, InvertSelection, Terminal, NewFolder, Library, Applications,
     LayoutSingle, LayoutStacked, LayoutThree, LayoutFour, Details, Content,
     DisplayAlias, LinkedBrowsing, Sync, EmbeddedTerminal, NewItem, Properties, CopyPath,
-    AdvancedSearch, OperationCenter, CustomizeCommands, Group, Count
+    AdvancedSearch, OperationCenter, CustomizeCommands, Group, Tiles, Eject, Count
 };
 
 inline int WorkspaceSvg(Icon icon) noexcept {
@@ -126,12 +129,15 @@ inline Icon FromGlyph(std::wstring_view glyph) noexcept {
     case kPropertiesGlyph[0]: return Icon::Properties;
     case kCopyPathGlyph[0]: return Icon::CopyPath;
     case kNewItemGlyph[0]: return Icon::NewItem;
-    case kDetailsViewGlyph[0]: return Icon::Details;
+    case kDetailsViewGlyph[0]: return Icon::List;
+    case kListViewGlyph[0]: return Icon::Details;
     case kContentViewGlyph[0]: return Icon::Content;
     case kColumnsViewGlyph[0]: return Icon::Columns;
     case kAdvancedSearchGlyph[0]: return Icon::AdvancedSearch;
     case kOperationCenterGlyph[0]: return Icon::OperationCenter;
     case kCustomizeCommandsGlyph[0]: return Icon::CustomizeCommands;
+    case kTilesViewGlyph[0]: return Icon::Tiles;
+    case kEjectGlyph[0]: return Icon::Eject;
     case L'\xE790': return Icon::Palette;
     case L'\xE9E9': case L'\xE8A4': return Icon::Sliders;
     case L'\xE7BA': return Icon::Warning;
@@ -259,6 +265,9 @@ inline ID2D1PathGeometry* BuildGeometry(ID2D1Factory* factory, Icon icon,
     case Icon::Back: line(5,12,19,12); path({{10.5f,6.5f},{5,12},{10.5f,17.5f}}); break;
     case Icon::Forward: line(5,12,19,12); path({{13.5f,6.5f},{19,12},{13.5f,17.5f}}); break;
     case Icon::Up: line(12,5,12,19); path({{6.5f,10.5f},{12,5},{17.5f,10.5f}}); break;
+    case Icon::Eject:
+        begin(12,4.5f); to(20,14); to(4,14); end(true);
+        line(4,19.5f,20,19.5f); break;
     case Icon::ChevronRight: path({{9,6},{15,12},{9,18}}); break;
     case Icon::ChevronLeft: path({{15,6},{9,12},{15,18}}); break;
     case Icon::ChevronDown: path({{6,9},{12,15},{18,9}}); break;
@@ -349,10 +358,19 @@ inline ID2D1PathGeometry* BuildGeometry(ID2D1Factory* factory, Icon icon,
         path({{3,16},{12,21},{21,16}});
         break;
     case Icon::Filter: path({{4,4.5f},{20,4.5f},{14,12},{14,18.5f},{10,20.5f},{10,12},{4,4.5f}}); break;
-    case Icon::List: case Icon::Content:
+    case Icon::List:
         line(9,5,21,5); line(9,12,21,12); line(9,19,21,19); dot(4,5); dot(4,12); dot(4,19); break;
+    case Icon::Content:
+        box(3,8,10,16,2); line(13,9,21,9); line(13,15,19,15); break;
+    case Icon::Tiles:
+        for (const float x : {2.0f, 13.0f}) {
+            box(x,5,x+9,19,2);
+            line(x+2.5f,10,x+6.5f,10);
+            line(x+2.5f,14,x+6.5f,14);
+        }
+        break;
     case Icon::Details:
-        for (const float y : {5.0f, 12.0f, 19.0f}) { line(3,y,10,y); line(14,y,21,y); }
+        for (const float y : {4.5f, 9.5f, 14.5f, 19.5f}) { line(3,y,10,y); line(14,y,21,y); }
         break;
     case Icon::Grid: case Icon::Applications:
         box(3,3,10,10,2.5f); box(14,3,21,10,2.5f); box(3,14,10,21,2.5f); box(14,14,21,21,2.5f); break;
@@ -394,10 +412,15 @@ inline ID2D1PathGeometry* BuildGeometry(ID2D1Factory* factory, Icon icon,
     case Icon::Undo:
         path({{8,4},{3,9},{8,14}}); line(3,9,15,9);
         begin(15,9); curve(23,9,23,20,15,20); to(11,20); end(); break;
+    // Selection shapes from Pulse upstream.
     case Icon::SelectAll:
-        box(3,3,21,21,3); line(8,3,8,21); line(16,3,16,21); line(3,8,21,8); line(3,16,21,16); break;
+        box(4,4,20,20,3); path({{8,12.4f},{11,15.4f},{16,9.4f}}); break;
     case Icon::InvertSelection:
-        circle(12,12,9); line(12,3,12,21); line(4,8,12,8); line(3,12,12,12); line(4,16,12,16); break;
+        box(4,4,20,20,3); line(4.8f,19.2f,19.2f,4.8f);
+        sink->SetSegmentFlags(D2D1_PATH_SEGMENT_FORCE_UNSTROKED);
+        sink->BeginFigure(point(20,7), D2D1_FIGURE_BEGIN_FILLED);
+        to(20,17); curve(20,18.66f,18.66f,20,17,20); to(7,20); end(true);
+        break;
     case Icon::Terminal:
         box(3,4,21,20,3); path({{6,8},{10,12},{6,16}}); line(13,16,18,16); break;
     case Icon::EmbeddedTerminal:
@@ -460,6 +483,20 @@ inline ID2D1PathGeometry* GeometryFor(ID2D1RenderTarget* target, Icon icon) noex
     return geometry;
 }
 
+inline void PaintGeometry(ID2D1RenderTarget* target, ID2D1Brush* brush,
+                         ID2D1StrokeStyle* stroke, ID2D1Geometry* geometry,
+                         Icon icon, float width) noexcept {
+    if (icon == Icon::InvertSelection) {
+        const float opacity = brush->GetOpacity();
+        brush->SetOpacity(opacity * 0.35f);
+        target->FillGeometry(geometry, brush);
+        brush->SetOpacity(opacity);
+    } else if (icon == Icon::StarFilled || icon == Icon::More) {
+        target->FillGeometry(geometry, brush);
+    }
+    if (icon != Icon::More) target->DrawGeometry(geometry, brush, width, stroke);
+}
+
 inline bool Draw(ID2D1RenderTarget* target, ID2D1Brush* brush,
                   ID2D1StrokeStyle* stroke, Icon icon, D2D1_RECT_F bounds,
                   float opacity = 1.0f) noexcept {
@@ -477,8 +514,7 @@ inline bool Draw(ID2D1RenderTarget* target, ID2D1Brush* brush,
     target->SetTransform(D2D1::Matrix3x2F::Scale(side/kCanvas,side/kCanvas) *
         D2D1::Matrix3x2F::Translation((bounds.left+bounds.right-side)*0.5f,
                                      (bounds.top+bounds.bottom-side)*0.5f) * previous);
-    if (icon == Icon::StarFilled || icon == Icon::More) target->FillGeometry(geometry,brush);
-    if (icon != Icon::More) target->DrawGeometry(geometry,brush,kStroke,stroke);
+    PaintGeometry(target, brush, stroke, geometry, icon, kStroke);
     target->SetTransform(previous);
     brush->SetOpacity(previous_opacity);
     return true;

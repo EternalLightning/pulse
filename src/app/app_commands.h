@@ -65,6 +65,7 @@ void SetViewMode(AppState& s, ui::ViewMode mode, bool direct_manipulation = fals
 void ShowViewDropdown(AppState& s, int pane_index);
 void ShowSortDropdown(AppState& s);
 void ShowGroupDropdown(AppState& s);
+void ToggleFileGroup(AppState& s, int group);
 void ShowToolbarMore(AppState& s);
 void ShowToolbarContextMenu(AppState& s, POINT screen_pt, int command);
 void ShowOmnibar(AppState& s, OmnibarMode mode);

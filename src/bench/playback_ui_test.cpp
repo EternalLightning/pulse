@@ -439,19 +439,32 @@ struct QuickPreviewPlaybackProbe {
         if (state.ready) {
             Check(Until([&] { return q.video_.Snapshot().position > 2000000; }),
                 "production space preview advances video playback");
-            q.Render(); Pump(100);
-            bool visible_child = false;
-            EnumChildWindows(q.hwnd_, [](HWND child, LPARAM context) -> BOOL {
-                wchar_t name[64]{}; GetClassNameW(child, name, ARRAYSIZE(name));
-                RECT rect{}; GetWindowRect(child, &rect);
-                if (wcscmp(name, L"Pulse.VideoPreview") == 0 && IsWindowVisible(child) &&
-                    rect.right > rect.left && rect.bottom > rect.top)
-                    *reinterpret_cast<bool*>(context) = true;
-                return TRUE;
-            }, reinterpret_cast<LPARAM>(&visible_child));
+            const bool visible_child = Until([&] {
+                bool visible = false;
+                EnumChildWindows(q.hwnd_, [](HWND child, LPARAM context) -> BOOL {
+                    wchar_t name[64]{}; GetClassNameW(child, name, ARRAYSIZE(name));
+                    RECT rect{}; GetWindowRect(child, &rect);
+                    if (wcscmp(name, L"Pulse.VideoPreview") == 0 && IsWindowVisible(child) &&
+                        rect.right > rect.left && rect.bottom > rect.top)
+                        *reinterpret_cast<bool*>(context) = true;
+                    return TRUE;
+                }, reinterpret_cast<LPARAM>(&visible));
+                return visible;
+            });
             Check(q.visible() && visible_child, "video render child is visible with nonempty bounds");
             SendMessageW(q.hwnd_, WM_KEYDOWN, VK_SPACE, 0); Pump(300);
             Check(q.visible() && !q.video_.Snapshot().playing, "space pauses video without closing preview");
+            const SUBCLASSPROC count_paint = [](HWND window, UINT msg, WPARAM wp, LPARAM lp,
+                                               UINT_PTR, DWORD_PTR state) -> LRESULT {
+                if (msg == WM_PAINT) ++*reinterpret_cast<unsigned*>(state);
+                return DefSubclassProc(window, msg, wp, lp);
+            };
+            unsigned idle_paints = 0;
+            const bool counting = SetWindowSubclass(q.hwnd_, count_paint, 1,
+                reinterpret_cast<DWORD_PTR>(&idle_paints)) != FALSE;
+            Pump(350);
+            if (counting) RemoveWindowSubclass(q.hwnd_, count_paint, 1);
+            Check(counting && idle_paints <= 2, "paused video does not repaint on a periodic timer");
             Capture(q, L"build\\playback-check\\target-video-controls.bmp");
         }
         q.Close(); DestroyWindow(owner); Pump(800);

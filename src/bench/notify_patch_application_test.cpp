@@ -14,6 +14,8 @@
 #include <cstring>
 #include <mutex>
 
+LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+
 int main(int argc, char** argv) {
     using namespace pulse;
     OleInitialize(nullptr);
@@ -90,6 +92,56 @@ int main(int argc, char** argv) {
         } while (GetTickCount64() < deadline);
         return false;
     };
+    if (argc == 2 && strcmp(argv[1], "--wake-only") == 0) {
+        reset();
+        SetWindowLongPtrW(s.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&s));
+        constexpr ULONGLONG untouched_poll = 1;
+        s.last_unc_poll = untouched_poll;
+        const auto receive = [&](UINT type, WPARAM timer = 0) {
+            const auto limit = GetTickCount64() + 5000;
+            MSG message{};
+            while (GetTickCount64() < limit) {
+                if (!PeekMessageW(&message, s.hwnd, type, type, PM_REMOVE)) {
+                    Sleep(5);
+                    continue;
+                }
+                if (timer && message.wParam != timer) continue;
+                WndProc(s.hwnd, message.message, message.wParam, message.lParam);
+                return true;
+            }
+            return false;
+        };
+        {
+            std::lock_guard lock(s.notify_mu);
+            s.notify_queue.push_back({path, false, {{FILE_ACTION_ADDED, L"b.txt", {}}}, false});
+        }
+        PostMessageW(s.hwnd, WM_UI_KICK, 0, 0);
+        check(receive(WM_UI_KICK) && receive(WM_UI_KICK) &&
+              first.EntryCount() == 2 && second.EntryCount() == 2,
+              "watch notification and worker completion publish both panes without a maintenance tick");
+        check(s.last_unc_poll == untouched_poll, "notification handling leaves unrelated polling untouched");
+        {
+            std::lock_guard lock(s.notify_mu);
+            s.notify_queue.push_back({path, false, {{FILE_ACTION_MODIFIED, L"b.txt", {}}}, false});
+        }
+        PostMessageW(s.hwnd, WM_UI_KICK, 0, 0);
+        check(receive(WM_UI_KICK) && s.ui_schedule.directory_patch_due != 0 &&
+            s.ui_schedule.deadline <= s.ui_schedule.directory_patch_due,
+            "modification schedules a coalesced deadline");
+        KillTimer(s.hwnd, kTimerUi);
+        check(receive(WM_TIMER, kTimerUiDeadline) && receive(WM_UI_KICK) && s.size_patches.empty() &&
+              s.ui_schedule.directory_patch_due == 0 && s.last_unc_poll == untouched_poll,
+              "coalesced modification completes through its deadline and worker wake");
+        s.worker.Stop();
+        SetWindowLongPtrW(s.hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(s.hwnd);
+        s.hwnd = nullptr;
+        DeleteFileW(added.c_str());
+        RemoveDirectoryW(path.c_str());
+        owned.reset();
+        OleUninitialize();
+        return failures ? 1 : 0;
+    }
     const bool projection_only = argc == 2 && strcmp(argv[1], "--projection-only") == 0;
     const bool case_names_only = argc == 2 && strcmp(argv[1], "--case-sensitive-names-only") == 0;
     if (case_names_only) {

@@ -41,13 +41,21 @@ void AppendShellSection(std::vector<ui::FluentMenuItem>& items,
     const bool has_shortcut_location = std::any_of(items.begin(), items.end(), [](const auto& item) {
         return item.command == CmdOpenShortcutLocation;
     });
+    const bool has_eject = std::any_of(items.begin(), items.end(), [](const auto& item) {
+        return item.command == CmdEjectDrive;
+    });
     const auto has_builtin = [&](const ShellMenuEntry& entry) {
         const auto verb = ipc::ToLowerVerb(entry.verb);
         if (has_quick_access && (verb == L"pintohome" || verb == L"unpinfromhome")) return true;
-        if (!has_shortcut_location) return false;
+        if (!has_shortcut_location && !has_eject) return false;
+        if (has_shortcut_location && (verb == L"opencontaining" || verb == L"opencontainingfolder" ||
+            verb == L"openfilelocation" || ipc::ToLowerVerb(entry.clsid) == ipc::kOpenContainingFolderClsid)) return true;
+        if (has_eject && verb == L"eject") return true;
+        if (!verb.empty() || !entry.clsid.empty() || !entry.children.empty()) return false;
+        // Some native rows provide only a caption.
         const auto label = ipc::NormalizeCatalogText(entry.text);
-        return verb == L"opencontaining" || verb == L"opencontainingfolder" ||
-            label == L"openfilelocation" || label == L"打开文件所在的位置";
+        return (has_eject && (label == L"eject" || label == L"弹出")) ||
+            (has_shortcut_location && (label == L"openfilelocation" || label == L"打开文件所在的位置"));
     };
     std::unordered_set<int> seen_commands;
     for (const auto& item : items)

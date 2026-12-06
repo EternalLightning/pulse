@@ -8,6 +8,10 @@
 #include <windows.h>
 
 namespace pulse {
+inline constexpr UINT WM_FOLDER_SIZES_CHANGED = WM_APP + 112;
+inline constexpr UINT WM_GIT_STATUS_CHANGED = WM_APP + 113;
+inline constexpr UINT WM_MAIN_VISIBILITY_CHANGED = WM_APP + 114;
+
 struct AppState;
 struct AppCore;
 bool BeginUiFrame(AppState& s);

@@ -276,6 +276,7 @@ enum class StringId : UINT {
     DateGroupOneFormat = IDS_DATE_GROUP_ONE_FORMAT,
     FileGroupsExpandAll = IDS_FILE_GROUPS_EXPAND_ALL,
     FileGroupsCollapseAll = IDS_FILE_GROUPS_COLLAPSE_ALL,
+    EjectDrive = IDS_EJECT_DRIVE,
     SettingsWindowEffect = IDS_SETTINGS_WINDOW_EFFECT,
     SettingsWindowEffectDesc = IDS_SETTINGS_WINDOW_EFFECT_DESC,
     EffectNone = IDS_EFFECT_NONE,
@@ -316,6 +317,11 @@ enum class StringId : UINT {
     PreviewNoHandler = IDS_PREVIEW_NO_HANDLER,
     PreviewFileUnavailable = IDS_PREVIEW_FILE_UNAVAILABLE,
     PreviewCannotRender = IDS_PREVIEW_CANNOT_RENDER,
+    PreviewUnblockTitle = IDS_PREVIEW_UNBLOCK_TITLE,
+    PreviewUnblockMessage = IDS_PREVIEW_UNBLOCK_MESSAGE,
+    PreviewUnblockConfirm = IDS_PREVIEW_UNBLOCK_CONFIRM,
+    PreviewUnblockCancel = IDS_PREVIEW_UNBLOCK_CANCEL,
+    PreviewUnblockFailed = IDS_PREVIEW_UNBLOCK_FAILED,
     Close = IDS_CLOSE,
     ThisPc = IDS_THIS_PC,
     StarredItems = IDS_STARRED_ITEMS,
@@ -683,6 +689,7 @@ enum class StringId : UINT {
     DeleteReasonExplicit = IDS_DELETE_REASON_EXPLICIT,
     DeleteReasonRecycle = IDS_DELETE_REASON_RECYCLE,
     DeleteReasonNetwork = IDS_DELETE_REASON_NETWORK,
+    DeleteReasonRemovable = IDS_DELETE_REASON_REMOVABLE,
     DeleteCountFormat = IDS_DELETE_COUNT_FORMAT,
     DeleteMoreFormat = IDS_DELETE_MORE_FORMAT,
     DeleteMixedWarning = IDS_DELETE_MIXED_WARNING,
@@ -1798,6 +1805,7 @@ enum class StringId : UINT {
     PickerWindowsDialog = IDS_PICKER_WINDOWS_DIALOG,
     PickerPulseFolder = IDS_PICKER_PULSE_FOLDER,
     PickerSubmitFailed = IDS_PICKER_SUBMIT_FAILED,
+    PickerSelectionTooLarge = IDS_PICKER_SELECTION_TOO_LARGE,
     PickerNoSelection = IDS_PICKER_NO_SELECTION,
     PickerConfirmationPending = IDS_PICKER_CONFIRMATION_PENDING,
     PickerUnavailable = IDS_PICKER_UNAVAILABLE,
@@ -1807,6 +1815,7 @@ enum class StringId : UINT {
     PickerBridgeConflict = IDS_PICKER_BRIDGE_CONFLICT,
     PickerOverwriteTitle = IDS_PICKER_OVERWRITE_TITLE,
     PickerOverwriteMessage = IDS_PICKER_OVERWRITE_MESSAGE,
+    FlatView = IDS_FLAT_VIEW,
 };
 
 bool IsLanguageId(std::wstring_view id) noexcept;

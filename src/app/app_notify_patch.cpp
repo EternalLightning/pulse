@@ -3,6 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
+#include "app_ui_schedule.h"
 #include "app_internal.h"
 #include "app_column_view.h"
 #include "entry_order_hold.h"
@@ -49,7 +50,7 @@ bool PublishNotifyPatch(AppState& s, const app::NotifyPatchRequest& request, boo
     bool stale = false;
     ForEachPane(s, [&](app::Pane& pane) {
         auto* tab = pane.ActiveTab();
-        if (!tab || tab->current_path != path) return;
+        if (!tab || tab->FlatView() || tab->current_path != path) return;
         const auto found = std::find_if(request.targets.begin(), request.targets.end(),
             [&](const auto& target) { return target.tab == tab; });
         if (found == request.targets.end() || found->snapshot != tab->snapshot ||
@@ -135,7 +136,7 @@ bool QueueNotifiesToVisible(AppState& s, const std::wstring& path,
     bool unavailable = false;
     ForEachPane(s, [&](app::Pane& pane) {
         auto* tab = pane.ActiveTab();
-        if (!tab || tab->current_path != path) return;
+        if (!tab || tab->FlatView() || tab->current_path != path) return;
         if (!tab->snapshot || tab->loading || s.explicit_entry_refreshes.contains(tab)) {
             unavailable = true;
             return;
@@ -150,9 +151,11 @@ bool QueueNotifiesToVisible(AppState& s, const std::wstring& path,
     if (!s.worker.EnqueueIo([request, events] {
             request->resolved = app::ResolveDirNotifies(request->path, events);
             app::BuildNotifyProjections(*request);
-        }, [request, mailbox] {
+        }, [request, mailbox, hwnd = s.hwnd] {
             std::lock_guard lock(mailbox->mutex);
+            const bool first = mailbox->completed.empty();
             mailbox->completed.push_back(request);
+            if (first) PostMessageW(hwnd, WM_UI_KICK, 0, 0);
         })) {
         state.pending.erase(path);
         return false;
@@ -166,6 +169,7 @@ void DrainNotifyPatches(AppState& s) {
         std::lock_guard lock(s.notify_patches.mailbox->mutex);
         completed.swap(s.notify_patches.mailbox->completed);
     }
+    bool updated = false;
     for (const auto& request : completed) {
         auto found = s.notify_patches.pending.find(request->path);
         if (found == s.notify_patches.pending.end() ||
@@ -175,7 +179,11 @@ void DrainNotifyPatches(AppState& s) {
         if (!PublishNotifyPatch(s, *request, queued.empty()) ||
             (!queued.empty() && !QueueNotifiesToVisible(s, request->path, queued)))
             FallbackNotifyPatch(s, request->path);
-        if (s.hwnd) InvalidateRect(s.hwnd, nullptr, FALSE);
+        updated = true;
+    }
+    if (updated && s.hwnd) {
+        PostMessageW(s.hwnd, WM_GIT_STATUS_CHANGED, 0, 0);
+        InvalidateRect(s.hwnd, nullptr, FALSE);
     }
 }
 

@@ -12,13 +12,13 @@
 namespace pulse::app {
 inline fs::SnapshotPtr ProjectDirectorySnapshot(const fs::SnapshotPtr& source,
     const std::wstring& path, ui::SortColumn column, ui::SortDirection direction,
-    FolderSortMode folders, const std::function<bool()>& cancelled = {}) {
+    FolderSortMode folders, const std::function<bool()>& cancelled = {}, bool flat = false) {
     if (!source || (cancelled && cancelled())) return {};
     size_t comparisons = 0;
     struct Cancelled {};
     const auto less = [&](const fs::DirEntry& left, const fs::DirEntry& right) {
         if ((++comparisons & 8191u) == 0 && cancelled && cancelled()) throw Cancelled{};
-        return EntryLess(left, right, column, direction, folders, path);
+        return EntryLess(left, right, column, direction, folders, path, flat);
     };
     try {
         if (std::is_sorted(source->begin(), source->end(), less)) return source;

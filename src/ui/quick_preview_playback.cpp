@@ -14,7 +14,6 @@
 namespace pulse::ui {
 namespace {
 constexpr UINT_PTR kAnimationTimer = 7;
-constexpr UINT_PTR kVideoTimer = 8;
 constexpr UINT_PTR kScrubTimer = 9;
 constexpr ULONGLONG kSeekIntervalMs = 80;
 constexpr float kPlaybackHeight = 76.0f;
@@ -76,7 +75,6 @@ void QuickPreviewWindow::BeginVideo() {
     if (safe_mode_ || OfflinePlaceholder() || !VideoPreview::Supports(item_.path)) return;
     handler_.Reset();
     video_.Open(hwnd_, item_.path);
-    SetTimer(hwnd_, kVideoTimer, 50, nullptr);
 }
 void QuickPreviewWindow::CancelPlaybackScrub() {
     const bool was_dragging = playback_drag_;
@@ -95,7 +93,6 @@ void QuickPreviewWindow::ResetPlayback() {
     CancelPlaybackScrub();
     playback_hover_ = playback_pressed_ = playback_keyboard_focus_ = -1;
     if (hwnd_) {
-        KillTimer(hwnd_, kVideoTimer);
         if (GetCapture() == hwnd_) ReleaseCapture();
     }
     video_.Reset();

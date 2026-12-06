@@ -74,11 +74,6 @@ void ContentTitle(AppState& s, app::Tab& tab) {
 }
 bool RefreshContentResults(AppState& s) {
     bool changed=false;
-    if (const auto* active=ActiveTab(s); active && active->search_content_active && !active->content_total_files) {
-        RECT status{}; GetClientRect(s.hwnd,&status);
-        status.top=std::max<LONG>(0,status.bottom-static_cast<LONG>(32*s.scale));
-        InvalidateRect(s.hwnd,&status,FALSE);
-    }
     ForEachPane(s,[&](app::Pane& pane) {
         auto* tab=pane.ActiveTab(); if(!tab || !tab->content_results) return;
         if (tab->search_retaining_results && tab->snapshot_path != tab->current_path) return;

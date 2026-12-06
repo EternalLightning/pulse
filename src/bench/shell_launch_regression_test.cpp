@@ -5,6 +5,7 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -18,6 +19,11 @@ bool mock_process = false, mock_shell = false;
 DWORD process_error = ERROR_ELEVATION_REQUIRED, shell_error = ERROR_CANCELLED;
 bool shell_success = true;
 int shell_calls = 0, process_calls = 0;
+int chooser_calls = 0;
+HRESULT chooser_result = S_OK;
+HWND chooser_owner = nullptr;
+std::wstring chooser_path;
+OPEN_AS_INFO_FLAGS chooser_flags{};
 DWORD process_startup_flags = 0;
 WORD process_show = SW_HIDE;
 int shell_show = SW_HIDE;
@@ -44,13 +50,23 @@ BOOL WINAPI ProbeShellExecute(SHELLEXECUTEINFOW* shell) {
     shell_show = shell->nShow;
     SetLastError(shell_error); return shell_success;
 }
+HRESULT WINAPI ProbeOpenWith(HWND owner, const OPENASINFO* options) {
+    if (!mock_shell) return SHOpenWithDialog(owner, options);
+    ++chooser_calls;
+    chooser_owner = owner;
+    chooser_path = options->pcszFile;
+    chooser_flags = options->oaifInFlags;
+    return chooser_result;
+}
 }
 #define CreateProcessW fixture::ProbeCreateProcess
 #define ShellExecuteExW fixture::ProbeShellExecute
+#define SHOpenWithDialog fixture::ProbeOpenWith
 // Compile the production launch path with API interception confined to this test.
 #include "../shell_host/shell_launch_worker.cpp"
 #undef CreateProcessW
 #undef ShellExecuteExW
+#undef SHOpenWithDialog
 #include "../app/context_menu_controller.h"
 
 namespace pulse::app { std::wstring GetPulseDataDir() { return {}; } }
@@ -194,11 +210,13 @@ void AdminMenu() {
         "Background menus do not promote a file-only runas action");
     controller.Close();
 }
-HRESULT Execute(const pulse::ipc::ShellLaunchRequest& request) {
+HRESULT Execute(const pulse::ipc::ShellLaunchRequest& request, HWND owner = nullptr,
+                bool can_wait_for_chooser = true) {
     Microsoft::WRL::ComPtr<IDataObject> data;
     std::vector<std::unique_ptr<pulse::ops::ImageOpenSession>> sessions;
     std::wstring detail;
-    return pulse::shell::Execute(request, nullptr, data, sessions, detail, [] { return true; });
+    return pulse::shell::Execute(request, owner, data, sessions, detail, [] { return true; },
+        [can_wait_for_chooser](bool pending) { return !pending || can_wait_for_chooser; });
 }
 void UserLaunchVisibility() {
     fixture::mock_process = fixture::mock_shell = true;
@@ -221,6 +239,38 @@ void UserLaunchVisibility() {
         (fixture::process_startup_flags & STARTF_USESHOWWINDOW) && fixture::process_show == SW_SHOWNORMAL,
         "628 command launch sets STARTUPINFO to show normally before the intercepted process call");
     fixture::mock_process = fixture::mock_shell = false;
+}
+void UnassociatedOpen(const std::filesystem::path& root) {
+    pulse::ipc::ShellLaunchRequest request;
+    request.flags = 0;
+    request.paths = {L"C:\\fixture\\report.new-extension"};
+    const auto owner = reinterpret_cast<HWND>(1);
+    fixture::mock_shell = true;
+    fixture::shell_success = false;
+    fixture::shell_error = ERROR_NO_ASSOCIATION;
+    fixture::chooser_calls = 0;
+    Check(Execute(request, owner) == S_OK && fixture::chooser_calls == 1 &&
+        !fixture::chooser_owner && fixture::chooser_path == request.paths.front() &&
+        (fixture::chooser_flags & OAIF_EXEC), "unassociated open keeps the requesting window enabled");
+    fixture::chooser_result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    Check(Execute(request, owner) == HRESULT_FROM_WIN32(ERROR_CANCELLED), "chooser cancellation is preserved");
+    fixture::chooser_calls = 0;
+    Check(Execute(request, owner, false) == HRESULT_FROM_WIN32(ERROR_CANCELLED) && !fixture::chooser_calls,
+        "chooser is not opened after losing the waiting broker");
+    fixture::shell_error = ERROR_ACCESS_DENIED;
+    fixture::chooser_calls = 0;
+    Check(Execute(request, owner) == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) && !fixture::chooser_calls,
+        "a Shell access failure does not open a chooser");
+    fixture::chooser_result = S_OK;
+    const auto file = root / L"no-default.pulse-test-5b1c9";
+    std::ofstream(file) << "isolated association fixture";
+    request.paths = {file.wstring()};
+    fixture::shell_calls = 0;
+    Check(Execute(request, owner) == S_OK && !fixture::shell_calls && fixture::chooser_calls == 1 &&
+        !fixture::chooser_owner && fixture::chooser_path == file.wstring(),
+        "an existing file with a new extension goes directly to the system chooser");
+    fixture::mock_shell = false;
+    fixture::shell_success = true;
 }
 void CommandExpansion() {
     const std::wstring file = L"C:\\fixture\\literal%1%L%l%V%v%*.txt";
@@ -398,7 +448,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool user_launch_only = argc == 2 && wcscmp(argv[1], L"--user-launch-only") == 0;
     if (!commands_only && !user_launch_only) { Cache(); OpenDirectories(root); }
     if (!user_launch_only) { CommandExpansion(); InfInstallCommand(); }
-    UserLaunchVisibility(); Elevation(root);
+    UserLaunchVisibility(); UnassociatedOpen(root); Elevation(root);
     std::error_code error;
     std::filesystem::remove_all(root, error);
     Check(!error && !std::filesystem::exists(root), "isolated launch regression fixtures are removed");

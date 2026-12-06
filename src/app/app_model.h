@@ -13,6 +13,7 @@
 #include "column_view_model.h"
 #include "entry_order_hold.h"
 #include "pane_header_animation.h"
+#include "file_group_state.h"
 #include "banner_animation.h"
 #include "network_connect.h"
 #include "../index/content_result_store.h"
@@ -43,6 +44,7 @@ enum class BannerType { None, Other, ContentIndex, SearchIncomplete, ContentScan
 
 struct ArchiveListing;
 struct PaneProjection;
+struct GitStatusRefresh;
 using SubmitViewProjection = std::function<bool(std::function<bool()>)>;
 
 struct Tab {
@@ -74,13 +76,19 @@ struct Tab {
     unsigned home_collapsed_mask = 0;
     std::array<ui::BinaryTransition, 3> home_group_transitions{};
     ui::ViewMode view_mode = ui::ViewMode::Details;
+    std::wstring flat_view_root;
+    bool flat_refresh_pending = false;
+    std::array<float, 5> flat_column_dividers{};
+    bool FlatView() const { return !flat_view_root.empty(); }
+    ui::ViewMode EffectiveViewMode() const { return FlatView() ? ui::ViewMode::Details : view_mode; }
+    const std::wstring& ListingKey(const fs::DirEntry& entry) const { return FlatView() ? entry.full_path : entry.name; }
     bool view_mode_direct = false;
     uint64_t view_mode_revision = 0;
     uint64_t view_generation = 1;
     ui::SortColumn sort_column = ui::SortColumn::Name;
     ui::SortDirection sort_direction = ui::SortDirection::Asc;
     ui::GroupMode group_mode = ui::GroupMode::Auto;
-    bool file_groups_collapsed = false;
+    mutable FileGroupState file_groups;
     ui::SortDirection group_direction = ui::SortDirection::Desc;
     bool downloads_auto_sort = false;
     ui::SortColumn sort_before_downloads = ui::SortColumn::Name;
@@ -89,6 +97,7 @@ struct Tab {
     std::array<float, 4> details_column_dividers{};
     model::DetailsColumnPrefs details_columns;
     std::array<float, 5> search_column_dividers{};
+    std::array<float, 5>& PathColumnDividers() { return FlatView() ? flat_column_dividers : search_column_dividers; }
     std::wstring filter_text;
     bool show_hidden_files = false;
     // Column (Miller) view toggle and user-dragged widths in DIP
@@ -140,6 +149,8 @@ struct Tab {
     std::vector<EntryRenameHint> held_renames;
     ColumnStripState column_strip; // listings shown beside the list in column view
     std::wstring git_root;
+    std::shared_ptr<const fs::GitStatuses> git_statuses;
+    std::shared_ptr<GitStatusRefresh> git_status_refresh;
     std::shared_ptr<std::vector<fs::DirEntry>> search_entries;
     std::shared_ptr<index::ContentResultStore> content_results;
     uint64_t content_revision = 0;
@@ -218,6 +229,7 @@ struct Tab {
     mutable std::shared_ptr<ui::RowPresentationCache> view_row_cache;
 
     void ClearSelection();
+    void PruneFileGroupSelection();
     bool EntryVisible(int index) const;
     // A hidden entry needs "show hidden"; an entry that is hidden *and* system is
     // also a protected operating system file and needs its own option, the way

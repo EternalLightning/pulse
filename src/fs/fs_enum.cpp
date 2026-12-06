@@ -592,4 +592,59 @@ bool EnumerateDirectory(const std::wstring& path, std::vector<DirEntry>& out,
     }
 }
 
+bool SupportsFlatListing(const std::wstring& path) {
+    if (path.empty() || IsVirtualPath(path)) return false;
+    if (!IsUncPath(path)) return true;
+    std::wstring_view share = path;
+    share.remove_prefix(path.starts_with(L"\\\\?\\UNC\\") ? 8 : 2);
+    while (share.ends_with(L'\\')) share.remove_suffix(1);
+    return share.find(L'\\') != std::wstring_view::npos;
+}
+
+static bool IsCloudFilesDirectory(const std::wstring& path) {
+    WIN32_FIND_DATAW data{};
+    const HANDLE handle = FindFirstFileW(path.c_str(), &data);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    FindClose(handle);
+    return (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+           (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           (data.dwReserved0 & ~IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD;
+}
+
+bool EnumerateFlatDirectory(const std::wstring& path, std::vector<DirEntry>& out,
+                            const std::function<bool()>& cancelled) {
+    out.clear();
+    if (!SupportsFlatListing(path)) throw EnumerationError("Flat View requires a filesystem folder", ERROR_DIRECTORY);
+    struct PendingFolder {
+        std::wstring path;
+        DWORD visibility = 0;
+    };
+    std::vector<PendingFolder> pending{{NormalizePath(path)}};
+    std::vector<DirEntry> files;
+    std::vector<DirEntry> entries;
+    while (!pending.empty()) {
+        if (cancelled && cancelled()) return false;
+        auto [folder, visibility] = std::move(pending.back());
+        pending.pop_back();
+        if (!EnumerateDirectory(folder, entries, cancelled)) return false;
+        if (!folder.ends_with(L'\\')) folder += L'\\';
+        for (auto& entry : entries) {
+            if (cancelled && cancelled()) return false;
+            if (!entry.is_dir) {
+                entry.full_path = folder + entry.name;
+                entry.ancestor_visibility = visibility;
+                files.push_back(std::move(entry));
+            } else {
+                auto child = folder + entry.name;
+                if (entry.is_reparse && !IsCloudFilesDirectory(child)) continue;
+                const DWORD attributes = (entry.attrs & FILE_ATTRIBUTE_HIDDEN)
+                    ? entry.attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) : 0;
+                pending.push_back({std::move(child), visibility | attributes});
+            }
+        }
+    }
+    out = std::move(files);
+    return true;
+}
+
 } // namespace pulse::fs

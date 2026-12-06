@@ -130,6 +130,7 @@ struct MenuItemSpec {
     bool secondary = false;
     bool radio = false;
     bool radio_group = false;      // reserve a leading selection-dot column
+    bool active_choice = false;   // persistent highlight that retains the item icon
     MenuPictogram pictogram = MenuPictogram::None;
     D2D1_COLOR_F swatch_color{};
     float glyph_scale = 1.0f;

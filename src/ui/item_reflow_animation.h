@@ -167,6 +167,19 @@ public:
 
     bool Pending() const { return pending_; }
 
+    void TranslateY(float delta) {
+        const auto shift = [delta](D2D1_RECT_F& bounds) {
+            bounds.top += delta;
+            bounds.bottom += delta;
+        };
+        for (auto& [key, state] : states_) {
+            shift(state.from_bounds);
+            shift(state.target_bounds);
+            shift(state.visual.bounds);
+            visuals_.at(key) = state.visual;
+        }
+    }
+
     ItemReflowVisual Visual(const std::wstring& key) const {
         const auto found = visuals_.find(key);
         return found == visuals_.end() ? ItemReflowVisual{} : found->second;

@@ -40,7 +40,7 @@ void AcceptDisplayAliasSearchResult(AppState& s, app::DisplayAliasSearchResult r
 void MaybePrefetchSearchPage(AppState& s);
 void CancelActiveContentSearch(AppState& s, app::Tab& tab);
 void TeardownTabSearch(AppState& s, const app::Tab& tab);
-enum class PathLoadReason { Navigate, RestoreSession, NetworkRetry, SearchInput, LinkedPane };
+enum class PathLoadReason { Navigate, RestoreSession, NetworkRetry, SearchInput, LinkedPane, FlatViewToggle };
 void MarkContentSearchStopped(app::Tab& tab);
 void LoadVirtualView(AppState& s, app::Tab& tab, const std::wstring& path,
                      PathLoadReason reason = PathLoadReason::Navigate);
@@ -56,6 +56,7 @@ enum class RefreshReason { Explicit, Background, ShellNotification, OperationCom
 void RefreshPath(AppState& s, const std::wstring& path, RefreshReason reason = RefreshReason::Background);
 void RevalidateVisibleFolders(AppState& s);
 void RefreshActiveTab(AppState& s, RefreshReason reason = RefreshReason::Explicit);
+void ToggleFlatView(AppState& s);
 void QueueSnapshotValidation(AppState& s, app::Tab& tab);
 bool ApplyNotifyToVisible(AppState& s, const std::wstring& path,
                                  const fs::DirNotifyEvent& event);
@@ -63,6 +64,7 @@ void DropSizePatches(AppState& s, const std::wstring& path);
 void QueueSizePatch(AppState& s, const std::wstring& path, const std::wstring& name,
                            ULONGLONG due);
 void DrainDirNotifies(AppState& s);
+void PollUnwatchedDirectories(AppState& s, ULONGLONG now);
 void RestoreNavigationReturnSelection(AppState& s, app::Tab& tab,
                                              const std::wstring& childName, bool ensure_visible = true);
 void NavigateTo(AppState& s, const std::wstring& path,

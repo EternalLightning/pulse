@@ -44,7 +44,7 @@ public:
     std::vector<ExplorerTakeoverRequest> DrainRequests();
     // Call only after navigation completed and all requested selection was applied.
     // Failure, cancellation, stale completion, or lack of acknowledgment leaves Explorer open.
-    void Acknowledge(uint64_t token, bool delivered);
+    void Acknowledge(uint64_t token, bool delivered, HWND destination = nullptr);
     HRESULT LastError() const;
     // Cancels uncommitted closes. A previously committed COM Quit may still be
     // in flight; shutdown never terminates the STA or changes source visibility.

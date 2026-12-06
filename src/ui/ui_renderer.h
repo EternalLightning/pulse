@@ -36,6 +36,7 @@
 #include "home_quick_access_settings_model.h"
 #include "../fs/fs_enum.h"
 #include "../fs/fs_snapshot.h"
+#include "../fs/git_status.h"
 #include <algorithm>
 #include <array>
 #include <memory>
@@ -212,7 +213,7 @@ struct PaneViewModel {
     std::shared_ptr<const FilterMap> filter_map;
     std::shared_ptr<const FilterMap> source_to_view;
     std::shared_ptr<const std::vector<DateGroup>> date_groups;
-    bool file_groups_collapsed = false;
+    std::shared_ptr<const FileGroupPositions> file_group_positions;
     std::vector<ListEntryView> entries;
     // Real directory views retain the immutable filesystem snapshot and only
     // materialize visible rows. entries remains available to gallery/tests.
@@ -226,6 +227,8 @@ struct PaneViewModel {
     bool loading = false;
     bool listing_failed = false;
     bool search_retaining_results = false;
+    bool embedded_picker = false, picker_animation_enabled = true;
+    uint64_t picker_projection_revision = 0;
     bool can_go_back = false;
     bool can_go_forward = false;
     bool can_go_up = false;
@@ -233,11 +236,21 @@ struct PaneViewModel {
     bool is_file_system = false;
     bool show_item_actions = true;
     bool cloud_status_column = false;
+    bool git_status_column = false;
+    std::shared_ptr<const fs::GitStatuses> git_statuses;
+    bool ShowStatusColumn() const { return cloud_status_column || git_status_column; }
+    wchar_t GitStatusForRow(const ListEntryView& entry) const {
+        if (cloud_status_column || !git_statuses || entry.record_only) return 0;
+        const auto status = git_statuses->find(entry.name);
+        return status == git_statuses->end() ? 0 : status->second;
+    }
     bool curated_order = false;
     bool is_starred = false;
     bool is_recent = false;
     bool is_recycle = false;
     bool is_search = false;   // search results add a display-only 路径 column
+    bool flat_view = false;
+    bool HasPathColumn() const { return is_search || flat_view; }
     bool is_query_search = false;
     bool is_content_search = false;
     std::wstring search_query;
@@ -285,7 +298,11 @@ struct PaneViewModel {
     }
 
     size_t EntryCount() const {
-        if (file_groups_collapsed) return 0;
+        if (file_group_positions) return static_cast<size_t>(file_group_positions->visible_rows);
+        return GroupedEntryCount();
+    }
+
+    size_t GroupedEntryCount() const {
         if(content_results) return content_results->Count();
         if (filter_map) return filter_map->size();
         if (!projection_identity_rows && !filter_text.empty()) return 0;
@@ -293,7 +310,12 @@ struct PaneViewModel {
     }
 
     int SourceIndex(int view_row) const {
-        if (view_row < 0 || file_groups_collapsed) return -1;
+        if (file_group_positions) view_row = file_group_positions->ToGroupedRow(*date_groups, view_row);
+        return GroupedSourceIndex(view_row);
+    }
+
+    int GroupedSourceIndex(int view_row) const {
+        if (view_row < 0) return -1;
         if(content_results) return view_row;
         if (filter_map || (!projection_identity_rows && !filter_text.empty())) {
             if (!filter_map || view_row >= static_cast<int>(filter_map->size())) return -1;
@@ -303,7 +325,11 @@ struct PaneViewModel {
     }
 
     int ViewIndex(int source_index) const {
-        if (source_index < 0 || file_groups_collapsed) return -1;
+        if (source_index < 0) return -1;
+        if (file_group_positions) {
+            if (!source_to_view || static_cast<size_t>(source_index) >= source_to_view->size()) return -1;
+            return file_group_positions->ToVisibleRow(*date_groups, (*source_to_view)[source_index]);
+        }
         if (source_to_view) return source_index < static_cast<int>(source_to_view->size())
             ? (*source_to_view)[static_cast<size_t>(source_index)] : -1;
         if (content_results || (!filter_map && (projection_identity_rows || filter_text.empty()))) return source_index;
@@ -353,7 +379,8 @@ struct SidebarItem {
     std::wstring icon_path; // empty uses the navigation path
     bool transient_project = false;
     bool exiting = false;
-    float presence = 1.0f; // Shared opacity and layout fraction for contextual rows.
+    float presence = 1.0f; // Shared opacity and layout fraction for rows in transition.
+    float disclosure_progress = -1.0f;
 };
 
 enum class SidebarAddAction { None, CreateTag, AddNetwork };
@@ -471,14 +498,19 @@ struct DetailsPanelView {
 
 // Interactive rects inside the details panel, shared by draw and hit-test.
 struct DetailsHitRects {
+    struct Section {
+        D2D1_RECT_F header{};
+        D2D1_RECT_F content_clip{};
+        float expansion = 0.0f;
+    };
     D2D1_RECT_F open{}, new_tab{}, copy_path{}, more{}, star{}, rename{};
     D2D1_RECT_F tag_add{}, preview{}, preview_toggle{}, preview_enable{}, cloud_download{};
     D2D1_RECT_F attr_readonly{}, attr_hidden{}, attr_advanced{};
     D2D1_RECT_F security_change{};
+    D2D1_RECT_F scroll_clip{};
     std::vector<D2D1_RECT_F> preset_chips;
     std::vector<int> preset_ids;    // tag_index per chip
-    std::vector<D2D1_RECT_F> section_headers;
-    std::vector<int> section_ids;   // bit index into collapsed_mask
+    std::array<Section, 5> sections; // indexed by collapsed_mask bit
     float content_height_dip = 0.0f; // unclipped content height for wheel clamp
 };
 
@@ -560,6 +592,7 @@ struct ToolbarCommandView {
     bool enabled = false;
     fluent::MenuPictogram pictogram = fluent::MenuPictogram::None;
     bool selected = false;
+    std::wstring icon_path{};
 };
 struct WindowViewModel {
     std::vector<int> toolbar_order{186, 2, 3, 4, 6, 5, 7};
@@ -838,6 +871,7 @@ struct HitTestResult {
         ChangeTypeFilter,
         ChangeMore,
         Pane,
+        FileGroupHeader,
         PaneHeader,               // split-pane title strip (path + nav/view)
         SidebarHeader,
         SidebarHeaderAction,
@@ -1006,6 +1040,7 @@ public:
         if (details_visible_ && !visible) preview_handler_.Hide();
         details_visible_ = visible;
         if (!visible) {
+            details_section_motion_ = {};
             EndDetailsPreviewPan();
             details_preview_ready_ = false;
             details_scroll_x_.Reset();
@@ -1015,6 +1050,7 @@ public:
     // Preferred width, capped by the window so the file list keeps a usable width.
     float DetailsPanelWidth(float window_w) const;
     void TickDetailsPanelAnimation(uint64_t now, float window_width, bool animate);
+    void TickDetailsSections(const WindowViewModel& vm, uint64_t now, float window_width, bool animate);
     void SetDetailsPanelWidth(float width_dip) {
         details_width_ = std::clamp(width_dip, kDetailsMinWidthDip, kPanelWidthMaxDip);
     }
@@ -1220,13 +1256,17 @@ public:
     void DrawSidebarRow(fluent::Painter& painter, fluent::SidebarItemSpec row, bool high_contrast,
         const std::wstring* folder_path = nullptr, const std::wstring& fallback = {});
     ViewLayout MakeFileLayout(const PaneViewModel& vm, const D2D1_RECT_F& rows,
-                              float scroll_x, float scroll_y) const;
+                              float scroll_x, float scroll_y, bool paint_groups = false) const;
     int FileItemFromPoint(const PaneViewModel& vm, const ViewLayout& layout, const D2D1_RECT_F& rows,
                           float x, float y) const;
+    D2D1_RECT_F EmbeddedFileItemRect(const PaneViewModel& vm, const ViewLayout& layout,
+                                     const D2D1_RECT_F& rows, int row) const;
     bool FileScrollbarGeometry(const ViewLayout& layout, const D2D1_RECT_F& rows,
                                 float offset, D2D1_RECT_F& track, D2D1_RECT_F& thumb) const;
     void DrawEmbeddedFileView(const PaneViewModel& vm, const D2D1_RECT_F& bounds,
-                              const Theme& theme, bool focused, float scrollbar_hover);
+                              const Theme& theme, bool focused, float scrollbar_hover,
+                              SurfaceTransition& navigation, const std::wstring& navigation_key,
+                              bool animate, const std::function<void()>& draw_feedback);
     void InvalidateWallpaper() { material_.Invalidate(); }
 
     HitTestResult HitTest(const WindowViewModel& vm, const D2D1_RECT_F& rect,
@@ -1374,7 +1414,7 @@ private:
     void DrawList(const PaneViewModel& vm, float x, float y, float w, float h, const Theme& theme,
                   int hover_region = 0, int hover_control_index = -1, bool pane_focused = true);
     void DrawListItems(const PaneViewModel& vm, float x, float y, float w, float h, const Theme& theme,
-                       int hover_region, int hover_control_index, bool pane_focused);
+                       int hover_region, int hover_control_index, bool pane_focused, int hover_group = -1);
     void DrawScrollbar(const PaneViewModel& vm, float x, float y, float w, float h, const Theme& theme,
                        float hover = 0.0f);
     // Scatter deck of staged files inside the tray panel (draw + hit-test
@@ -1537,26 +1577,29 @@ private:
     struct ListHoverLayout {
         std::wstring context;
         D2D1_RECT_F viewport{};
+        D2D1_POINT_2F scroll{};
     };
     std::array<ListHoverLayout, 8> list_hover_layouts_;
     std::array<ViewModeTransition, 8> view_mode_transitions_;
     std::wstring ViewModeTransitionIdentity(const PaneViewModel& vm) const;
     uint64_t ViewModeFrameSignature(const PaneViewModel& vm, const Theme& theme, bool focused,
                                     int hover_region, int hover_control_index) const;
-    bool CanReuseViewModeFrame() const;
     void RetainViewModeFrame(const PaneViewModel& vm, const ViewModeTransition& transition);
-    const ViewModeTransition* ViewModeTransitionFor(const PaneViewModel& vm, D2D1_RECT_F viewport) const;
     bool item_reflow_dark_ = false;
     static std::wstring ItemReflowContext(const PaneViewModel& vm);
     const ItemReflowSurface* ItemReflowFor(const PaneViewModel& vm, D2D1_RECT_F viewport) const;
     SurfaceTransition settings_content_surface_;
     BinaryTransition details_open_motion_;
     BinaryTransition terminal_mode_motion_;
+    std::array<BinaryTransition, 5> details_section_motion_;
     float RightPanelPreferredWidth() const;
     float details_motion_window_width_ = 0;
     ComPtr<ID2D1CommandList> details_exit_commands_;
     float details_exit_left_ = 0;
     float DetailsPanelTargetWidth(float window_width) const;
+    DetailsHitRects DetailsLayout(const DetailsPanelView& details, const D2D1_RECT_F& panel) const;
+    float SidePanelContentOpacity() const;
+    void DrawSidePanelCard(const WindowViewModel& vm, const D2D1_RECT_F& panel, const Theme& theme);
     void DrawAnimatedDetailsPanel(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme);
     void DrawTerminalPanel(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme);
     bool surface_animating_ = false;

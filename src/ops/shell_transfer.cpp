@@ -68,6 +68,29 @@ bool OpsManager::DispatchShellOperation(ipc::ShellOperationRequest request, Shel
     return WaitShellDone(id, result);
 }
 
+ConflictChoice OpsManager::WaitForRenameConflict(ConflictItemInfo info) {
+    const auto cancelled = [&] { return stopping_.load() || lock_retry_cancel_.load() || shell_cancel_requested_.load(); };
+    {
+        std::lock_guard lock(transfer_control_mutex_);
+        info.token = next_conflict_token_++;
+        info.still_valid = [this, token = info.token] {
+            std::lock_guard lock(transfer_control_mutex_);
+            return pending_conflict_ && pending_conflict_->token == token &&
+                !stopping_.load() && !lock_retry_cancel_.load() && !shell_cancel_requested_.load();
+        };
+        pending_conflict_ = info;
+        resolved_conflict_token_ = 0;
+    }
+    SetStatus([](OpStatus& status) {
+        status.phase = OpPhase::WaitingForConflict;
+        status.summary = l10n::Get(l10n::StringId::OperationWaitingConflict);
+    });
+    std::unique_lock lock(transfer_control_mutex_);
+    transfer_control_cv_.wait(lock, [&] { return cancelled() || resolved_conflict_token_ == info.token; });
+    pending_conflict_.reset();
+    return cancelled() ? ConflictChoice::Cancel : resolved_conflict_choice_;
+}
+
 void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
     const FileIdentity* rename_identity, const std::vector<FileIdentity>* continuation_identities) {
     transfer_cancel_.store(stopping_.load() || lock_retry_cancel_.load());
@@ -114,6 +137,47 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
             else if (continuation_identities && i < continuation_identities->size()) item.expected_identity = (*continuation_identities)[i];
             else item.expected_identity = source_references[i].identity;
         }
+        if (req.type == OpType::Rename && !req.is_undo) {
+            WIN32_FILE_ATTRIBUTE_DATA source{}, target{};
+            const auto is_file = [](const auto& data) {
+                return !(data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+            };
+            if (Metadata(item.destination, target) && is_file(target) &&
+                !SameNormalizedObjectPath(fs::NormalizePath(item.source), fs::NormalizePath(item.destination)) &&
+                Metadata(item.source, source) && is_file(source)) {
+                auto target_reference = FileObjectReference::Open(item.destination);
+                if (!item.expected_identity.Valid() || !target_reference.identity.Valid() ||
+                    item.expected_identity == target_reference.identity) {
+                    failure = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+                    failed_path = item.destination;
+                    break;
+                }
+                ConflictItemInfo info;
+                info.task_id = task_id;
+                info.rename = true;
+                info.source = item.source;
+                info.destination = item.destination;
+                info.source_size = Bytes(source);
+                info.destination_size = Bytes(target);
+                info.source_modified = source.ftLastWriteTime;
+                info.destination_modified = target.ftLastWriteTime;
+                const auto choice = WaitForRenameConflict(std::move(info));
+                if (choice == ConflictChoice::Replace) {
+                    operation.kind = ipc::ShellOperationKind::Move;
+                    operation.collision = ipc::ShellCollisionPolicy::Replace;
+                    item.expected_destination_identity = target_reference.identity;
+                } else if (choice == ConflictChoice::KeepBoth) {
+                    operation.collision = ipc::ShellCollisionPolicy::KeepBoth;
+                } else {
+                    cancelled = true;
+                    break;
+                }
+                SetStatus([&](OpStatus& status) {
+                    status.phase = OpPhase::Running;
+                    status.summary = l10n::Get(l10n::StringId::Rename);
+                });
+            }
+        }
         operation.items.push_back(item);
         ShellCompletion result;
         if (!DispatchShellOperation(std::move(operation), result)) return;
@@ -126,6 +190,10 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
         if (found != result.shell_items.end()) {
             auto destination = fs::NormalizePath(found->destination);
             if (destination == fs::NormalizePath(item.destination)) destination = item.destination;
+            else if (!creation) {
+                const auto sibling = Join(Parent(item.destination), Leaf(destination));
+                if (fs::NormalizePath(sibling) == destination) destination = sibling;
+            }
             auto reference = FileObjectReference::Open(destination);
             if (req.folder_metadata && req.type == OpType::CreateFolder) {
                 HANDLE folder = CreateFileW(found->destination.c_str(), FILE_WRITE_ATTRIBUTES,

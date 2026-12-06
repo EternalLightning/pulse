@@ -54,7 +54,7 @@ std::wstring Leaf(const std::wstring& path) {
 }
 
 bool Eligible(const app::Tab& tab) {
-    return tab.column_layout && !tab.current_path.empty() &&
+    return tab.column_layout && !tab.FlatView() && !tab.current_path.empty() &&
            !fs::IsVirtualPath(tab.current_path) && !tab.content_results &&
            !tab.search_entries;
 }
@@ -778,7 +778,7 @@ void ToggleColumnLayout(AppState& s, int pane_index) {
     app::Pane* pane = PaneAtSlot(s, pane_index);
     if (!pane) pane = s.pane;
     app::Tab* tab = pane ? pane->ActiveTab() : nullptr;
-    if (!tab) return;
+    if (!tab || tab->FlatView()) return;
     tab->column_layout = !tab->column_layout;
     if (!tab->column_layout) {
         tab->column_strip = {};

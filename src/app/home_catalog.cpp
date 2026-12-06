@@ -40,8 +40,8 @@ std::optional<DriveCapacity> ReadDriveMetadata(ui::HomeCardView& card, UINT type
         const BOOL volume = GetVolumeInformationW(card.path.c_str(), name, MAX_PATH,
             nullptr, nullptr, nullptr, nullptr, 0);
         if (!volume && fs::DriveHasNoMedia(type, GetLastError())) return std::nullopt;
-        card.label = (volume && name[0] ? std::wstring(name) : l10n::Get(I::LocalDisk)) +
-            L" (" + card.path.substr(0, 2) + L")";
+        card.label = model::DriveDisplayName(card.path,
+            volume && name[0] ? std::wstring_view(name) : format::DriveTypeText(type));
     }
     ULARGE_INTEGER available{}, total{}, free{};
     const BOOL got_capacity = GetDiskFreeSpaceExW(card.path.c_str(), &available, &total, &free);
@@ -169,7 +169,7 @@ void HomeCatalog::Refresh(const model::HomeQuickAccessPrefs& prefs) {
                 if (!current()) break;
                 if (!(drives & (1u << i))) continue;
                 const wchar_t root[] = {static_cast<wchar_t>(L'A' + i), L':', L'\\', 0};
-                const UINT type = GetDriveTypeW(root);
+                const UINT type = fs::IsRemoteLikeDrive(root) ? DRIVE_REMOTE : GetDriveTypeW(root);
                 if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_CDROM && type != DRIVE_REMOTE) continue;
                 ui::HomeCardView card;
                 card.path = root;

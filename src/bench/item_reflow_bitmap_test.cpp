@@ -125,6 +125,35 @@ int main() {
     Check(oversized.CachedRows() == 1 && oversized.CachedPixelRows() == 0 &&
         oversized.PixelCacheBuilds() == 0, "atlas pixel budget retains command replay fallback");
     surface.Reset();
+    const std::vector<ItemReflowSlot> selected{{L"selected", {0, 0, 100, 40}, 0}};
+    const auto removal_frame = [&](const std::vector<ItemReflowSlot>& rows, uint64_t now, bool animate = true) {
+        dc->BeginDraw(); dc->Clear(D2D1::ColorF(0, 0, 0));
+        surface.Begin(rows, L"removal", viewport, now, animate,
+            {0.0f, rows.empty() ? 0.0f : 20.0f}, rows.size());
+        surface.SetRevision(rows.data(), nullptr, rows.size(), now);
+        brush->SetColor(D2D1::ColorF(1, 0, 0));
+        for (const auto& row : rows) surface.Paint(dc.get(), row.key, row.bounds,
+            [&] { dc->FillRectangle(row.bounds, brush.get()); }, false, true);
+        surface.PaintRemovedRows(dc.get(), false);
+        Check(SUCCEEDED(dc->EndDraw()), "removal frame completes without Direct2D errors");
+    };
+    removal_frame(selected, 1000);
+    Check(Pixel(dc.get(), target.get(), 20, 20) == 0xFF0000 && !surface.Pending(),
+        "selected row is opaque before removal and does not schedule frames");
+    removal_frame({}, 1100);
+    removal_frame({}, 1140);
+    float x = 20, y = 20;
+    const auto fading_pixel = Pixel(dc.get(), target.get(), 20, 20);
+    Check(fading_pixel > 0 && fading_pixel < 0xFF0000 && surface.Pending() && surface.HitTest(x, y) == -1,
+        "last selected row fades out through scroll clamping without accepting clicks");
+    removal_frame({}, 1180);
+    Check(Pixel(dc.get(), target.get(), 20, 20) == 0 && !surface.Pending(),
+        "exit clears all pixels and releases animation scheduling");
+    removal_frame(selected, 1200);
+    removal_frame({}, 1250, false);
+    Check(Pixel(dc.get(), target.get(), 20, 20) == 0 && !surface.Pending(),
+        "disabled animation immediately hides the removed row");
+    surface.Reset();
     dc->SetTarget(nullptr);
     return failures ? 1 : 0;
 }

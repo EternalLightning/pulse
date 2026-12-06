@@ -3,6 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
+#include "app_ui_schedule.h"
 #include "archive_navigation.h"
 #include "shell_registry_watch_context.h"
 // app_commands.cpp — extracted from app_main.cpp.
@@ -10,6 +11,7 @@
 #include "app_column_view.h"
 #include "app_pane_tools.h"
 #include "../fs/directory_sync.h"
+#include "../fs/drive_kind.h"
 #include "../ui/toolbar_layout.h"
 #include "app_internal.h"
 #include "app_terminal.h"
@@ -25,6 +27,7 @@
 #include "folder_sizes_ui.h"
 #include "../ui/lumatext_renderer.h"
 #include "../ui/fluent_menu.h"
+#include "../ui/file_view_menu.h"
 #include "../ui/drag_drop.h"
 #include "../ui/file_operation_dialog.h"
 #include "../ui/batch_rename_dialog.h"
@@ -51,6 +54,7 @@
 #include "resource.h"
 #include "../ops/clipboard.h"
 #include "app_drop_shortcuts.h"
+#include "../ui/animation_clock.h"
 #include "../ipc/ctx_menu_util.h"
 #include "app_file_picker.h"
 #include <windows.h>
@@ -121,6 +125,7 @@ app::CommandContext BuildCommandContext(AppState& s) {
     app::CommandContext context;
     FillPaneToolsCommandContext(s, context);
     context.terminal_panel_open = s.showTerminalPanel;
+    context.details_panel_open = s.showDetailsPanel && !s.showTerminalPanel;
     const auto* tab = ActiveTab(s);
     context.can_undo = s.ops.CanUndo();
     context.can_view = tab != nullptr;
@@ -627,15 +632,52 @@ static std::wstring SelectedShortcutTarget(const app::Tab* tab) {
     return tab->EntryAt(static_cast<size_t>(tab->selected_index)).link_target;
 }
 
-static std::optional<bool> FileGroupCollapseState(AppState& s) {
+static std::optional<app::FileGroupsMenuState> FileGroupCollapseState(AppState& s) {
     if (!s.pane) return std::nullopt;
     ui::PaneViewModel pane;
     FillAppPaneViewModel(s, pane, *s.pane);
     if (!pane.date_groups || pane.date_groups->empty()) return std::nullopt;
-    return pane.file_groups_collapsed;
+    using State = app::FileGroupsMenuState;
+    if (!pane.file_group_positions || !pane.file_group_positions->any_collapsed) return State::Expanded;
+    return pane.file_group_positions->any_expanded ? State::Mixed : State::Collapsed;
+}
+
+static void SetFileGroupExpansion(AppState& s, int group, std::optional<bool> collapse) {
+    if (!s.pane) return;
+    auto* tab = ActiveTab(s);
+    ui::PaneViewModel pane;
+    FillAppPaneViewModel(s, pane, *s.pane);
+    if (!tab || !pane.date_groups || pane.date_groups->empty() ||
+        (group >= 0 && static_cast<size_t>(group) >= pane.date_groups->size())) return;
+    const auto* positions = pane.file_group_positions.get();
+    const bool closing = collapse ? *collapse : !positions || !positions->groups[group].collapsed;
+    if (group < 0 && (closing ? positions && !positions->any_expanded : !positions || !positions->any_collapsed))
+        return;
+    if (s.renameIndex >= 0) HideRenameOverlay(s, false);
+    tab->file_groups.Set(pane.date_groups, group, closing, ui::AnimationTimeMs(),
+        s.renderer.MotionEnabled() && !s.shot_high_contrast && !ui::IsHighContrast());
+    if (closing && group < 0) tab->ClearSelection();
+    else if (closing) tab->PruneFileGroupSelection();
+    CancelScrollAnimation(s);
+    tab->scroll_y = s.scrollTargetY = std::min(tab->scroll_y, MaxScrollForActivePane(s));
+    s.hitTestVmValid = false;
+    InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
+void ToggleFileGroup(AppState& s, int group) {
+    if (group >= 0) SetFileGroupExpansion(s, group, std::nullopt);
 }
 
 void DispatchMenuCommand(AppState& s, int cmd) {
+    if (cmd >= app::kToolbarProgramCommandFirst && cmd < app::kToolbarProgramCommandEnd) {
+        if (const auto* program = app::FindToolbarProgram(s.appPrefs.toolbar_programs, cmd)) {
+            const auto* tab = ActiveTab(s);
+            const auto directory = tab && !fs::IsVirtualPath(tab->current_path) && !IsArchiveView(tab->current_path)
+                ? ClipboardPath(tab->current_path) : std::wstring{};
+            s.ops.LaunchProgram(program->path, directory);
+        }
+        return;
+    }
     if (const auto* tab = ActiveTab(s); tab && BuildCommandContext(s).shell_selection) {
         if (cmd == app::CmdProperties) {
             std::vector<std::wstring> ids;
@@ -667,6 +709,7 @@ void DispatchMenuCommand(AppState& s, int cmd) {
         return;
     }
     switch (cmd) {
+    case app::CmdFlatView: ToggleFlatView(s); return;
     case app::CmdNewMenu: ShowNewDropdown(s); return;
     case app::CmdSplitMenu: ShowSplitDropdown(s); return;
     case app::CmdLinkedBrowsing: ToggleLinkedBrowsing(s); return;
@@ -708,21 +751,9 @@ void DispatchMenuCommand(AppState& s, int cmd) {
                 ? ui::SortDirection::Asc : ui::SortDirection::Desc);
         break;
     case app::CmdExpandFileGroups:
-    case app::CmdCollapseFileGroups: {
-        auto* tab = ActiveTab(s);
-        const auto collapsed = FileGroupCollapseState(s);
-        const bool collapse = cmd == app::CmdCollapseFileGroups;
-        if (!tab || !collapsed || *collapsed == collapse) break;
-        if (s.renameIndex >= 0) HideRenameOverlay(s, false);
-        tab->file_groups_collapsed = collapse;
-        if (collapse) tab->ClearSelection();
-        tab->scroll_y = 0.0f;
-        CancelScrollAnimation(s);
-        s.scrollTargetY = tab->scroll_y;
-        s.hitTestVmValid = false;
-        InvalidateRect(s.hwnd, nullptr, FALSE);
+    case app::CmdCollapseFileGroups:
+        SetFileGroupExpansion(s, -1, cmd == app::CmdCollapseFileGroups);
         break;
-    }
     case app::CmdExtract: ExtractArchiveSelection(s, false); return;
     case app::CmdExtractAll: ExtractArchiveSelection(s, true); return;
     case app::CmdRefresh:
@@ -821,7 +852,7 @@ void DispatchMenuCommand(AppState& s, int cmd) {
     case app::CmdOpenRecycle: NavigateTo(s, app::MakeRecyclePath()); break;
     case app::CmdSelectAll: {
         app::Tab* tab = ActiveTab(s);
-        if (!tab || tab->file_groups_collapsed) break;
+        if (!tab) break;
         std::vector<int> matches;
         app::CollectFilterMatches(*tab, &s.places, matches);
         tab->SelectIndices(matches);
@@ -830,7 +861,7 @@ void DispatchMenuCommand(AppState& s, int cmd) {
     }
     case app::CmdInvertSelection: {
         app::Tab* tab = ActiveTab(s);
-        if (!tab || tab->file_groups_collapsed) break;
+        if (!tab) break;
         std::vector<int> matches;
         app::CollectFilterMatches(*tab, &s.places, matches);
         tab->InvertIndices(matches);
@@ -838,7 +869,7 @@ void DispatchMenuCommand(AppState& s, int cmd) {
         break;
     }
     case app::CmdSelectWildcard:
-        if (const auto* tab = ActiveTab(s); tab && !tab->file_groups_collapsed) ShowWildcardSelect(s);
+        if (FileGroupCollapseState(s) != app::FileGroupsMenuState::Collapsed) ShowWildcardSelect(s);
         break;
     case app::CmdProperties: {
         if (auto* tab = ActiveTab(s); tab && IsArchiveView(tab->current_path)) {
@@ -1067,6 +1098,7 @@ std::vector<ui::FluentMenuItem> BuildFinderItemMenu(
     }
     if (std::any_of(paths.begin(), paths.end(), pulse::path::IsDriveRootPath))
         app::RestrictDriveItemMenu(items, paths.size() == 1);
+    app::AppendEjectDriveCommand(items, paths.size() == 1 && fs::IsOpticalDriveRoot(paths.front()));
     if (tab) AppendCloudCommands(s, *tab, items);
     app::OrganizeItemMenu(items);
     return items;
@@ -1354,6 +1386,10 @@ void ShowItemContextMenu(AppState& s, POINT screen_pt) {
     const int cmd = s.menu->TrackPopup(screen_pt, std::move(display));
     s.context_menu.CloseMenu();
     if (HandleShellMenuCommand(s, cmd)) return;
+    if (cmd == app::CmdEjectDrive && paths.size() == 1) {
+        s.ops.ExecuteVerb(paths.front(), L"eject");
+        return;
+    }
     if (HandleQuickAccessCommand(s, cmd, quick_paths)) return;
     if (cmd == app::CmdTags) ShowTagPicker(s, screen_pt);
     else if (cmd >= app::CmdTagBase && cmd < app::CmdTagBase + quick_count)
@@ -1377,18 +1413,18 @@ void ShowBackgroundContextMenu(AppState& s, POINT screen_pt) {
     std::wstring kind;
     app::ParsePulsePath(tab->current_path, &kind, nullptr);
     app::BackgroundViewOptions view_options;
-    view_options.view_mode = tab->view_mode;
+    view_options.view_mode = tab->EffectiveViewMode();
+    if (fs::SupportsFlatListing(tab->current_path)) view_options.flat_view = tab->FlatView();
     view_options.sort_column = tab->sort_column;
     view_options.sort_direction = tab->sort_direction;
     view_options.folder_sort = s.appPrefs.folder_sort_mode;
     view_options.group_mode = tab->group_mode;
     view_options.group_direction = tab->group_direction;
-    if (tab->view_mode == ui::ViewMode::Details)
-        view_options.file_groups_collapsed = FileGroupCollapseState(s);
-    view_options.details_panel = s.showDetailsPanel;
+    if (tab->EffectiveViewMode() == ui::ViewMode::Details)
+        view_options.file_groups = FileGroupCollapseState(s);
     view_options.can_sort = kind != L"starred" && kind != L"recent";
     view_options.indexed_search = (kind == L"search" || kind == L"saved-search") && !tab->content_results;
-    view_options.show_path = kind == L"search" || kind == L"saved-search" || kind == L"recycle";
+    view_options.show_path = tab->FlatView() || kind == L"search" || kind == L"saved-search" || kind == L"recycle";
     view_options.filesystem = !tab->current_path.empty() && !fs::IsVirtualPath(tab->current_path);
     const auto workspace_path = view_options.filesystem ? tab->current_path : std::wstring{};
     if (kind == L"home") {
@@ -1767,6 +1803,7 @@ void ShowCuratedItemMenu(AppState& s, const std::wstring& path,
 void SetViewMode(AppState& s, ui::ViewMode mode, bool direct_manipulation) {
     app::Tab* tab = ActiveTab(s);
     if (!tab) return;
+    if (tab->FlatView()) ToggleFlatView(s);
     tab->view_mode_direct = direct_manipulation;
     if (!direct_manipulation) {
         s.viewWheelAccum = 0;
@@ -1778,14 +1815,16 @@ void SetViewMode(AppState& s, ui::ViewMode mode, bool direct_manipulation) {
     const auto before = BuildVm(s, false);
     const auto bounds = FocusedPaneRect(s);
     const auto& old_pane = before.pane;
-    const auto anchor = old_pane.is_home ? app::ViewModeScrollAnchor{}
+    // An unselected list at its start is anchored to the viewport, including group headers.
+    const bool at_start = !old_pane.selected_count && old_pane.scroll_x == 0.0f && old_pane.scroll_y == 0.0f;
+    const auto anchor = old_pane.is_home || at_start ? app::ViewModeScrollAnchor{}
         : app::CaptureViewModeScrollAnchor(old_pane.view_mode,
             s.renderer.PaneListRect(old_pane, bounds), old_pane.ViewIndex(tab->selected_index),
             s.renderer.VisibleRangeInPane(old_pane, bounds),
             [&](int view) { return s.renderer.ItemRectInPane(old_pane, bounds, view); },
             [&](int view) { return old_pane.SourceIndex(view); });
     tab->view_mode = mode;
-    tab->file_groups_collapsed = false;
+    tab->file_groups.Reset();
     ++tab->view_mode_revision;
     ++tab->view_generation;
     tab->scroll_x = 0.0f;
@@ -1805,6 +1844,7 @@ void SetViewMode(AppState& s, ui::ViewMode mode, bool direct_manipulation) {
         }
     }
     s.scrollTargetY = tab->scroll_y;
+    PostMessageW(s.hwnd, WM_GIT_STATUS_CHANGED, 0, 0);
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
 
@@ -1823,10 +1863,26 @@ void ShowViewDropdown(AppState& s, int pane_index) {
     const D2D1_RECT_F button = s.renderer.PaneViewButtonRect(paneRect, filterExpand);
     POINT anchor{ static_cast<LONG>(button.left), static_cast<LONG>(button.bottom) };
     ClientToScreen(s.hwnd, &anchor);
-    auto items = app::BuildViewMenu(tab->view_mode, s.showDetailsPanel && !s.showTerminalPanel);
-    items.push_back(app::BuildCommandMenuItem(app::CmdTerminalPanel, BuildCommandContext(s)));
+    const auto flat_view = fs::SupportsFlatListing(tab->current_path)
+        ? std::optional<bool>(tab->FlatView()) : std::nullopt;
     SetMenuToggleRect(s, button);
-    const int cmd = s.menu->TrackToolbarPopup(anchor, items);
+    const auto view_items = [&] {
+        return app::BuildViewMenu(tab->EffectiveViewMode(),
+            flat_view ? std::optional<bool>(tab->FlatView()) : std::nullopt, s.showTerminalPanel);
+    };
+    const auto choose_view = [&](int command) {
+        const int index = command - app::CmdViewBase;
+        if (index < 0 || index >= static_cast<int>(std::size(ui::kFileViewChoices)) || ActiveTab(s) != tab)
+            return false;
+        const auto mode = ui::ViewModeFromIndex(index);
+        if (tab->EffectiveViewMode() == mode && !tab->FlatView()) return true;
+        SetViewMode(s, mode);
+        if (!s.menu->ReplaceItems(view_items())) {
+            s.menu->RequestDismiss();
+        }
+        return true;
+    };
+    const int cmd = s.menu->TrackToolbarPopup(anchor, view_items(), {}, choose_view);
     if (cmd != app::CmdNone) DispatchMenuCommand(s, cmd);
 }
 
@@ -1842,7 +1898,8 @@ void ShowSortDropdown(AppState& s) {
     options.folder_sort = s.appPrefs.folder_sort_mode;
     options.can_sort = kind != L"starred" && kind != L"recent";
     options.indexed_search = (kind == L"search" || kind == L"saved-search") && !tab->content_results;
-    options.show_path = kind == L"search" || kind == L"saved-search" || kind == L"recycle";
+    options.show_path = tab->FlatView() || kind == L"search" || kind == L"saved-search" || kind == L"recycle";
+    if (tab->FlatView()) options.flat_view = true;
     const float width = static_cast<float>(s.compositor.Width());
     const float left = s.renderer.EffectiveSidebarWidth(width);
     const auto layout = ui::MakeToolbarLayout(width,s.scale,s.renderer.TitleBarHeight(),s.renderer.Margin(),
@@ -1890,7 +1947,7 @@ void ShowToolbarMore(AppState& s) {
         IsArchiveView(tab->current_path),IsRecycleTab(tab),s.appPrefs.toolbar_order);
     if (!layout.has_overflow) { ShowCommandCustomization(s); return; }
     auto items = app::BuildToolbarOverflowMenu(s.appPrefs.toolbar_order, layout, command_context,
-        static_cast<int>(LayoutOf(s)));
+        static_cast<int>(LayoutOf(s)), s.appPrefs.toolbar_programs);
     const auto append_context = [&](ui::FluentMenuItem item) {
         if (items.size() > 1) items[items.size() - 2].separator_after = false;
         item.separator_after = true;
@@ -1911,7 +1968,22 @@ void ShowToolbarMore(AppState& s) {
     POINT anchor{static_cast<LONG>(layout.overflow.left),static_cast<LONG>(layout.overflow.bottom)};
     ClientToScreen(s.hwnd,&anchor);
     SetMenuToggleRect(s, layout.overflow);
-    const int cmd=s.menu->TrackToolbarPopup(anchor,items);
+    auto& icons = s.renderer.Caches().icons;
+    HWND icon_window = nullptr;
+    ui::FluentMenu::PathIconProvider path_icon;
+    if (std::ranges::any_of(items, [](const auto& item) { return !item.icon_path.empty(); })) {
+        path_icon = [&](HWND window, const std::wstring& path, float size) {
+            if (!icon_window) {
+                icon_window = window;
+                icons.AddNotifyWindow(window);
+            }
+            icons.SetDeviceContext(s.compositor.Dc());
+            icons.SetScale(s.scale);
+            return icons.BitmapFor(path, path, false, FILE_ATTRIBUTE_NORMAL, size);
+        };
+    }
+    const int cmd=s.menu->TrackToolbarPopup(anchor,std::move(items),std::move(path_icon));
+    if (icon_window) icons.RemoveNotifyWindow(icon_window);
     if (cmd!=app::CmdNone) DispatchMenuCommand(s,cmd);
 }
 
@@ -1923,9 +1995,12 @@ void ShowToolbarContextMenu(AppState& s, POINT screen_pt, int command) {
     const int choice = s.menu->TrackToolbarPopup(screen_pt, app::BuildToolbarContextMenu(removable));
     if (choice == app::kUnpinToolbarItem && removable) {
         const auto previous = s.appPrefs.toolbar_order;
+        const auto previous_programs = s.appPrefs.toolbar_programs;
         std::erase(s.appPrefs.toolbar_order, command);
+        std::erase_if(s.appPrefs.toolbar_programs, [=](const auto& program) { return program.command == command; });
         if (!s.appPrefs.Save()) {
             s.appPrefs.toolbar_order = previous;
+            s.appPrefs.toolbar_programs = previous_programs;
             s.notification_toast.ShowError(s.hwnd, l10n::Get(l10n::StringId::CustomizeCommands),
                 l10n::Pick(L"无法保存工具栏设置。", L"Unable to save toolbar settings."));
             return;
@@ -2302,21 +2377,29 @@ void ToggleQuickPreview(AppState& s) {
 
 void NavigateQuickPreview(AppState& s, int direction) {
     app::Tab* tab = ActiveTab(s);
-    if (!tab) return;
-    ui::WindowViewModel vm = BuildVm(s);
+    if (!tab || !s.quickPreview.visible()) return;
+    const ui::WindowViewModel vm = BuildVm(s);
     const int count = static_cast<int>(vm.pane.EntryCount());
-    if (count <= 0) return;
+    const int step = direction < 0 ? -1 : 1;
     int view = vm.pane.ViewIndex(tab->selected_index);
-    if (view < 0) view = 0;
-    view = std::clamp(view + (direction < 0 ? -1 : 1), 0, count - 1);
-    tab->MoveFocus(vm.pane.SourceIndex(view), false);
-    EnsureRowVisible(s, *tab, tab->selected_index);
-    auto update=[](AppState& v) {
-        ui::QuickPreviewItem item;
-        if(v.quickPreview.visible() && SelectedQuickPreviewItem(v,item)) v.quickPreview.Update(item);
-    };
-    if(!DeferContentSelection(s,update,true)) update(s);
-    InvalidateRect(s.hwnd, nullptr, FALSE);
+    ui::QuickPreviewItem item;
+    if (view < 0 || !QuickPreviewItemAt(s, *tab, tab->selected_index, item))
+        view = vm.pane.ViewIndex(QuickPreviewEntryIndex(*tab, s.quickPreview.item()));
+    if (view < 0) view = step < 0 ? count : -1;
+    for (view += step; view >= 0 && view < count; view += step) {
+        const int index = vm.pane.SourceIndex(view);
+        if (!QuickPreviewItemAt(s, *tab, index, item)) continue;
+        tab->MoveFocus(index, false);
+        EnsureRowVisible(s, *tab, tab->selected_index);
+        auto update = [](AppState& v) {
+            ui::QuickPreviewItem selected;
+            if (v.quickPreview.visible() && SelectedQuickPreviewItem(v, selected))
+                v.quickPreview.Update(selected);
+        };
+        if (!DeferContentSelection(s, update, true)) update(s);
+        InvalidateRect(s.hwnd, nullptr, FALSE);
+        return;
+    }
 }
 
 void HandleQuickPreviewCommand(AppState& s, ui::QuickPreviewAction action, bool shift) {

@@ -234,6 +234,9 @@ void MainRenderer::DrawCommandBar(const WindowViewModel& vm, const D2D1_RECT_F& 
         if (item->selected) DrawButton(placed.bounds, theme, theme.fill_selected, L"", L"",
             theme.text, true, true);
         painter_.DrawButton(button);
+        if (!high_contrast && !item->icon_path.empty() &&
+            icon_cache_.Draw(dc, toolbar_icons::CenteredIconRect(placed.bounds, icon_slot_dip*scale_),
+                item->icon_path, item->icon_path, false, FILE_ATTRIBUTE_NORMAL)) continue;
         draw_command_icon(toolbar_icons::Resolve(item->glyph,item->pictogram),placed.bounds,item->enabled,
             !item->enabled ? theme.text_disabled : IsHighContrast() && (hovered || item->selected)
                 ? theme.text_selected : item->selected ? theme.accent_ink : theme.text);

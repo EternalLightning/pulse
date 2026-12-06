@@ -71,7 +71,7 @@ inline int pulse::ui::ItemReflowUiTest::RunViewModes(const std::filesystem::path
                 vm.pane.entries.push_back(std::move(entry));
             }
             const auto fixture_entries = vm.pane.entries;
-            const auto key = vm.pane.entries[3].path + L"\n" + vm.pane.entries[3].name;
+            constexpr int source = 3;
             const auto draw = [&](uint64_t now, const wchar_t* label = nullptr, bool animate = true) {
                 auto* dc = compositor.Dc();
                 dc->BeginDraw(); dc->Clear(theme.bg);
@@ -101,30 +101,30 @@ inline int pulse::ui::ItemReflowUiTest::RunViewModes(const std::filesystem::path
                 vm.pane.view_mode_direct = false;
                 vm.pane.scroll_x = vm.pane.scroll_y = 0;
                 draw(1000);
-                const auto before = ViewTransition(renderer).IconBounds(key);
                 check(!ViewTransition(renderer).Pending(), "initial view has no entry animation");
                 vm.pane.view_mode = ViewModeFromIndex(next);
                 ++vm.pane.view_generation;
                 draw(1100);
-                const auto start = ViewTransition(renderer).IconBounds(key);
-                check(ViewTransition(renderer).Pending(), "all view-mode pairs start an icon transition");
+                const auto start = ViewTransition(renderer).IconBounds(source);
                 check(!renderer.pane_surfaces_[0].pending, "view switch avoids a second whole-pane fade");
-                check(std::fabs(start.left - before.left) < 0.01f && std::fabs(start.top - before.top) < 0.01f &&
-                    std::fabs(start.right - before.right) < 0.01f, "icon starts at its old position and size");
-                draw(1210);
-                const auto middle = ViewTransition(renderer).IconBounds(key);
                 const auto body = renderer.ContentRect(rect.right, rect.bottom);
-                check(renderer.ItemFromPointInPane(vm.pane, body, (middle.left + middle.right) / 2,
-                    (middle.top + middle.bottom) / 2) == 3, "moving icon hit test keeps live file identity");
-                check(ViewTransition(renderer).CachedIcons() <= ViewModeTransition::kMaxIcons * 2,
-                    "retained drawing is bounded by visible icons");
-                draw(1320);
-                const auto end = ViewTransition(renderer).IconBounds(key);
+                const auto item = renderer.ItemRectInPane(vm.pane, body, source);
+                const auto first_hit = renderer.ItemFromPointInPane(vm.pane, body,
+                    (item.left + item.right) * 0.5f, (item.top + item.bottom) * 0.5f);
+                check(first_hit == source, "target cell responds from the first frame");
+                draw(1100 + ViewModeTransition::kDuration / 2);
+                const auto middle = ViewTransition(renderer).IconBounds(source);
+                draw(1100 + ViewModeTransition::kDuration);
+                const auto end = ViewTransition(renderer).IconBounds(source);
+                const auto width = [](const auto& bounds) { return bounds.right - bounds.left; };
+                check(start.left >= end.left && start.top >= end.top && start.right <= end.right &&
+                    start.bottom <= end.bottom, "the opening icon stays entirely inside its target slot");
                 check(std::fabs(middle.left - (start.left + end.left) * 0.5f) < 0.1f &&
-                    std::fabs(middle.top - (start.top + end.top) * 0.5f) < 0.1f &&
-                    std::fabs(middle.right - (start.right + end.right) * 0.5f) < 0.1f,
-                    "midpoint interpolates icon position and size");
-                check(!ViewTransition(renderer).Pending(), "view animation releases its frame request at 220ms");
+                    width(middle) >= width(start) && width(middle) <= width(end),
+                    "the wall-clock midpoint is centered between the initial and final scale");
+                check(!ViewTransition(renderer).Pending() &&
+                    ViewTransition(renderer).CachedIcons() <= ViewModeTransition::kMaxIcons,
+                    "view settles on time and keeps only bounded icon geometry");
             }
             Reset(renderer);
             vm.pane.view_mode = ViewMode::Details;
@@ -146,25 +146,33 @@ inline int pulse::ui::ItemReflowUiTest::RunViewModes(const std::filesystem::path
             vm.pane.view_mode = ViewMode::Details;
             draw(2000, L"details-before");
             vm.pane.view_mode = ViewMode::MediumIcons;
-            draw(2100, L"icons-start"); draw(2210, L"icons-middle");
-            const auto sampled = ViewTransition(renderer).IconBounds(key);
+            draw(2100, L"icons-start");
+            const auto motion_body = renderer.ContentRect(rect.right, rect.bottom);
+            const auto motion_list = renderer.PaneListRect(vm.pane, motion_body);
+            const auto layout = renderer.MakeFileLayout(vm.pane, motion_list, 0, 0);
+            auto name = layout.NameRect(source);
+            name.left = std::ceil(name.left); name.top = std::ceil(name.top);
+            name.right = std::floor(name.right); name.bottom = std::floor(name.bottom);
+            const auto first_name = view_mode_title::Pixels(compositor, name);
+            draw(2150, L"icons-middle");
+            check(!first_name.empty() &&
+                std::any_of(first_name.begin(), first_name.end(), [&](uint32_t pixel) { return pixel != first_name.front(); }) &&
+                view_mode_title::Pixels(compositor, name) == first_name,
+                "target filename pixels stay fully drawn from the opening frame");
             vm.pane.view_mode = ViewMode::LargeIcons;
-            draw(2210);
-            const auto restarted = ViewTransition(renderer).IconBounds(key);
-            check(std::fabs(restarted.left - sampled.left) < 0.01f && std::fabs(restarted.top - sampled.top) < 0.01f,
-                "rapid switching restarts at the last displayed icon position");
+            draw(2150, L"large-retarget");
+            const auto restarted = ViewTransition(renderer).IconBounds(source);
             draw(2430, L"large-end");
+            const auto finished = ViewTransition(renderer).IconBounds(source);
+            check(restarted.left >= finished.left && restarted.right <= finished.right,
+                "rapid switching puts the icon directly in the latest target slot");
             vm.pane.view_mode = ViewMode::Details;
-            draw(2500); draw(2610, L"details-return-middle"); draw(2720, L"details-return-end");
+            draw(2500); draw(2560, L"details-return-middle"); draw(2720, L"details-return-end");
 
-            // Outgoing rows remain actionable even when the new sparse grid
-            // places them outside the viewport.
-            const auto outgoing_key = vm.pane.entries[12].path + L"\n" + vm.pane.entries[12].name;
-            const auto outgoing = ViewTransition(renderer).IconBounds(outgoing_key);
             vm.pane.view_mode = ViewMode::ExtraLargeIcons;
             draw(2800); draw(2830);
-            check(ViewTransition(renderer).HitTest((outgoing.left + outgoing.right) / 2,
-                (outgoing.top + outgoing.bottom) / 2) == 12, "outgoing icon keeps its live file identity");
+            check(ViewTransition(renderer).IconBounds(79).right == 0,
+                "entries outside the destination viewport leave no outgoing icon");
             draw(3020);
 
             // Grouped Details replaces filter_map with display order. The
@@ -172,7 +180,11 @@ inline int pulse::ui::ItemReflowUiTest::RunViewModes(const std::filesystem::path
             Reset(renderer);
             auto order = std::make_shared<PaneViewModel::FilterMap>();
             auto reverse = std::make_shared<PaneViewModel::FilterMap>(80);
-            for (int i = 0; i < 80; ++i) { order->push_back(79 - i); (*reverse)[79 - i] = i; }
+            for (int i = 0; i < 80; ++i) {
+                const int index = i < 16 ? 15 - i : i;
+                order->push_back(index);
+                (*reverse)[index] = i;
+            }
             vm.pane.view_mode = ViewMode::Details;
             vm.pane.filter_map = order; vm.pane.source_to_view = reverse;
             draw(3100);
@@ -184,7 +196,7 @@ inline int pulse::ui::ItemReflowUiTest::RunViewModes(const std::filesystem::path
 
             // Compare warmed CPU frame submission costs. This deliberately
             // does not claim GPU latency or a guaranteed display frame rate.
-            double captured_ms = 0, plain_ms = 0, moving_ms = 0;
+            double enabled_ms = 0, plain_ms = 0, moving_ms = 0;
             for (int pass = 0; pass < 3; ++pass) {
                 if (pass == 2) draw(3900);
                 for (int i = 0; i < 12; ++i) {
@@ -194,11 +206,11 @@ inline int pulse::ui::ItemReflowUiTest::RunViewModes(const std::filesystem::path
                         draw(4000 + i * 16);
                     } else draw(3500 + i, nullptr, pass == 0);
                     const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-                    if (i >= 2) (pass == 0 ? captured_ms : pass == 1 ? plain_ms : moving_ms) += elapsed;
+                    if (i >= 2) (pass == 0 ? enabled_ms : pass == 1 ? plain_ms : moving_ms) += elapsed;
                 }
             }
-            std::printf("[METRIC] %s %.0f%% CPU frame submission: captured %.3fms, plain %.3fms, moving %.3fms\n",
-                dark ? "dark" : "light", scale * 100, captured_ms / 10, plain_ms / 10, moving_ms / 10);
+            std::printf("[METRIC] %s %.0f%% CPU frame submission: enabled %.3fms, plain %.3fms, moving %.3fms\n",
+                dark ? "dark" : "light", scale * 100, enabled_ms / 10, plain_ms / 10, moving_ms / 10);
             draw(4500);
             vm.pane.entries.erase(vm.pane.entries.begin() + 1);
             ++vm.pane.view_generation;
@@ -256,7 +268,7 @@ inline int pulse::ui::ItemReflowUiTest::RunViewModes(const std::filesystem::path
                 vm.pane.scroll_x = vm.pane.scroll_y = 0;
                 draw(7000);
                 vm.pane.view_mode = ViewMode::MediumIcons;
-                draw(7100); draw(7210);
+                draw(7100); draw(7160);
                 check(ViewTransition(renderer).Pending() && ViewTransition(renderer).CachedIcons() <= ViewModeTransition::kMaxIcons * 2,
                     "100000-entry fixture retains only visible icon pictures");
                 draw(7320);

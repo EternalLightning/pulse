@@ -786,42 +786,45 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             r.region = HitTestResult::DetailsResize;
             return r;
         }
-        if (panel.right > panel.left && x >= panel.left && x < panel.right &&
+        if (panel.right > panel.left && x >= panel.left && x < std::min(panel.right, rect.right - margin_) &&
             y >= panel.top && y < panel.bottom) {
-            DetailsHitRects hitRects;
-            const float previewH = vm.details.preview_enabled
-                ? DetailsPreviewHeight(panel, scale_, vm.details.preview_expansion) : 0.0f;
-            LayoutDetailsPanel(panel, scale_, vm.details,
-                               compositor_ ? compositor_->DwriteFactory() : nullptr,
-                               compositor_ ? compositor_->SmallFormat() : nullptr,
-                               compositor_, previewH, hitRects);
+            const DetailsHitRects hitRects = DetailsLayout(vm.details, panel);
             if (RectContains(hitRects.cloud_download, x, y)) { r.region = HitTestResult::DetailsCloudDownload; return r; }
-            if (RectContains(hitRects.preview_enable, x, y)) { r.region = HitTestResult::DetailsPreviewEnable; return r; }
             if (RectContains(hitRects.preview, x, y)) { r.region = HitTestResult::DetailsPreview; return r; }
             if (RectContains(hitRects.preview_toggle, x, y)) { r.region = HitTestResult::DetailsPreviewToggle; return r; }
-            if (vm.details.preview_only && vm.details.preview_enabled) return r;
+            if ((vm.details.preview_only && vm.details.preview_enabled) ||
+                !RectContains(hitRects.scroll_clip, x, y)) return r;
+            if (RectContains(hitRects.preview_enable, x, y)) { r.region = HitTestResult::DetailsPreviewEnable; return r; }
             if (RectContains(hitRects.rename, x, y)) { r.region = HitTestResult::DetailsRename; return r; }
             if (RectContains(hitRects.open, x, y)) { r.region = HitTestResult::DetailsOpen; return r; }
             if (RectContains(hitRects.star, x, y)) { r.region = HitTestResult::DetailsStar; return r; }
             if (RectContains(hitRects.new_tab, x, y)) { r.region = HitTestResult::DetailsNewTab; return r; }
             if (RectContains(hitRects.copy_path, x, y)) { r.region = HitTestResult::DetailsCopyPath; return r; }
             if (RectContains(hitRects.more, x, y)) { r.region = HitTestResult::DetailsMore; return r; }
-            if (RectContains(hitRects.tag_add, x, y)) { r.region = HitTestResult::DetailsTagAdd; return r; }
-            if (RectContains(hitRects.attr_advanced, x, y)) { r.region = HitTestResult::DetailsAttrToggle; r.index = 2; return r; }
-            if (RectContains(hitRects.attr_readonly, x, y)) { r.region = HitTestResult::DetailsAttrToggle; r.index = 0; return r; }
-            if (RectContains(hitRects.attr_hidden, x, y)) { r.region = HitTestResult::DetailsAttrToggle; r.index = 1; return r; }
-            if (RectContains(hitRects.security_change, x, y)) { r.region = HitTestResult::DetailsSecurityChange; return r; }
-            for (size_t i = 0; i < hitRects.preset_chips.size(); ++i) {
-                if (RectContains(hitRects.preset_chips[i], x, y)) {
-                    r.region = HitTestResult::DetailsPresetTag;
-                    r.index = hitRects.preset_ids[i];
-                    return r;
+            if (RectContains(hitRects.sections[2].content_clip, x, y)) {
+                if (RectContains(hitRects.tag_add, x, y)) { r.region = HitTestResult::DetailsTagAdd; return r; }
+                for (size_t i = 0; i < hitRects.preset_chips.size(); ++i) {
+                    if (RectContains(hitRects.preset_chips[i], x, y)) {
+                        r.region = HitTestResult::DetailsPresetTag;
+                        r.index = hitRects.preset_ids[i];
+                        return r;
+                    }
                 }
             }
-            for (size_t i = 0; i < hitRects.section_headers.size(); ++i) {
-                if (RectContains(hitRects.section_headers[i], x, y)) {
+            if (RectContains(hitRects.sections[1].content_clip, x, y)) {
+                if (RectContains(hitRects.attr_advanced, x, y)) { r.region = HitTestResult::DetailsAttrToggle; r.index = 2; return r; }
+                if (RectContains(hitRects.attr_readonly, x, y)) { r.region = HitTestResult::DetailsAttrToggle; r.index = 0; return r; }
+                if (RectContains(hitRects.attr_hidden, x, y)) { r.region = HitTestResult::DetailsAttrToggle; r.index = 1; return r; }
+            }
+            if (RectContains(hitRects.sections[3].content_clip, x, y) &&
+                RectContains(hitRects.security_change, x, y)) {
+                r.region = HitTestResult::DetailsSecurityChange;
+                return r;
+            }
+            for (const auto& def : kDetailsSections) {
+                if (RectContains(hitRects.sections[def.id].header, x, y)) {
                     r.region = HitTestResult::DetailsSection;
-                    r.index = hitRects.section_ids[i];
+                    r.index = def.id;
                     return r;
                 }
             }
@@ -983,7 +986,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             switch (columns.kinds[static_cast<size_t>(col)]) {
             case ColumnKind::Name: out.column = SortColumn::Name; break;
             case ColumnKind::Path:
-                if (paneVm.content_results) out.column = SortColumn::Path;
+                if (paneVm.content_results || paneVm.flat_view) out.column = SortColumn::Path;
                 else out.region = HitTestResult::Pane;
                 break;
             case ColumnKind::Date: out.column = SortColumn::Mtime; break;
@@ -1001,7 +1004,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                 out.region = HitTestResult::Pane;
                 return out;
             }
-            if (!paneVm.loading && paneVm.EntryCount() == 0 && !paneVm.is_changes &&
+            if (!paneVm.loading && paneVm.EntryCount() == 0 && !paneVm.date_groups && !paneVm.is_changes &&
                 (paneVm.listing_failed || !paneVm.filter_text.empty() ||
                  (paneVm.is_file_system && paneVm.can_create))) {
                 const PaneEmptyLayout emptyLayout = MakePaneEmptyLayout(
@@ -1026,29 +1029,31 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                 out.region = HitTestResult::Scrollbar;
                 return out;
             }
-            int idx = ItemFromPointInPane(paneVm, paneRect, x, y);
+            const auto list_bounds = PaneListRect(paneRc, extra, paneVm.view_mode);
+            const auto layout = MakeFileLayout(paneVm, list_bounds, paneVm.scroll_x, paneVm.scroll_y);
+            if (!paneVm.loading) {
+                const int group = layout.GroupHeaderHit(x, y);
+                if (group >= 0) {
+                    out.region = HitTestResult::FileGroupHeader;
+                    out.index = group;
+                    out.control_bounds = layout.GroupHeaderRect(static_cast<size_t>(group));
+                    return out;
+                }
+            }
+            int idx = FileItemFromPoint(paneVm, layout, list_bounds, x, y);
             if(idx>=0 && paneVm.content_results && !paneVm.content_results->Ready(static_cast<size_t>(idx))) {
                 paneVm.content_results->Prefetch(static_cast<size_t>(idx));
                 out.region=HitTestResult::Pane; return out;
             }
             if (idx >= 0) {
-                const D2D1_RECT_F list_bounds = PaneListRect(paneRc, extra, paneVm.view_mode);
-                if (const auto* transition = ViewModeTransitionFor(paneVm, list_bounds)) {
-                    if (transition->HitTest(x, y) == idx) {
-                        out.region = HitTestResult::Row; out.index = idx; return out;
-                    }
-                }
                 if (const auto* reflow = ItemReflowFor(paneVm, list_bounds)) {
                     if (reflow->HitTest(x, y) != idx) { out.region = HitTestResult::Pane; return out; }
                 }
                 if (idx != paneVm.rename_index) {
                     int viewRow = paneVm.ViewIndex(idx);
                     if (viewRow >= 0 && compositor_ && compositor_->DwriteFactory()) {
-                        const D2D1_RECT_F list = PaneListRect(paneRc, extra, paneVm.view_mode);
+                        const auto& list = list_bounds;
                         const DetailsColumnLayout columns = DetailsColumns(list, paneVm);
-                        ViewLayout layout(paneVm.view_mode, list, paneVm.EntryCount(),
-                                          paneVm.scroll_x, paneVm.scroll_y, scale_,
-                                          ListRowHeightDip(paneVm, list), paneVm.date_groups.get());
                         const D2D1_RECT_F nameRc = layout.NameRect(viewRow);
                         const D2D1_RECT_F cell = layout.ItemRect(viewRow);
                         const ListEntryView& entry = MakeVisibleEntry(paneVm, static_cast<size_t>(idx));

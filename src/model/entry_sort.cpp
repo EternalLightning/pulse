@@ -74,12 +74,12 @@ bool EntryLess(const fs::DirEntry& a, const fs::DirEntry& b,
 
 bool EntryLess(const fs::DirEntry& a, const fs::DirEntry& b,
                SortColumn col, SortDirection dir, FolderSortMode folders,
-               std::wstring_view parent) {
+               std::wstring_view parent, bool flat) {
     const bool a_folder = a.is_dir || (!a.link_target.empty() && a.link_target_is_dir);
     const bool b_folder = b.is_dir || (!b.link_target.empty() && b.link_target_is_dir);
     // FoldersFirst pins folders above the direction flip below; FollowDirection
     // feeds the group through it so descending order sends folders down.
-    if (col != SortColumn::Mtime && a_folder != b_folder) {
+    if (!flat && col != SortColumn::Mtime && a_folder != b_folder) {
         if (folders == FolderSortMode::FoldersFirst) return a_folder;
         if (folders == FolderSortMode::FollowDirection)
             return (dir == SortDirection::Desc) ? !a_folder : a_folder;
@@ -104,10 +104,19 @@ bool EntryLess(const fs::DirEntry& a, const fs::DirEntry& b,
         break;
     }
     case SortColumn::Path:
-        cmp = _wcsicmp(a.full_path.c_str(), b.full_path.c_str());
+        if (flat) {
+            const auto left = path::RelativeParentPath(parent, a.full_path);
+            const auto right = path::RelativeParentPath(parent, b.full_path);
+            if (left.empty() || right.empty()) cmp = static_cast<int>(right.empty()) - static_cast<int>(left.empty());
+            else cmp = CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+                right.data(), static_cast<int>(right.size()), TRUE) - CSTR_EQUAL;
+        } else {
+            cmp = _wcsicmp(a.full_path.c_str(), b.full_path.c_str());
+        }
         if (cmp == 0) cmp = EntryNameCompare(a, b, parent);
         break;
     }
+    if (flat && cmp == 0) cmp = wcscmp(a.full_path.c_str(), b.full_path.c_str());
     if (dir == SortDirection::Desc) cmp = -cmp;
     return cmp < 0;
 }

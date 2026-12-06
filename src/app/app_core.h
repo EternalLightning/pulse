@@ -7,6 +7,7 @@
 
 #include "single_instance_coordinator.h"
 #include "window_registry.h"
+#include "window_placement.h"
 #include "session.h"
 #include "app_prefs.h"
 #include "places.h"
@@ -48,6 +49,7 @@ struct AppCore {
     float terminal_panel_width = ui::kTerminalWidthDip;
     bool shared_preferences_loaded = false;
     bool session_preferences_saves_enabled = false;
+    app::LocalWindowPlacement local_window_placement;
     bool exiting = false;
     // Global UI services (tray, global hotkey, shell registry watch) follow this
     // HWND as windows are closed, regardless of which window was created first.

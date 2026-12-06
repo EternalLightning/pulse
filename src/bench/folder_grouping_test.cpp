@@ -178,21 +178,35 @@ int main() {
     Check(tab.selected == std::unordered_set<int>({2, 4, 1}),
         "shift navigation selects the displayed grouped range rather than the source-index interval");
     const auto groups = vm.date_groups;
-    tab.file_groups_collapsed = true;
+    tab.file_groups.Set(groups, -1, true, 1000, true);
     app::FillPaneViewModel(vm, pane);
-    Check(vm.file_groups_collapsed && vm.date_groups == groups && vm.EntryCount() == 0 &&
+    Check(vm.file_group_positions && vm.file_group_positions->animating && vm.date_groups == groups && vm.EntryCount() == 0 &&
         vm.SourceIndex(0) == -1 && vm.ViewIndex(1) == -1,
         "collapse keeps cached headers and counts while removing file rows from hit and keyboard mapping");
     const auto header_bounds = D2D1::RectF(0, 0, 160, 64);
-    ui::ViewLayout headers(ui::ViewMode::Details, header_bounds, vm.EntryCount(), 0, 0, 1, 28, groups.get());
+    tab.file_groups.Tick(1050, true);
+    app::FillPaneViewModel(vm, pane);
+    const auto middle = vm.file_group_positions;
+    tab.file_groups.Set(groups, -1, false, 1050, true);
+    app::FillPaneViewModel(vm, pane);
+    Check(middle && vm.file_group_positions && middle->groups[1].preceding_rows > 0.0f &&
+        middle->groups[1].preceding_rows < (*groups)[0].count &&
+        middle->groups[1].preceding_rows == vm.file_group_positions->groups[1].preceding_rows &&
+        vm.EntryCount() == snapshot->size(), "rapid reversal keeps rendered positions and updates logical rows immediately");
+    tab.file_groups.Set(groups, -1, true, 1100, false);
+    app::FillPaneViewModel(vm, pane);
+    ui::ViewLayout headers(ui::ViewMode::Details, header_bounds, vm.EntryCount(), 0, 0, 1, 28,
+        groups.get(), vm.file_group_positions.get());
     const auto first_header = headers.GroupHeaderRect(0);
     const auto next_header = headers.GroupHeaderRect(1);
     Check(first_header.bottom == next_header.top && headers.MaxScrollY() > 0 &&
-        headers.HitTest(first_header.left + 1, first_header.top + 1) == -1,
+        headers.HitTest(first_header.left + 1, first_header.top + 1) == -1 &&
+        headers.GroupHeaderHit(first_header.right - 1, first_header.top + 1) == 0,
         "collapsed group headers stack and scroll without acquiring file hit targets");
-    tab.file_groups_collapsed = false;
+    tab.file_groups.Set(groups, -1, false, 1100, true);
+    Check(!tab.file_groups.Tick(1300, true), "group animation stops requesting frames when settled");
     app::FillPaneViewModel(vm, pane);
-    Check(!vm.file_groups_collapsed && vm.date_groups == groups && vm.EntryCount() == snapshot->size() &&
+    Check(!vm.file_group_positions && vm.date_groups == groups && vm.EntryCount() == snapshot->size() &&
         vm.SourceIndex(4) == 1, "expand restores the existing grouped row order");
     tab.filter_text = L"*.txt";
     app::FillPaneViewModel(vm, pane);

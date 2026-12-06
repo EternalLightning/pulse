@@ -47,6 +47,26 @@ struct DateGroup {
 };
 
 constexpr float kDateGroupHeaderDip = 36.0f;
+constexpr float kGroupExpansionMs = 200.0f;
+
+// Prefixes in row units keep grouped geometry independent of DPI and row height.
+struct FileGroupPositions {
+    struct Group {
+        float preceding_rows = 0.0f;
+        float expansion = 1.0f;
+        int visible_end = 0;
+        bool collapsed = false;
+    };
+    std::vector<Group> groups;
+    float painted_rows = 0.0f;
+    int visible_rows = 0;
+    bool animating = false;
+    bool any_collapsed = false;
+    bool any_expanded = false;
+
+    int ToGroupedRow(const std::vector<DateGroup>& source, int row) const noexcept;
+    int ToVisibleRow(const std::vector<DateGroup>& source, int row) const noexcept;
+};
 
 // Pure, O(1) virtual geometry. Coordinates returned by ItemRect are in the
 // same pixel space as viewport; no per-item state is allocated.
@@ -55,7 +75,8 @@ public:
     ViewLayout(ViewMode mode, D2D1_RECT_F viewport, size_t item_count,
                float scroll_x, float scroll_y, float scale,
                float row_height_dip = 0.0f,
-               const std::vector<DateGroup>* date_groups = nullptr);
+               const std::vector<DateGroup>* date_groups = nullptr,
+               const FileGroupPositions* positions = nullptr, bool paint_groups = false);
 
     ViewMode Mode() const noexcept { return mode_; }
     const ViewLayoutMetrics& Metrics() const noexcept { return metrics_; }
@@ -64,7 +85,14 @@ public:
     float MaxScrollX() const noexcept;
     float MaxScrollY() const noexcept;
     D2D1_RECT_F ItemRect(int view_index) const noexcept;
+    D2D1_RECT_F ClippedItemRect(int row) const noexcept;
     D2D1_RECT_F GroupHeaderRect(size_t group_index) const noexcept;
+    D2D1_RECT_F GroupContentRect(size_t group_index) const noexcept;
+    std::pair<size_t, size_t> VisibleGroups() const noexcept;
+    std::pair<int, int> VisibleGroupRows(size_t group_index) const noexcept;
+    int GroupHeaderHit(float x, float y) const noexcept;
+    float GroupExpansion(size_t group_index) const noexcept;
+    size_t GroupForRow(int grouped_row) const noexcept;
     D2D1_RECT_F IconRect(int view_index) const noexcept;
     D2D1_RECT_F NameRect(int view_index) const noexcept;
     D2D1_RECT_F FolderSizeRect(int view_index) const noexcept;
@@ -75,6 +103,7 @@ public:
     int PageDelta() const noexcept;
 
 private:
+    size_t GroupAtY(float y) const noexcept;
     ViewMode mode_ = ViewMode::Details;
     D2D1_RECT_F viewport_{};
     size_t count_ = 0;
@@ -85,6 +114,8 @@ private:
     float content_width_ = 0.0f;
     float content_height_ = 0.0f;
     const std::vector<DateGroup>* date_groups_ = nullptr;
+    const FileGroupPositions* positions_ = nullptr;
+    bool paint_groups_ = false;
 };
 
 } // namespace pulse::ui

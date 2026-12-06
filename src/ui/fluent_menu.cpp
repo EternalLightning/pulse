@@ -7,6 +7,7 @@
 #include "../common/localization.h"
 // fluent_menu.cpp — See fluent_menu.h for the contract.
 #include "fluent_menu.h"
+#include "toolbar_icons.h"
 #include "animation_clock.h"
 #include "FluentTokens.h"
 #include "lumatext_renderer.h"
@@ -59,6 +60,84 @@ float SwatchHitRadiusDip(const FluentMenuItem& it) {
     return SwatchStripHasGlyphs(it) ? 20.0f : 13.0f;
 }
 
+constexpr float kChoiceHeaderDip = 26.0f;
+constexpr float kChoiceSliderHeightDip = 83.0f;
+constexpr float kMenuEnterMs = 200.0f;
+constexpr float kMenuExitMs = 140.0f;
+
+D2D1_RECT_F ChoiceTile(D2D1_RECT_F row, int index, int count, float scale) {
+    const float edge = 12.0f * scale;
+    const float gap = 6.0f * scale;
+    const float width = (row.right - row.left - 2 * edge - (count - 1) * gap) / count;
+    const float left = row.left + edge + index * (width + gap);
+    return {left, row.top + kChoiceHeaderDip * scale, left + width, row.bottom - 6.0f * scale};
+}
+
+float SliderStepX(D2D1_RECT_F row, int index, int count, float scale) {
+    const float inset = 26.0f * scale;
+    return row.left + inset + (row.right - row.left - 2 * inset) * index / (count - 1);
+}
+
+void DrawChoices(fluent::Painter& painter, Compositor& compositor, const Theme& theme,
+                 const FluentMenuItem& item, D2D1_RECT_F row, int hover, float scale, bool high_contrast) {
+    constexpr auto center = fluent::HorizontalAlignment::Center;
+    const auto tint = high_contrast ? theme.text_selected : theme.accent_ink;
+    const int count = static_cast<int>(item.choices.size());
+    painter.DrawText(item.text, {row.left + 12 * scale, row.top, row.right, row.top + kChoiceHeaderDip * scale},
+        compositor.HeaderFormat(), theme.text);
+    if (item.choice_slider) {
+        const float y = row.top + 39 * scale;
+        const float first = SliderStepX(row, 0, count, scale);
+        const float last = SliderStepX(row, count - 1, count, scale);
+        const float thumb = SliderStepX(row, item.selected_choice, count, scale);
+        painter.FillRoundedRect({first, y - 2 * scale, last, y + 2 * scale}, 2 * scale, theme.text_disabled);
+        painter.FillRoundedRect({first, y - 2 * scale, thumb, y + 2 * scale}, 2 * scale, theme.accent);
+        for (int i = 0; i < count; ++i) {
+            const float x = SliderStepX(row, i, count, scale);
+            const float icon_y = row.top + 65 * scale;
+            painter.FillRoundedRect({x - scale, y + 7 * scale, x + scale, y + 9 * scale},
+                scale, theme.text_secondary);
+            const auto& choice = item.choices[static_cast<size_t>(i)];
+            const bool selected = i == item.selected_choice;
+            const int resource = selected && choice.selected_icon_resource
+                ? choice.selected_icon_resource : choice.icon_resource;
+            const auto ink = selected && !high_contrast ? theme.accent_ink : theme.text;
+            const float radius = 14 * scale;
+            if (resource && painter.DrawSvgResource(resource,
+                    {x - radius, icon_y - radius, x + radius, icon_y + radius}, &ink, {28, 28})) continue;
+            const float half = (4.0f + 2.0f * i) * scale;
+            const D2D1_RECT_F marker{x - half, icon_y - half, x + half, icon_y + half};
+            if (selected)
+                painter.FillRoundedRect(marker, 2 * scale, ink);
+            else
+                painter.StrokeRoundedRect(marker, 2 * scale, ink);
+        }
+        const float radius = (hover >= 0 ? 9.0f : 8.0f) * scale;
+        const D2D1_RECT_F handle{thumb - radius, y - radius, thumb + radius, y + radius};
+        painter.FillRoundedRect(handle, radius, theme.surface_flyout);
+        painter.StrokeRoundedRect(handle, radius, theme.accent, 2 * scale);
+        const float core = 4 * scale;
+        painter.FillRoundedRect({thumb - core, y - core, thumb + core, y + core}, core, theme.accent);
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        const auto bounds = ChoiceTile(row, i, count, scale);
+        const bool selected = i == item.selected_choice;
+        const bool highlighted = selected || i == hover;
+        if (highlighted)
+            painter.FillRoundedRect(bounds, theme.radius_control * scale,
+                selected ? theme.fill_selected : theme.fill_hover);
+        if (i == hover && high_contrast)
+            painter.StrokeRoundedRect(bounds, theme.radius_control * scale, theme.text_selected);
+        const auto ink = (high_contrast && highlighted) || selected ? tint : theme.text;
+        const auto& choice = item.choices[static_cast<size_t>(i)];
+        painter.DrawGlyph(choice.glyph, {bounds.left, bounds.top + 3 * scale, bounds.right, bounds.top + 35 * scale},
+            ink, high_contrast, 28.0f);
+        painter.DrawText(choice.text, {bounds.left, bounds.top + 34 * scale, bounds.right, bounds.bottom},
+            compositor.SmallFormat(), ink, center);
+    }
+}
+
 ComPtr<IDWriteTextFormat> MakeFormat(IDWriteFactory2* dwrite, float size) {
     ComPtr<IDWriteTextFormat> fmt;
     if (!dwrite) return fmt;
@@ -75,6 +154,7 @@ ComPtr<IDWriteTextFormat> MakeFormat(IDWriteFactory2* dwrite, float size) {
 void FluentMenuModel::SetItems(std::vector<FluentMenuItem> items) {
     items_ = std::move(items);
     label_truncated_.clear();
+    slider_reveal_ = -1.0f;
 }
 
 namespace {
@@ -82,6 +162,9 @@ namespace {
 bool DisplayEqualItem(const FluentMenuItem& a, const FluentMenuItem& b,
                       bool compare_separator = true) {
     if (a.text != b.text ||
+        a.active_choice != b.active_choice ||
+        a.selected_choice != b.selected_choice || a.choice_slider != b.choice_slider || a.choices != b.choices ||
+        (a.choice_slider && a.enabled != b.enabled) ||
         a.toggle != b.toggle || a.secondary != b.secondary || a.checked != b.checked ||
         a.shortcut_inline != b.shortcut_inline || a.shortcut != b.shortcut ||
         (compare_separator && a.separator_after != b.separator_after) || a.tooltip != b.tooltip ||
@@ -185,7 +268,15 @@ void FluentMenuModel::Layout(IDWriteFactory2* dwrite, float scale, float min_wid
 
     inline_label_width_ = 0.0f;
     float content_w = 160.0f * scale_;
+    float choice_width = 0.0f;
     for (const auto& it : items_) {
+        if (!it.choices.empty() && !it.choice_slider) {
+            float cell = 59.0f * scale_;
+            for (const auto& choice : it.choices)
+                cell = std::max(cell, MeasureWidth(compositor, dwrite, caption.get(), choice.text) + 12 * scale_);
+            choice_width = std::max(choice_width, 24 * scale_ + cell * static_cast<float>(it.choices.size()) +
+                6 * scale_ * static_cast<float>(it.choices.size() - 1));
+        }
         const float radio_col = it.radio_group ? 12.0f * scale_ : 0.0f;
         const float text_w = std::ceil(MeasureWidth(compositor, dwrite, body.get(), it.text) + 2.0f * scale_);
         if (it.shortcut_inline && !it.shortcut.empty())
@@ -210,8 +301,9 @@ void FluentMenuModel::Layout(IDWriteFactory2* dwrite, float scale, float min_wid
     }
     // Context menus stay compact; a long undo/file name ellipsizes instead of
     // stretching the flyout. Command palette passes a larger min_width_px.
-    const float max_w = (std::max)(min_width_px, 320.0f * scale_);
-    width_ = (int)std::ceil((std::max)(min_width_px, (std::min)(content_w, max_w)));
+    const float minimum = std::max(min_width_px, choice_width);
+    const float max_w = std::max(minimum, 320.0f * scale_);
+    width_ = (int)std::ceil(std::clamp(content_w, minimum, max_w));
 
     const float inline_space = std::max(0.0f, static_cast<float>(width_) -
         left_chrome - right_chrome - shortcut_gap);
@@ -220,7 +312,7 @@ void FluentMenuModel::Layout(IDWriteFactory2* dwrite, float scale, float min_wid
     label_truncated_.assign(items_.size(), false);
     for (size_t i = 0; i < items_.size(); ++i) {
         const auto& it = items_[i];
-        if (!it.quick_swatches.empty()) continue;
+        if (!it.quick_swatches.empty() || !it.choices.empty()) continue;
         // Mirror DrawMenuItem's label rectangle, including its inline column.
         float available = width_ - left_chrome - right_chrome;
         if (it.radio_group) available -= 6.0f * scale_;
@@ -244,12 +336,7 @@ void FluentMenuModel::Layout(IDWriteFactory2* dwrite, float scale, float min_wid
         label_truncated_[i] = MeasureWidth(compositor, dwrite, body.get(), it.text) > std::max(0.0f, available) + 0.5f;
     }
 
-    float h = pad_v_ * 2.0f;
-    for (const auto& it : items_) {
-        h += row_h_;
-        if (it.separator_after) h += sep_h_;
-    }
-    height_ = (int)std::ceil(h);
+    height_ = static_cast<int>(std::ceil(RowTopPx(Count()) + pad_v_));
 }
 
 const FluentMenuItem* FluentMenuModel::At(int i) const {
@@ -267,10 +354,23 @@ std::wstring FluentMenuModel::TooltipText(int i) const {
     return LabelTruncated(i) ? item->text : std::wstring{};
 }
 
+float FluentMenuModel::RowHeightPx(int row) const {
+    const auto* item = At(row);
+    if (!item || item->choices.empty()) return row_h_;
+    if (!item->choice_slider) return 88.0f * scale_;
+    const float progress = slider_reveal_ >= 0.0f ? slider_reveal_ : item->enabled ? 1.0f : 0.0f;
+    return kChoiceSliderHeightDip * scale_ * progress;
+}
+
+void FluentMenuModel::SetSliderReveal(float progress) {
+    slider_reveal_ = progress;
+    height_ = static_cast<int>(std::ceil(RowTopPx(Count()) + pad_v_));
+}
+
 float FluentMenuModel::RowTopPx(int i) const {
     float y = pad_v_;
     for (int k = 0; k < i && k < (int)items_.size(); ++k) {
-        y += row_h_;
+        y += RowHeightPx(k);
         if (items_[k].separator_after) y += sep_h_;
     }
     return y;
@@ -279,8 +379,10 @@ float FluentMenuModel::RowTopPx(int i) const {
 int FluentMenuModel::HitTestRow(float y_px) const {
     float y = pad_v_;
     for (int i = 0; i < (int)items_.size(); ++i) {
-        if (y_px >= y && y_px < y + row_h_) return i;
-        y += row_h_;
+        const float height = RowHeightPx(i);
+        if (y_px >= y && y_px < y + height)
+            return !items_[i].choices.empty() && y_px < y + kChoiceHeaderDip * scale_ ? -1 : i;
+        y += height;
         if (items_[i].separator_after) {
             if (y_px >= y && y_px < y + sep_h_) return -1; // dead zone
             y += sep_h_;
@@ -443,10 +545,17 @@ LRESULT CALLBACK FluentMenu::MenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             self->UpdateHover(-1);
         }
         return 0;
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDOWN: {
         self->StopScroll();
-        if (!is_sub) SetFocus(self->external_edit_ ? self->external_edit_ : self->edit_ ? self->edit_ : hwnd);
+        if (!is_sub) {
+            SetFocus(self->external_edit_ ? self->external_edit_ : self->edit_ ? self->edit_ : hwnd);
+            self->BeginSliderDrag({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+        }
         return 0; // press visual is skipped; invoke happens on release
+    }
+    case WM_CAPTURECHANGED:
+        if (!is_sub) self->slider_drag_row_ = -1;
+        break;
     case WM_LBUTTONUP: {
         POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         if (is_sub) self->OnSubMouse(pt, true, depth);
@@ -484,6 +593,15 @@ LRESULT CALLBACK FluentMenu::MenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         break;
     case WM_ERASEBKGND:
         return 1;
+    case WM_PAINT:
+        if (!is_sub && self->path_icon_) {
+            PAINTSTRUCT paint{};
+            BeginPaint(hwnd, &paint);
+            if (self->open_ && !self->animating_out_ && self->Render()) self->PresentCurrent();
+            EndPaint(hwnd, &paint);
+            return 0;
+        }
+        break;
     case WM_APP:
         if (self->open_ && !self->animating_out_) self->RefreshFilter();
         return 0;
@@ -497,8 +615,8 @@ float FluentMenu::BodyHeightPx() const {
         model_.RowTopPx(std::min(max_visible_rows_, model_.Count())) + 4.0f * scale_);
 }
 
-void FluentMenu::LayoutWindow(POINT screen_pt) {
-    StopScroll();
+void FluentMenu::LayoutWindow(POINT screen_pt, bool place_window) {
+    if (place_window) StopScroll();
     int w = model_.WidthPx() + kShadowMargin * 2;
     int h = static_cast<int>(std::ceil(BodyHeightPx())) + (int)FilterHeaderPx() + kShadowMargin * 2;
 
@@ -521,7 +639,12 @@ void FluentMenu::LayoutWindow(POINT screen_pt) {
         const int gap = static_cast<int>(std::lround(4 * scale_));
         x = dropdown_rect_.left - kShadowMargin;
         y = dropdown_rect_.bottom + gap - kShadowMargin;
-        if (y + h > mi.rcWork.bottom)
+        // Keep the opening side stable while the optional slider changes height.
+        float expanded_height = static_cast<float>(h);
+        for (int i = 0; i < model_.Count(); ++i)
+            if (model_.At(i)->choice_slider)
+                expanded_height += kChoiceSliderHeightDip * scale_ - model_.RowHeightPx(i);
+        if (y + expanded_height > mi.rcWork.bottom)
             y = dropdown_rect_.top - gap + kShadowMargin - h;
         x = std::max<int>(mi.rcWork.left, std::min<int>(x, mi.rcWork.right - w));
         y = std::max<int>(mi.rcWork.top, std::min<int>(y, mi.rcWork.bottom - h));
@@ -551,6 +674,7 @@ void FluentMenu::LayoutWindow(POINT screen_pt) {
     base_x_ = x;
     base_y_ = y;
     scroll_y_ = std::clamp(scroll_y_, 0.0f, std::max(0.0f, model_.HeightPx() - BodyHeightPx()));
+    if (!place_window) return;
     LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
     if (filter_fn_ && !external_edit_)
         SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
@@ -679,12 +803,35 @@ bool FluentMenu::RenderSurface(const FluentMenuModel& model, int hover_row, int 
         for (int i = 0; i < model.Count(); ++i) {
             const FluentMenuItem* it = model.At(i);
             if (y >= viewport_bottom) break;
-            const float next_y = y + model.RowHeightPx() +
+            const float height = model.RowHeightPx(i);
+            const float next_y = y + height +
                 (it->separator_after ? fluent::kMenuSeparatorHeight * scale_ : 0.0f);
             if (next_y <= viewport_top) { y = next_y; continue; }
             fluent::MenuItemSpec spec;
             spec.bounds = D2D1::RectF((float)kShadowMargin, y,
-                                      (float)(kShadowMargin + cw), y + model.RowHeightPx());
+                                      (float)(kShadowMargin + cw), y + height);
+            if (!it->choices.empty()) {
+                if (height > 0.0f) {
+                    auto full = spec.bounds;
+                    const float slider_height = kChoiceSliderHeightDip * scale_;
+                    const bool revealing = it->choice_slider && height < slider_height;
+                    if (revealing) {
+                        full.bottom = full.top + slider_height;
+                        dc->PushLayer(D2D1::LayerParameters(spec.bounds, nullptr,
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), height / slider_height), nullptr);
+                    }
+                    DrawChoices(painter_, *compositor_, theme, *it, full,
+                        i == hover_row && it->enabled ? (hover_swatch >= 0 ? hover_swatch : it->selected_choice) : -1,
+                        scale_, high_contrast);
+                    if (revealing) dc->PopLayer();
+                }
+                if (it->separator_after) {
+                    spec.separator_after = true;
+                    painter_.DrawMenuItem(spec);
+                }
+                y = next_y;
+                continue;
+            }
             spec.text = it->text;
             spec.glyph = it->glyph;
             spec.glyph_scale = it->glyph_scale;
@@ -705,10 +852,21 @@ bool FluentMenu::RenderSurface(const FluentMenuModel& model, int hover_row, int 
             spec.mixed = it->mixed;
             spec.radio = it->radio;
             spec.radio_group = it->radio_group;
+            spec.active_choice = it->active_choice;
             spec.pictogram = it->pictogram;
             spec.swatch_color = it->swatch_color;
             if (it->trailing_command) spec.bounds.right -= 32.0f * scale_;
+            ID2D1Bitmap* path_icon = !high_contrast && path_icon_ && !it->icon_path.empty()
+                ? path_icon_(hwnd_, it->icon_path, 16.0f * scale_) : nullptr;
+            if (path_icon) spec.glyph = {};
             painter_.DrawMenuItem(spec);
+            if (path_icon) {
+                const float left = spec.bounds.left + 16.0f * scale_;
+                const auto icon_bounds = toolbar_icons::CenteredIconRect(
+                    {left, spec.bounds.top, left + 20.0f * scale_, spec.bounds.bottom}, 16.0f * scale_);
+                dc->DrawBitmap(path_icon, &icon_bounds, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    nullptr, nullptr);
+            }
             if (it->trailing_command && i == hover_row && it->enabled) {
                 const float right = static_cast<float>(kShadowMargin + cw) - 8.0f * scale_;
                 painter_.DrawGlyph(L"\xE711", D2D1::RectF(right - 20.0f * scale_,
@@ -1007,8 +1165,34 @@ void FluentMenu::OnSubMouse(POINT client_pt, bool button_up, int depth) {
     ScheduleSubmenu(row, depth + 1);
 }
 
+void FluentMenu::BeginSliderDrag(POINT client_pt) {
+    if (!open_ || animating_out_) return;
+    const float y = static_cast<float>(client_pt.y - kShadowMargin) - FilterHeaderPx();
+    if (y < 0 || y >= BodyHeightPx()) return;
+    const int row = model_.HitTestRow(y + scroll_y_);
+    const auto* item = model_.At(row);
+    if (!item || !item->enabled || !item->choice_slider) return;
+    slider_drag_row_ = row;
+    SetCapture(hwnd_);
+    OnMouse(client_pt, false);
+}
+
 void FluentMenu::OnMouse(POINT client_pt, bool button_up) {
     if (!open_ || animating_out_) return;
+    if (slider_drag_row_ >= 0) {
+        const int row = slider_drag_row_;
+        const auto* item = model_.At(row);
+        const int choice = HitTestSwatch(row, static_cast<float>(client_pt.x));
+        if (button_up) {
+            slider_drag_row_ = -1;
+            if (GetCapture() == hwnd_) ReleaseCapture();
+        }
+        UpdateHover(row, choice);
+        if (item && choice >= 0 && choice != item->selected_choice)
+            InvokeCommand(item->choices[choice].command);
+        UpdateTooltip(row);
+        return;
+    }
     float y = (float)client_pt.y - (float)kShadowMargin - FilterHeaderPx();
     int row = y >= 0 && y < BodyHeightPx() ? model_.HitTestRow(y + scroll_y_) : -1;
     const FluentMenuItem* it = model_.At(row);
@@ -1032,8 +1216,13 @@ void FluentMenu::OnMouse(POINT client_pt, bool button_up) {
 }
 
 void FluentMenu::UpdateTooltip(int row, int depth) {
-    const std::wstring text = (depth >= 0 && depth < open_flyouts_
-        ? flyouts_[depth]->model : model_).TooltipText(row);
+    const bool child = depth >= 0 && depth < open_flyouts_;
+    const auto& model = child ? flyouts_[depth]->model : model_;
+    const int choice = child ? flyouts_[depth]->hover_swatch : hover_swatch_;
+    const auto* item = model.At(row);
+    const std::wstring text = item && item->choice_slider &&
+        choice >= 0 && choice < static_cast<int>(item->choices.size())
+        ? item->choices[choice].text : model.TooltipText(row);
     if (text == tooltip_text_) return;
     if (!tooltip_ && !text.empty() && hwnd_) {
         tooltip_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW,
@@ -1072,7 +1261,7 @@ void FluentMenu::UpdateHover(int row, int swatch) {
         if (it && !it->enabled) {
             row = -1;
             swatch = -1;
-        } else if (!it || it->quick_swatches.empty()) {
+        } else if (!it || (it->quick_swatches.empty() && it->choices.empty())) {
             swatch = -1;
         }
     }
@@ -1083,8 +1272,8 @@ void FluentMenu::UpdateHover(int row, int swatch) {
     if (row >= 0 && max_visible_rows_ > 0 && !scroll_motion_.Pending()) {
         const float top = model_.RowTopPx(row);
         if (top < scroll_y_) scroll_y_ = top;
-        if (top + model_.RowHeightPx() > scroll_y_ + BodyHeightPx())
-            scroll_y_ = top + model_.RowHeightPx() - BodyHeightPx();
+        if (top + model_.RowHeightPx(row) > scroll_y_ + BodyHeightPx())
+            scroll_y_ = top + model_.RowHeightPx(row) - BodyHeightPx();
     }
     if (Render()) PresentCurrent();
 }
@@ -1095,7 +1284,24 @@ int FluentMenu::HitTestSwatch(int row, float client_x) const {
 
 int FluentMenu::HitTestSwatch(const FluentMenuModel& model, int row, float client_x) const {
     const FluentMenuItem* item = model.At(row);
-    if (!item || !item->enabled || item->quick_swatches.empty()) return -1;
+    if (!item || !item->enabled) return -1;
+    if (!item->choices.empty()) {
+        const D2D1_RECT_F bounds{static_cast<float>(kShadowMargin), 0,
+            static_cast<float>(kShadowMargin + model.WidthPx()), 0};
+        const int count = static_cast<int>(item->choices.size());
+        if (item->choice_slider) {
+            const float first = SliderStepX(bounds, 0, count, scale_);
+            const float last = SliderStepX(bounds, count - 1, count, scale_);
+            return static_cast<int>(std::lround(std::clamp((client_x - first) / (last - first), 0.0f, 1.0f) *
+                (count - 1)));
+        }
+        for (int i = 0; i < count; ++i) {
+            const auto tile = ChoiceTile(bounds, i, count, scale_);
+            if (client_x >= tile.left && client_x < tile.right) return i;
+        }
+        return -1;
+    }
+    if (item->quick_swatches.empty()) return -1;
     const float spacing = SwatchSpacingDip(*item) * scale_;
     const float radius = SwatchHitRadiusDip(*item) * scale_;
     const float strip_width = spacing * static_cast<float>(item->quick_swatches.size() - 1);
@@ -1128,6 +1334,10 @@ int FluentMenu::InvokeAt(int row, float client_x) const {
 
 int FluentMenu::InvokeAt(const FluentMenuModel& model, int row, float client_x) const {
     const FluentMenuItem* item = model.At(row);
+    if (item && item->enabled && !item->choices.empty()) {
+        const int choice = HitTestSwatch(model, row, client_x);
+        return choice >= 0 ? item->choices[choice].command : 0;
+    }
     if (item && item->enabled && item->trailing_command &&
         client_x >= kShadowMargin + model.WidthPx() - 36.0f * scale_ &&
         client_x < kShadowMargin + model.WidthPx() - 6.0f * scale_)
@@ -1376,7 +1586,7 @@ void FluentMenu::RevealSubRow(int depth) {
     flyout.scroll_motion.Reset();
     if (flyout.hover >= 0) {
         const float top = flyout.model.RowTopPx(flyout.hover);
-        const float bottom = top + flyout.model.RowHeightPx();
+        const float bottom = top + flyout.model.RowHeightPx(flyout.hover);
         if (top < flyout.scroll_y) flyout.scroll_y = top;
         if (bottom > flyout.scroll_y + flyout.body_height)
             flyout.scroll_y = bottom - flyout.body_height;
@@ -1390,6 +1600,28 @@ bool FluentMenu::HandleMenuKey(WPARAM key) {
     if (key == VK_UP || key == VK_DOWN || key == VK_LEFT || key == VK_RIGHT || key == VK_RETURN || key == VK_ESCAPE)
         StopScroll();
     const int depth = open_flyouts_ - 1;
+    const auto& current_model = depth >= 0 ? flyouts_[depth]->model : model_;
+    const int current_row = depth >= 0 ? flyouts_[depth]->hover : hover_row_;
+    const int current_choice = depth >= 0 ? flyouts_[depth]->hover_swatch : hover_swatch_;
+    const auto* group = current_model.At(current_row);
+    if (group && group->enabled && !group->choices.empty() &&
+        (key == VK_LEFT || key == VK_RIGHT || key == VK_RETURN ||
+            (group->choice_slider && (key == VK_HOME || key == VK_END)))) {
+        const int end = static_cast<int>(group->choices.size()) - 1;
+        const int current = current_choice >= 0 ? current_choice : group->selected_choice;
+        const int choice = key == VK_HOME ? 0 : key == VK_END ? end
+            : std::clamp(current + (key == VK_RIGHT ? 1 : key == VK_LEFT ? -1 : 0), 0, end);
+        const int command = group->choices[choice].command;
+        const bool invoke = key == VK_RETURN || (group->choice_slider && choice != group->selected_choice);
+        if (depth >= 0) {
+            flyouts_[depth]->hover_swatch = choice;
+            if (RenderSub(depth)) PresentSub(present_alpha_, depth);
+        } else {
+            UpdateHover(current_row, choice);
+        }
+        if (invoke) InvokeCommand(command);
+        return true;
+    }
     if (depth >= 0 && (key == VK_ESCAPE || key == VK_LEFT)) {
         const int parent_row = flyouts_[depth]->parent_row;
         if (depth == 0) hover_row_ = parent_row;
@@ -1467,7 +1699,7 @@ bool FluentMenu::TickAnimation() {
     const uint64_t now = AnimationTimeMs();
     const float elapsed = static_cast<float>(now >= anim_start_ ? now - anim_start_ : 0);
     if (animating_out_) {
-        const float t = std::clamp(elapsed / 140.0f, 0.0f, 1.0f);
+        const float t = std::clamp(elapsed / kMenuExitMs, 0.0f, 1.0f);
         if (t >= 1) { Dismiss(); return false; }
         const float progress = t * t;
         const float target_offset = retract_on_dismiss_ || external_edit_
@@ -1477,7 +1709,7 @@ bool FluentMenu::TickAnimation() {
         Present(static_cast<BYTE>(std::lround(dismiss_alpha_ * (1 - progress))), offset);
         return true;
     }
-    const float t = std::clamp(elapsed / 200.0f, 0.0f, 1.0f);
+    const float t = std::clamp(elapsed / kMenuEnterMs, 0.0f, 1.0f);
     const float eased = 1 - (1 - t) * (1 - t) * (1 - t);
     if (t < 1) {
         const float travel = (anchor_to_rect_ && filter_fn_ && !external_edit_) ? 0.0f : fluent::motion::MenuTravelDip * scale_;
@@ -1487,6 +1719,19 @@ bool FluentMenu::TickAnimation() {
     }
     if (present_alpha_ != 255 || present_offset_ != 0) Present(255, 0);
     return false;
+}
+
+bool FluentMenu::TickSliderReveal(uint64_t now) {
+    if (!slider_reveal_.Pending() || animating_out_) return false;
+    const float previous = slider_reveal_.value;
+    const bool expanding = slider_reveal_.target > 0.0f;
+    slider_reveal_.Tick(expanding, now, AnimationsEnabled(), expanding ? kMenuEnterMs : kMenuExitMs);
+    if (slider_reveal_.value != previous) {
+        model_.SetSliderReveal(slider_reveal_.value);
+        LayoutWindow(popup_pt_, false);
+        if (Render()) PresentCurrent();
+    }
+    return slider_reveal_.Pending();
 }
 
 void FluentMenu::StopScroll() {
@@ -1514,8 +1759,10 @@ bool FluentMenu::TickScroll(uint64_t now) {
 int FluentMenu::RunModalLoop() {
     MSG msg{};
     while (open_) {
-        const bool scrolling = TickScroll(AnimationTimeMs());
-        const bool animating = TickAnimation() || scrolling;
+        const auto now = AnimationTimeMs();
+        const bool scrolling = TickScroll(now);
+        const bool resizing = TickSliderReveal(now);
+        const bool animating = TickAnimation() || scrolling || resizing;
         if (!open_) break;
         // Hover-to-open flyout delay (like native menus).
         if (open_ && !animating_out_ && sub_pending_row_ >= 0) {
@@ -1643,6 +1890,8 @@ int FluentMenu::RunModalLoop() {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            // A click can start slider motion in a batch that began idle.
+            if (!animating && !animating_out_ && slider_reveal_.Pending()) break;
         }
     }
     frame_scheduler_.Cancel();
@@ -1654,21 +1903,24 @@ int FluentMenu::RunModalLoop() {
     return result_;
 }
 
-int FluentMenu::TrackToolbarPopup(POINT screen_pt, std::vector<FluentMenuItem> items) {
+int FluentMenu::TrackToolbarPopup(POINT screen_pt, std::vector<FluentMenuItem> items,
+                                  PathIconProvider path_icon, CommandFn on_command) {
     if (open_) return 0;
+    path_icon_ = std::move(path_icon);
     retract_on_dismiss_ = true;
-    const int command = TrackPopup(screen_pt, std::move(items));
+    const int command = TrackPopup(screen_pt, std::move(items), nullptr, false, std::move(on_command));
     retract_on_dismiss_ = false;
+    path_icon_ = {};
     return command;
 }
 
-int FluentMenu::TrackDropdown(RECT control_rect, std::vector<FluentMenuItem> items) {
+int FluentMenu::TrackDropdown(RECT control_rect, std::vector<FluentMenuItem> items, CommandFn command) {
     SetDropdownRect(control_rect);
     SetToggleRect(control_rect);
     for (auto& item : items) {
         if (item.checked) item.glyph = L"\xE73E";
     }
-    return TrackToolbarPopup({control_rect.left, control_rect.bottom}, std::move(items));
+    return TrackToolbarPopup({control_rect.left, control_rect.bottom}, std::move(items), {}, std::move(command));
 }
 
 int FluentMenu::TrackPopup(POINT screen_pt, std::vector<FluentMenuItem> items,
@@ -1698,6 +1950,7 @@ int FluentMenu::TrackPopup(POINT screen_pt, std::vector<FluentMenuItem> items,
     top_center_ = top_center;
     scroll_y_ = 0.0f;
     scroll_motion_.Reset();
+    slider_reveal_ = {};
     body_limit_px_ = 0.0f;
     if (items.empty() && !filter_fn_) {
         toggle_rect_ = {};
@@ -1880,6 +2133,12 @@ void FluentMenu::RefreshSubmenus() {
 
 bool FluentMenu::ReplaceItems(std::vector<FluentMenuItem> items) {
     if (!open_ || animating_out_ || filter_fn_ || !compositor_ || items.empty()) return false;
+    const auto slider = std::ranges::find_if(items, [](const auto& item) { return item.choice_slider; });
+    const auto* previous_slider = slider == items.end() ? nullptr :
+        model_.At(static_cast<int>(slider - items.begin()));
+    const bool retain_slider = previous_slider && previous_slider->choice_slider;
+    const bool previous_open = retain_slider && previous_slider->enabled;
+    if (retain_slider && !slider->enabled) slider->selected_choice = previous_slider->selected_choice;
     const auto* previous_hover = model_.At(hover_row_);
     const std::wstring hover_text = previous_hover ? previous_hover->text : std::wstring{};
     bool enabled_changed = false;
@@ -1891,10 +2150,18 @@ bool FluentMenu::ReplaceItems(std::vector<FluentMenuItem> items) {
     if (!patched) {
         if (!model_.ReplaceLiveItems(items)) return false;
         model_.Layout(compositor_->DwriteFactory(), scale_, static_cast<float>(model_.WidthPx()), compositor_);
+        if (retain_slider) {
+            const auto now = AnimationTimeMs();
+            if (!slider_reveal_.initialized)
+                slider_reveal_.Tick(previous_open, now, false, kMenuEnterMs);
+            slider_reveal_.Tick(slider->enabled, now, AnimationsEnabled(),
+                slider_reveal_.target > 0.0f ? kMenuEnterMs : kMenuExitMs);
+            model_.SetSliderReveal(slider_reveal_.value);
+        }
         hover_row_ = -1;
         for (int row = 0; row < model_.Count(); ++row)
             if (!hover_text.empty() && model_.At(row)->text == hover_text && model_.At(row)->enabled) hover_row_ = row;
-        LayoutWindow(popup_pt_);
+        LayoutWindow(popup_pt_, !retain_slider);
     }
     if (const auto* hovered = model_.At(hover_row_); hovered && !hovered->enabled) hover_row_ = -1;
     UpdateTooltip(-1);
@@ -1929,6 +2196,10 @@ void FluentMenu::Dismiss() {
     frame_scheduler_.Cancel();
     StopScroll();
     if (!open_) return;
+    if (slider_drag_row_ >= 0) {
+        slider_drag_row_ = -1;
+        if (GetCapture() == hwnd_) ReleaseCapture();
+    }
     UpdateTooltip(-1);
     HideFilterEdit();
     HideSubWindow();

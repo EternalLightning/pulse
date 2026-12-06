@@ -36,6 +36,7 @@
 #include "tray_metadata.h"
 #include "../common/window_result_mailbox.h"
 #include "cloud_commands.h"
+#include "git_status_ui.h"
 #include "cloud_download.h"
 #include "app_drop_shortcuts.h"
 #include "window_size_lock.h"
@@ -286,10 +287,13 @@ struct AppState : AppCoreOwner {
     app::WorkerPool worker;
     app::ClipboardAvailability clipboard_availability;
     fs::DirWatchSet watches;
+    fs::DirWatchSet flat_watches;
+    std::unordered_map<std::wstring, std::unique_ptr<app::GitStatusWatch>> git_status_watches;
     struct DirNotifyBatch {
         std::wstring path;
         bool overflow = false;
         std::vector<fs::DirNotifyEvent> events;
+        bool flat = false;
     };
     std::mutex notify_mu;
     std::vector<DirNotifyBatch> notify_queue;
@@ -323,6 +327,7 @@ struct AppState : AppCoreOwner {
     };
     std::unordered_map<int, SidebarFoldTrack> sidebarFoldTracks;
     app::SidebarProjectAnimation sidebarProjectAnimation;
+    ui::BinaryTransition sidebarStarredAnimation;
     ui::BinaryTransition stagingTrayAnimation;
     uint32_t sidebarHiddenMask = 0;  // Section menu: hidden groups are not drawn.
     // Section display order (logical SidebarSectionId values). Header drags
@@ -415,6 +420,7 @@ struct AppState : AppCoreOwner {
     D2D1_COLOR_F accentColor;
     float scale = 1.0f;
     bool maximized = false;
+    bool resized_off_console = false;
     app::WindowSizeLock window_size_lock;
     bool backdropActive = true;
 
