@@ -8,12 +8,16 @@
 #include "app_runtime.h"
 #include "command_catalog.h"
 #include "app_folder_actions.h"
+#include <span>
 
 namespace pulse {
+namespace app { struct CopyPathTarget; }
+
 app::CommandContext BuildCommandContext(AppState& s);
 void OpenFileInCurrentView(AppState& s, const std::wstring& path);
 bool EnsureMenu(AppState& s);
 void CopySelectedPath(AppState& s);
+bool HandleCopyPathMenuCommand(int command, std::span<const app::CopyPathTarget> targets, HWND owner);
 void CreateNewItem(AppState& s, bool folder, bool arbitrary_file = false);
 void QueueTagAds(AppState& s, std::vector<app::TagAdsUpdate> updates);
 std::vector<app::TagAdsUpdate> BuildTagAdsUpdates(

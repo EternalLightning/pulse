@@ -5,7 +5,7 @@
 
 #pragma once
 #include "ui_compositor.h"
-#include "../index/index_query.h"
+#include "../model/search_expression.h"
 #include <vector>
 
 namespace pulse::ui {

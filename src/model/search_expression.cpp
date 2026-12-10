@@ -5,7 +5,7 @@
 
 #include "filename_pinyin.h"
 // index_query.cpp — Compile Everything-subset queries into predicate groups.
-#include "index_query.h"
+#include "search_expression.h"
 #include "search_kinds.h"
 #include "../common/path_utils.h"
 #include <windows.h>

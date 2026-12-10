@@ -57,6 +57,7 @@ inline int pulse::ui::ItemReflowUiTest::RunWheelFeedback(const std::filesystem::
     tab.loading = false;
     constexpr int selected = 120;
     tab.SelectOnly(selected);
+    const std::wstring key = (*entries)[selected].full_path + L"\n" + (*entries)[selected].name;
     const auto rect = D2D1::RectF(0, 0, 1100, 820);
     const auto theme = MakeTheme(false, s.accentColor);
     const auto close = [](D2D1_RECT_F a, D2D1_RECT_F b) {
@@ -96,13 +97,6 @@ inline int pulse::ui::ItemReflowUiTest::RunWheelFeedback(const std::filesystem::
         HandleMouseWheel(&s, s.hwnd, message, MAKEWPARAM(modifiers, static_cast<WORD>(delta)),
             MAKELPARAM(point.x, point.y));
     };
-    const auto hit_matches_destination = [&] {
-        const auto vm = BuildVm(s, false);
-        const auto bounds = FocusedPaneRect(s);
-        const auto icon = ViewTransition(s.renderer).IconBounds(selected);
-        return valid(icon) && s.renderer.ItemFromPointInPane(vm.pane, bounds,
-            (icon.left + icon.right) * 0.5f, (icon.top + icon.bottom) * 0.5f) == selected;
-    };
     const auto anchor_position = [&] {
         const auto vm = BuildVm(s, false);
         const auto bounds = FocusedPaneRect(s);
@@ -138,7 +132,7 @@ inline int pulse::ui::ItemReflowUiTest::RunWheelFeedback(const std::filesystem::
         s.scrollTargetY = tab.scroll_y;
         const auto baseline_anchor = anchor_position();
         frame(1000, prefix + L"details.png");
-        const auto initial = ViewTransition(s.renderer).IconBounds(selected);
+        const auto initial = ViewTransition(s.renderer).IconBounds(key);
         check(valid(initial) && baseline_anchor.second, "deeply scrolled selected file starts visible");
 
         wheel(WM_MOUSEWHEEL, modifiers, WHEEL_DELTA);
@@ -149,13 +143,17 @@ inline int pulse::ui::ItemReflowUiTest::RunWheelFeedback(const std::filesystem::
             std::fabs(list_anchor.first - baseline_anchor.first) < 0.01f,
             "wheel view change preserves selected file and its viewport position on horizontal List axis");
         frame(1100);
-        check(ViewTransition(s.renderer).Pending() && hit_matches_destination(),
+        check(ViewTransition(s.renderer).Pending() && close(ViewTransition(s.renderer).IconBounds(key), initial),
             "modifier wheel starts per-icon motion despite direct-manipulation flag");
         check(!s.renderer.pane_surfaces_[0].pending, "wheel mode change does not add a whole-pane fade");
         frame(1150, prefix + L"list-moving.png");
-        const auto sampled = ViewTransition(s.renderer).IconBounds(selected);
+        const auto sampled = ViewTransition(s.renderer).IconBounds(key);
         check(ViewTransition(s.renderer).Pending() && valid(sampled) && !close(sampled, initial),
             "wheel icon advances before next input");
+        const auto hit = s.renderer.HitTest(BuildVm(s, false), rect,
+            (sampled.left + sampled.right) * 0.5f, (sampled.top + sampled.bottom) * 0.5f);
+        check(hit.region == HitTestResult::Row && hit.index == selected,
+            "window hit testing selects the file under its moving icon");
 
         const auto round_trip_generation = tab.view_generation;
         wheel(WM_MOUSEWHEEL, modifiers, WHEEL_DELTA);
@@ -163,7 +161,7 @@ inline int pulse::ui::ItemReflowUiTest::RunWheelFeedback(const std::filesystem::
         check(tab.view_mode == ViewMode::List && tab.view_generation == round_trip_generation + 2,
             "opposite wheel messages return to current animation target before any render");
         frame(1150, prefix + L"pending-round-trip.png");
-        check(ViewTransition(s.renderer).Pending() && close(ViewTransition(s.renderer).IconBounds(selected), sampled) &&
+        check(ViewTransition(s.renderer).Pending() && close(ViewTransition(s.renderer).IconBounds(key), sampled) &&
             ViewTransition(s.renderer).CachedIcons() <= ViewModeTransition::kMaxIcons * 2,
             "pending round-trip preserves sampled visual without cancellation or target snap");
         const auto round_trip_anchor = anchor_position();
@@ -179,19 +177,20 @@ inline int pulse::ui::ItemReflowUiTest::RunWheelFeedback(const std::filesystem::
             std::fabs(grid_anchor.first - list_anchor.first) < 0.01f,
             "rapid wheel retarget preserves anchor when returning to vertical scrolling");
         frame(1160, prefix + L"retarget-start.png");
-        check(ViewTransition(s.renderer).Pending() && hit_matches_destination(),
-            "rapid wheel retarget immediately uses the new target slot");
+        check(ViewTransition(s.renderer).Pending() && close(ViewTransition(s.renderer).IconBounds(key), sampled),
+            "rapid wheel retarget begins at currently displayed icon bounds");
         frame(1164);
-        const auto high_refresh_sample = ViewTransition(s.renderer).IconBounds(selected);
+        const auto high_refresh_sample = ViewTransition(s.renderer).IconBounds(key);
         frame(1168);
-        const auto next_sample = ViewTransition(s.renderer).IconBounds(selected);
+        const auto next_sample = ViewTransition(s.renderer).IconBounds(key);
         check(valid(high_refresh_sample) && valid(next_sample) &&
-            next_sample.right - next_sample.left > high_refresh_sample.right - high_refresh_sample.left,
+            (!close(high_refresh_sample, sampled) || !close(next_sample, high_refresh_sample)),
             "retarget geometry advances at high-refresh sample intervals");
         frame(1160 + ViewModeTransition::kDuration + 1, prefix + L"settled.png");
         check(!ViewTransition(s.renderer).Pending() && !s.renderer.SurfaceAnimating(),
             "wheel motion settles and releases its frame request");
 
+        const auto before_burst = ViewTransition(s.renderer).IconBounds(key);
         const auto burst_generation = tab.view_generation;
         wheel(WM_MOUSEWHEEL, modifiers, -WHEEL_DELTA);
         wheel(WM_MOUSEWHEEL, modifiers, -WHEEL_DELTA);
@@ -199,7 +198,7 @@ inline int pulse::ui::ItemReflowUiTest::RunWheelFeedback(const std::filesystem::
             !ViewTransition(s.renderer).Pending(),
             "wheel burst updates latest logical mode before drawing any intermediate view");
         frame(1500, prefix + L"burst-latest.png");
-        check(ViewTransition(s.renderer).Pending() && hit_matches_destination() &&
+        check(ViewTransition(s.renderer).Pending() && close(ViewTransition(s.renderer).IconBounds(key), before_burst) &&
             ViewTransition(s.renderer).CachedIcons() <= ViewModeTransition::kMaxIcons * 2,
             "batched wheel events animate directly from last displayed view to latest target");
 
@@ -207,14 +206,15 @@ inline int pulse::ui::ItemReflowUiTest::RunWheelFeedback(const std::filesystem::
         for (int reversal = 0; reversal < 8; ++reversal) {
             now += 4;
             frame(now);
+            const auto before_reversal = ViewTransition(s.renderer).IconBounds(key);
             const short delta = reversal % 2 == 0 ? WHEEL_DELTA : -WHEEL_DELTA;
             const auto expected = reversal % 2 == 0 ? ViewMode::List : ViewMode::Details;
             wheel(WM_MOUSEWHEEL, modifiers, delta);
             frame(now);
             check(tab.view_mode == expected && ViewTransition(s.renderer).Pending() &&
-                hit_matches_destination() &&
+                close(ViewTransition(s.renderer).IconBounds(key), before_reversal) &&
                 ViewTransition(s.renderer).CachedIcons() <= ViewModeTransition::kMaxIcons * 2,
-                "8ms wheel reversal moves to the latest clickable target and keeps bounded geometry");
+                "8ms wheel reversal retargets sampled icon bounds with bounded retained pictures");
             const auto anchor = anchor_position();
             check(tab.selected_index == selected && anchor.second &&
                 std::fabs(anchor.first - baseline_anchor.first) < 0.01f,

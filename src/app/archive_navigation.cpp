@@ -12,11 +12,13 @@
 #include "app_runtime.h"
 #include "../ops/archive.h"
 #include "entry_sort.h"
+#include "shell_path.h"
 #include "../common/localization.h"
 #include "../common/file_operation_error.h"
 #include "../ui/file_operation_dialog.h"
 #include <atomic>
 #include <algorithm>
+#include <condition_variable>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -27,6 +29,7 @@ struct ArchiveListing : ops::ArchiveOperationResult {
     std::wstring file, password;
     std::vector<ops::ArchiveEntry> entries;
     std::unordered_set<std::wstring> encrypted;
+    std::optional<ops::ArchiveFileVersion> version;
 };
 }
 namespace {
@@ -85,7 +88,7 @@ fs::SnapshotPtr BuildArchiveSnapshot(const app::ArchiveListing& listing, const s
     });
     return entries;
 }
-void RunExtraction(AppState& s, const std::wstring& file, const std::wstring& destination,
+std::optional<ops::ArchiveOperationResult> RunExtraction(AppState& s, const std::wstring& file, const std::wstring& destination,
                    const std::vector<std::wstring>& selected, const std::wstring& password,
                    const std::wstring& member = {}, const std::wstring& source_view = {},
                    uint64_t source_generation = 0) {
@@ -94,6 +97,10 @@ void RunExtraction(AppState& s, const std::wstring& file, const std::wstring& de
         std::mutex progress_mutex;
         ops::ArchiveProgress progress;
         double peak_bytes_per_second = 0.0;
+        std::mutex conflict_mutex;
+        std::condition_variable conflict_ready;
+        std::optional<ops::ConflictItemInfo> conflict;
+        std::optional<ops::ArchiveConflictDecision> decision;
         std::unique_ptr<Result> result = std::make_unique<Result>();
     };
     auto task = std::make_shared<Task>();
@@ -105,13 +112,24 @@ void RunExtraction(AppState& s, const std::wstring& file, const std::wstring& de
     task->result->cache_password_on_success = !member.empty();
     if (!s.worker.EnqueueIo([task, file, destination, selected, password, member] {
         try {
+            ops::ArchiveConflictResolver resolve;
+            if (member.empty()) resolve = [task](const ops::ConflictItemInfo& conflict) {
+                std::unique_lock lock(task->conflict_mutex);
+                task->conflict = conflict;
+                while (!task->decision && !task->cancel.load(std::memory_order_acquire))
+                    task->conflict_ready.wait_for(lock, std::chrono::milliseconds(100));
+                if (task->cancel.load(std::memory_order_acquire)) return ops::ArchiveConflictDecision{};
+                const auto decision = *task->decision;
+                task->decision.reset();
+                return decision;
+            };
             static_cast<ops::ArchiveOperationResult&>(*task->result) =
                 ops::ExtractArchive(file, destination, selected, password, &task->cancel,
                     [task](const ops::ArchiveProgress& progress) {
                         std::lock_guard lock(task->progress_mutex);
                         task->progress = progress;
                         task->peak_bytes_per_second = (std::max)(task->peak_bytes_per_second, progress.bytes_per_second);
-                    });
+                    }, resolve);
             if (task->result->outcome == ops::ArchiveOutcome::Success && !member.empty())
                 task->result->open_path = (std::filesystem::path(destination) / member).wstring();
         } catch (...) {
@@ -146,16 +164,35 @@ void RunExtraction(AppState& s, const std::wstring& file, const std::wstring& de
             auto status = app::ArchiveOperationStatus(task->progress, file, destination, task->cancel.load());
             status.peak_bytes_per_second = task->peak_bytes_per_second;
             return status;
-        }, !member.empty());
+        }, !member.empty(), [&](HWND dialog_owner) {
+            std::optional<ops::ConflictItemInfo> conflict;
+            {
+                std::lock_guard lock(task->conflict_mutex);
+                conflict.swap(task->conflict);
+            }
+            if (!conflict) return;
+            ops::ArchiveConflictDecision decision;
+            if (dialog_owner && IsWindow(owner) && GetAppState(owner) == expected_state && !s.exit_requested) {
+                conflict->still_valid = [task] { return !task->cancel.load(std::memory_order_acquire); };
+                const auto answer = ui::ShowFileConflictDialog(dialog_owner, *conflict, s.darkMode, s.accentColor);
+                decision = {answer.choice, answer.apply_to_all};
+            }
+            {
+                std::lock_guard lock(task->conflict_mutex);
+                task->decision = decision;
+            }
+            task->conflict_ready.notify_one();
+        });
     if (!task->done.load(std::memory_order_acquire)) {
         task->cancel.store(true, std::memory_order_release);
-        return;
+        return {};
     }
-    if (!IsWindow(owner) || GetAppState(owner) != expected_state) return;
-    if (s.exit_requested) return;
+    if (!IsWindow(owner) || GetAppState(owner) != expected_state || s.exit_requested) return {};
     if (task->result->outcome == ops::ArchiveOutcome::Success &&
-        (!progress_completed || task->cancel.load(std::memory_order_acquire))) return;
+        (!progress_completed || task->cancel.load(std::memory_order_acquire))) return {};
+    auto result = static_cast<const ops::ArchiveOperationResult&>(*task->result);
     HandleArchiveResult(s, reinterpret_cast<LPARAM>(task->result.release()));
+    return result;
 }
 }
 bool IsArchiveView(const std::wstring& path) { return path.starts_with(kPrefix); }
@@ -229,6 +266,7 @@ void LoadArchiveView(AppState& s, app::Tab& tab, bool refresh) {
                         static_cast<const ops::ArchiveOperationResult&>(*result);
                     cache->file = file;
                     cache->password = password;
+                    cache->version = listing.version;
                     for (auto& item : listing.entries) {
                         if (cancel->load()) return;
                         if (!ops::IsSafeArchiveMember(item.path)) continue;
@@ -252,6 +290,20 @@ void LoadArchiveView(AppState& s, app::Tab& tab, bool refresh) {
         tab.banner_message = l10n::Get(l10n::StringId::ArchiveWorkerUnavailable);
     }
 }
+void RefreshEditedArchiveViews(AppState& s, const std::wstring& file) {
+    s.core.windows.ForEach([&](HWND hwnd, AppState& window) {
+        if (window.exit_requested) return;
+        bool refreshing = false;
+        ForEachPane(window, [&](app::Pane& pane) {
+            auto& tab = pane.view;
+            if (!IsArchiveView(tab.current_path) || !app::SameShellPath(tab.archive_file, file)) return;
+            LoadArchiveView(window, tab, true);
+            refreshing = true;
+        });
+        if (refreshing) InvalidateRect(hwnd, nullptr, FALSE);
+    });
+}
+
 bool OpenArchiveSelection(AppState& s) {
     auto* tab = ActiveTab(s);
     if (!tab || !IsArchiveView(tab->current_path)) return false;
@@ -303,20 +355,66 @@ void UpdateArchiveOpenPassword(app::Tab& tab, const std::wstring& source_view,
         tab.archive_password = password;
     }
 }
+bool CanEditArchive(const app::Tab& tab) {
+    return EditableArchiveVersion(tab).has_value();
+}
+
+std::optional<ops::ArchiveFileVersion> EditableArchiveVersion(const app::Tab& tab) {
+    return !tab.loading && tab.snapshot && tab.archive_listing &&
+        tab.archive_listing->outcome == ops::ArchiveOutcome::Success &&
+        tab.archive_listing->password_state == ops::ArchivePasswordState::NotRequired &&
+        tab.archive_password.empty() ? tab.archive_listing->version : std::nullopt;
+}
+
+void ExtractArchiveFile(AppState& s, std::wstring file, ArchiveExtractMode mode) {
+    app::ArchiveExtractOptions options;
+    namespace disk = std::filesystem;
+    const disk::path archive(file);
+    const auto* tab = ActiveTab(s);
+    if (tab && tab->archive_file == file) options.password = tab->archive_password;
+    if (mode == ArchiveExtractMode::Dialog) {
+        if (!app::ShowArchiveExtractDialog(s.hwnd, s.darkMode, Accent(s), file, true, options,
+            [&](HWND owner, std::wstring& path) {
+                ui::FilePickerSpec picker;
+                picker.mode = ui::PickerMode::Folder;
+                picker.title = l10n::Get(l10n::StringId::ArchivePickDestination);
+                picker.initial_path = path;
+                return PickPulsePath(s, owner, std::move(picker), path);
+            })) return;
+    } else {
+        options.destination = archive.parent_path().wstring();
+        options.create_folder = mode == ArchiveExtractMode::OwnFolder;
+    }
+    if (options.create_folder)
+        options.destination = (disk::path(options.destination) / app::SuggestedArchiveFolder(file)).wstring();
+    for (;;) {
+        const auto result = RunExtraction(s, file, options.destination, {}, options.password);
+        if (!result || result->outcome != ops::ArchiveOutcome::Failed ||
+            (!app::IsArchivePasswordFailure(*result) &&
+             result->error.find(L"Cannot open encrypted archive") == std::wstring::npos)) return;
+        options.password.clear();
+        if (!app::ShowArchivePasswordDialog(s.hwnd, s.darkMode, Accent(s), options.password) ||
+            options.password.empty()) return;
+    }
+}
+
 void ExtractArchiveSelection(AppState& s, bool all) {
     auto* tab = ActiveTab(s);
     if (!tab || !IsArchiveView(tab->current_path)) return;
-    std::vector<std::wstring> selected;
-    if (!all) {
-        for (int index : tab->SelectedIndices()) {
-            const auto entry = tab->EntryAt(static_cast<size_t>(index));
-            selected.push_back(tab->archive_prefix + entry.name + (entry.is_dir ? L"/" : L""));
-        }
-        if (selected.empty()) return;
+    if (all) {
+        ExtractArchiveFile(s, tab->archive_file, ArchiveExtractMode::Dialog);
+        return;
     }
+    std::vector<std::wstring> selected;
+    for (int index : tab->SelectedIndices()) {
+        const auto entry = tab->EntryAt(static_cast<size_t>(index));
+        selected.push_back(tab->archive_prefix + entry.name + (entry.is_dir ? L"/" : L""));
+    }
+    if (selected.empty()) return;
+    const auto file = tab->archive_file;
     app::ArchiveExtractOptions options;
     options.password = tab->archive_password;
-    if (!app::ShowArchiveExtractDialog(s.hwnd, s.darkMode, Accent(s), tab->archive_file, all, options,
+    if (!app::ShowArchiveExtractDialog(s.hwnd, s.darkMode, Accent(s), file, false, options,
         [&](HWND owner, std::wstring& path) {
             ui::FilePickerSpec picker;
             picker.mode = ui::PickerMode::Folder;
@@ -324,11 +422,7 @@ void ExtractArchiveSelection(AppState& s, bool all) {
             picker.initial_path = path;
             return PickPulsePath(s, owner, std::move(picker), path);
         })) return;
-    auto destination = options.destination;
-    if (all && options.create_folder)
-        destination = (std::filesystem::path(destination) / std::filesystem::path(tab->archive_file).stem()).wstring();
-    const auto file = tab->archive_file;
-    RunExtraction(s, file, destination, selected, options.password);
+    RunExtraction(s, file, options.destination, selected, options.password);
 }
 void HandleArchiveResult(AppState& s, LPARAM payload) {
     std::unique_ptr<Result> result(reinterpret_cast<Result*>(payload));

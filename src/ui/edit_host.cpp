@@ -4,16 +4,33 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "edit_host.h"
+#include "file_name_edit_paste.h"
 #include "edit_composition.h"
 #include "dialog_lifecycle.h"
 #include "edit_motion.h"
 #include "edit_ime_transaction.h"
 #include "FluentTokens.h"
 #include "typography.h"
+#include "../common/unique_resource.h"
 #include <commctrl.h>
 #include <algorithm>
+#include <cwchar>
+#include <string_view>
 namespace pulse::ui {
 namespace {
+std::wstring ReadFileNameClipboard(HWND edit) {
+    if (!OpenClipboard(edit)) return {};
+    struct Close { void operator()(HWND) const { CloseClipboard(); } };
+    const UniqueResource<HWND, nullptr, Close> clipboard(edit);
+    const auto data = GetClipboardData(CF_UNICODETEXT);
+    const auto* text = data ? static_cast<const wchar_t*>(GlobalLock(data)) : nullptr;
+    if (!text) return {};
+    struct Unlock { void operator()(HGLOBAL data) const { GlobalUnlock(data); } };
+    const UniqueResource<HGLOBAL, nullptr, Unlock> lock(data);
+    const auto* end = std::wmemchr(text, L'\0', GlobalSize(data) / sizeof(wchar_t));
+    return end ? std::wstring(text, end) : std::wstring{};
+}
+
 constexpr wchar_t kNativeEdit[] = L"Pulse.NativeEditFallback";
 constexpr wchar_t kPolicyNative[] = L"Pulse.NativeEditPolicy";
 constexpr wchar_t kRestoreUploaded[] = L"Pulse.EditRestoreUploaded";
@@ -86,6 +103,23 @@ bool PresentEdit(Compositor& compositor, HWND hwnd, IDWriteTextFormat* format,
     return false;
 }
 }
+bool HandleFileNamePaste(HWND edit, UINT message, WPARAM key,
+                         std::wstring (*read_clipboard)(HWND)) {
+    // The native edit can handle paste shortcuts internally instead of sending WM_PASTE.
+    constexpr WPARAM ctrl_v = 0x16;
+    if (message != WM_PASTE && !(message == WM_CHAR && key == ctrl_v) &&
+        !(message == WM_KEYDOWN && key == VK_INSERT &&
+          GetKeyState(VK_SHIFT) < 0 && GetKeyState(VK_CONTROL) >= 0)) return false;
+    if (GetWindowLongPtrW(edit, GWL_STYLE) & ES_READONLY) return true;
+
+    auto text = read_clipboard ? read_clipboard(edit) : ReadFileNameClipboard(edit);
+    constexpr std::wstring_view line_breaks = L"\r\n\v\f\u0085\u2028\u2029";
+    std::erase_if(text, [line_breaks](wchar_t ch) { return line_breaks.find(ch) != std::wstring_view::npos; });
+    if (!text.empty())
+        SendMessageW(edit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text.c_str()));
+    return true;
+}
+
 COLORREF ChildEditTextColor(bool dark) {
     return IsHighContrast() ? GetSysColor(COLOR_WINDOWTEXT)
                            : dark ? RGB(255, 255, 255) : RGB(26, 26, 26);

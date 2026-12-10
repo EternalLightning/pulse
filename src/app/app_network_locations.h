@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #pragma once
+#include <windows.h>
 #include <memory>
 #include <string>
 
@@ -19,5 +20,6 @@ void CancelNetworkLocations(AppState& state);
 void FillNetworkLocationsView(AppState& state, app::Tab& tab);
 void ShowConnectServer(AppState& state);
 bool OpenSystemNetworkShortcut(AppState& state, const std::wstring& path);
+bool ShowNetworkSidebarMenu(AppState& state, const std::wstring& path, POINT point, bool in_network_section);
 void RecordNetworkLocationOpened(AppState& state, app::Tab& tab);
 }

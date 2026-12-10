@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #pragma once
+#include "surface_motion.h"
 #include "ui_compositor.h"
 #include <algorithm>
 #include <optional>
@@ -12,7 +13,6 @@
 
 namespace pulse::ui {
 
-enum class SurfaceMotion { Fade, Forward, Backward };
 inline constexpr float kFolderNavigationTravelDip = 16.0f;
 inline constexpr float kFolderNavigationDurationMs = 200.0f;
 inline constexpr uint64_t kLoadingSurfaceGraceMs = 120;

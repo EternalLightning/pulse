@@ -76,6 +76,33 @@ int wmain() {
           position(app::CmdViewRecentChanges) < position(app::CmdPinWorkspace) &&
           items.back().command == app::CmdProperties && !items.back().separator_after,
           "injected comparison and recent changes actions remain grouped before organization and final properties");
+    const app::CopyPathTarget shortcut[] = {{LR"(\\?\E:\桌面\飞书.lnk)", false}};
+    app::ConfigureCopyPathMenu(items, shortcut);
+    const auto& copy_formats = items[position(app::CmdCopyPath)].children;
+    check(copy_formats.size() == 5 && std::ranges::all_of(copy_formats, &ui::FluentMenuItem::enabled) &&
+          copy_formats.front().shortcut == L"Ctrl+Shift+C", "copy path opens five choices for a shortcut");
+    check(app::CopyPathMenuText(app::CmdCopyFullPath, shortcut) == LR"(E:\桌面\飞书.lnk)" &&
+          app::CopyPathMenuText(app::CmdCopyContainingFolder, shortcut) == LR"(E:\桌面)" &&
+          app::CopyPathMenuText(app::CmdCopyFileName, shortcut) == L"飞书.lnk" &&
+          app::CopyPathMenuText(app::CmdCopyFileStem, shortcut) == L"飞书" &&
+          app::CopyPathMenuText(app::CmdCopyFileExtension, shortcut) == L".lnk",
+          "all five choices copy components of the shortcut itself");
+    const app::CopyPathTarget mixed[] = {
+        {LR"(\\?\UNC\server\share\archive.tar.gz)", false},
+        {LR"(\\server\share\folder.v2\)", true},
+        {LR"(C:\.gitignore)", false},
+        {LR"(D:\report.PDF)", false},
+    };
+    check(app::CopyPathMenuText(app::CmdCopyFileStem, mixed) == L"archive.tar\r\nfolder.v2\r\n.gitignore\r\nreport" &&
+          app::CopyPathMenuText(app::CmdCopyFileExtension, mixed) == L".gz\r\n.PDF" &&
+          app::CopyPathMenuText(app::CmdCopyContainingFolder, mixed) ==
+              L"\\\\server\\share\r\n\\\\server\\share\r\nC:\\\r\nD:\\",
+          "multi-selection preserves order and case, dotted folder names, UNC paths and drive parents");
+    const app::CopyPathTarget roots[] = {{LR"(\\server\share)", true}, {LR"(C:\)", true}};
+    app::ConfigureCopyPathMenu(items, roots);
+    check(copy_formats.size() == 5 && !copy_formats[1].enabled && !copy_formats[4].enabled &&
+          app::CopyPathMenuText(app::CmdCopyFileExtension, roots).empty(),
+          "missing parent and extension choices are disabled");
     app::RestrictDriveItemMenu(items, true);
     check(!contains(items, app::CmdCut) && !contains(items, app::CmdCopy) &&
           !contains(items, app::CmdDelete) && contains(items, app::CmdRename),

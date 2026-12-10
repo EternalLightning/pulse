@@ -5,8 +5,8 @@
 
 // search_query.h — Structured advanced-search form ↔ Everything-style query.
 #pragma once
-#include "../index/index_query.h"
-#include "../index/search_kinds.h"
+#include "search_expression.h"
+#include "search_kinds.h"
 #include <string>
 #include <string_view>
 #include <vector>

@@ -5,6 +5,7 @@
 
 #include "../app/app_model.h"
 #include "../common/localization.h"
+#include "../ui/ui_renderer.h"
 #include <cstdio>
 
 namespace pulse::storage {

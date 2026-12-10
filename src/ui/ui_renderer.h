@@ -6,7 +6,7 @@
 // ui_renderer.h — Full-window Fluent renderer (title bar, toolbar, sidebar, pane, tray).
 #pragma once
 #include <optional>
-#include "../index/content_result_store.h"
+#include "../model/content_result_rows.h"
 #include "ui_compositor.h"
 #include "window_material.h"
 #include "fluent_components.h"
@@ -17,6 +17,7 @@
 #include "panel_metrics.h"
 #include "thumbnail_cache.h"
 #include "render_caches.h"
+#include "row_tag_dots.h"
 #include "name_highlight.h"
 #include "tab_indicator_animation.h"
 #include "tab_close_animation.h"
@@ -34,11 +35,13 @@
 #include "../model/terminal_preferences.h"
 #include "shortcut_settings_model.h"
 #include "home_quick_access_settings_model.h"
+#include "link_creation_form.h"
 #include "../fs/fs_enum.h"
 #include "../fs/fs_snapshot.h"
 #include "../fs/git_status.h"
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <memory>
 #include <deque>
 #include <string>
@@ -178,7 +181,7 @@ struct FolderSizeLabel {
 
 struct PaneViewModel {
     using FilterMap = std::vector<int>;
-    using TagDots = std::unordered_map<int, std::vector<D2D1_COLOR_F>>;
+    using TagDots = RowTagDots;
 
     std::wstring path; // Navigation address; empty means This PC. Titles belong in header_text.
     SurfaceMotion navigation_motion = SurfaceMotion::Fade;
@@ -218,7 +221,7 @@ struct PaneViewModel {
     // Real directory views retain the immutable filesystem snapshot and only
     // materialize visible rows. entries remains available to gallery/tests.
     fs::SnapshotPtr snapshot;
-    std::shared_ptr<index::ContentResultStore> content_results;
+    std::shared_ptr<const model::ContentResultRows> content_results;
     mutable std::shared_ptr<RowPresentationCache> row_cache;
     const model::PlacesCatalog* tag_catalog = nullptr;
     model::DisplayAliasSnapshot display_aliases;
@@ -601,6 +604,7 @@ struct WindowViewModel {
     bool selection_has_drive_root = false;
     std::optional<std::array<bool, 6>> toolbar_commands_enabled;
     bool archive_view = false;
+    bool can_edit_archive = false;
     bool can_empty_recycle = false;
     bool can_group = false;
     std::wstring window_title;
@@ -709,7 +713,8 @@ struct WindowViewModel {
     unsigned settings_expanded = kSettingsDefaultExpandedMask;
     int settings_theme = 0; // system, light, dark
     bool settings_open = false;
-    int settings_page = 0; // 0 appearance, 1 search/index, 2 context, 3 about, 4 duplicates, 5 system menu, 6 files, 7 tabs, 8 startup, 9 operations, 10 shortcuts, 11 quick access
+    int settings_page = 0; // 0 appearance, 1 search/index, 2 context, 3 about, 4 duplicates, 5 system menu, 6 files, 7 tabs, 8 startup, 9 operations, 10 shortcuts, 11 quick access, 12 create link
+    LinkCreationView settings_link_creation;
     std::vector<ShortcutSettingsRow> settings_shortcuts;
     std::wstring settings_shortcut_filter;
     uint32_t settings_home_access_hidden = 0;
@@ -833,6 +838,8 @@ struct HitTestResult {
         Properties,
         Extract,
         ExtractAll,
+        ArchiveAdd,
+        ArchiveDelete,
         EmptyRecycle,
         SplitButton,
         DetailsToggle,
@@ -934,6 +941,7 @@ struct HitTestResult {
         SettingsNetworkAction,
         SettingsNetworkRemove,
         SettingsDiagnosticsAction,
+        SettingsCreateLink,
         SettingsAboutAction,   // 0 copy info, 1 project page
         SettingsDupScope,
         SettingsDupDrive,
@@ -1324,6 +1332,7 @@ public:
     float SettingsMaxScroll(const WindowViewModel& vm, float window_w, float window_h) const;
     std::vector<HitTestResult> SettingsControls(const WindowViewModel& vm, const D2D1_RECT_F& rect) const;
     D2D1_RECT_F SettingsContentBounds(const WindowViewModel& vm, const D2D1_RECT_F& rect) const;
+    bool SettingsContentTransitionPending() const { return settings_content_surface_.pending; }
     bool SettingsScrollbarGeometry(const WindowViewModel& vm, float window_w, float window_h,
                                    D2D1_RECT_F& track, D2D1_RECT_F& thumb, float& maximum) const;
     D2D1_RECT_F SettingsDropdownBounds(const WindowViewModel& vm, int index, float window_w, float window_h) const;
@@ -1585,12 +1594,14 @@ private:
     uint64_t ViewModeFrameSignature(const PaneViewModel& vm, const Theme& theme, bool focused,
                                     int hover_region, int hover_control_index) const;
     void RetainViewModeFrame(const PaneViewModel& vm, const ViewModeTransition& transition);
+    int ViewModeIconFromPoint(const PaneViewModel& vm, D2D1_RECT_F viewport, float x, float y) const;
     bool item_reflow_dark_ = false;
     static std::wstring ItemReflowContext(const PaneViewModel& vm);
     const ItemReflowSurface* ItemReflowFor(const PaneViewModel& vm, D2D1_RECT_F viewport) const;
     SurfaceTransition settings_content_surface_;
     BinaryTransition details_open_motion_;
     BinaryTransition terminal_mode_motion_;
+    BinaryTransition archive_toolbar_motion_;
     std::array<BinaryTransition, 5> details_section_motion_;
     float RightPanelPreferredWidth() const;
     float details_motion_window_width_ = 0;
@@ -1615,7 +1626,7 @@ private:
     int painting_pane_ = 0;
     struct HoverTrack { BinaryTransition animation; uint64_t frame = 0; };
     std::unordered_map<std::wstring, HoverTrack> hover_tracks_;
-    std::array<BinaryTransition, 12> settings_nav_tracks_{};
+    std::array<BinaryTransition, 13> settings_nav_tracks_{};
     float HoverOpacity(const std::wstring& key, bool hovered,
                        float enter_ms = BinaryTransition::kHoverEnterMs,
                        float exit_ms = BinaryTransition::kHoverExitMs);

@@ -153,8 +153,8 @@
 - 原失败日志（历史本地附件：`bench_data/quality-release-1.2.0.1/drag-viewport-scrolled-before.log`）、修正后日志（历史本地附件：`bench_data/drag-viewport-1.2.0.2/hosted-edit.log`）、[退出记录](https://github.com/EternalLightning/pulse/blob/aad8a3bc9a7f0fcfeff34a98bf3b154f9af8d18d/docs/validation/drag-viewport-1.2.0.2/hosted-edit-exit.json)。这些是直接调用生产编辑控件与绘制路径的自动测试，未宣称完成真实鼠标手动验收或所有动画检查。
 - 从已有完整 Ninja Release 目录仅构建受影响编辑目标；版本资源统一后构建五个生产交付目标。未运行所有历史回归或完整自测。构建依赖与本地化编译修正沿用上一轮，未复用有空依赖的旧 NMake 对象。
 
-- [1.2.0.2 便携包](../dist/Pulse-1.2.0.2-portable-win-x64.zip)：12,405,203 B；SHA256 `BE451CCF29708C9681F43731D0FA5C87D55435C6B264924B479D7ACAB65F6C61`。
-- [1.2.0.2 安装包](../dist/PulseSetup-1.2.0.2.exe)：10,076,101 B；SHA256 `BDD609D0BC8F66496A6F8EEAC4D244BED2A1143F3E8E121B64C908D5506D3FFA`。
+- [1.2.0.2 便携包](../../../dist/Pulse-1.2.0.2-portable-win-x64.zip)：12,405,203 B；SHA256 `BE451CCF29708C9681F43731D0FA5C87D55435C6B264924B479D7ACAB65F6C61`。
+- [1.2.0.2 安装包](../../../dist/PulseSetup-1.2.0.2.exe)：10,076,101 B；SHA256 `BDD609D0BC8F66496A6F8EEAC4D244BED2A1143F3E8E121B64C908D5506D3FFA`。
 - [发布核验](https://github.com/EternalLightning/pulse/blob/aad8a3bc9a7f0fcfeff34a98bf3b154f9af8d18d/docs/validation/drag-viewport-1.2.0.2/artifacts.json)：40 项便携载荷逐项匹配，五个 EXE 版本与原始文件名一致，无测试和调试文件混入，运行库与许可证检查通过。安装包已编译并记录文件身份，未运行安装向导或单独解包核对。
 - [安装前生产启动](https://github.com/EternalLightning/pulse/blob/aad8a3bc9a7f0fcfeff34a98bf3b154f9af8d18d/docs/validation/drag-viewport-1.2.0.2/preinstall-smoke-result.json)：使用与构建文件哈希一致的普通 Medium 副本，实际启动、截图并正常退出 0；截图已查看。截图检查只证明启动和静态布局，不代替拖选动态测试。
 - 安装目录 `D:\Applications\Pulse` 已更新为 **1.2.0.2**，只替换 5 项变化文件。完整 70 文件回退备份逐项哈希验证，保存在 `E:\Projects\pulse\dist\drag-viewport-1.2.0.2-rollback-20261024-121648`。
@@ -208,8 +208,8 @@
 
 ### 发布包
 
-- [便携包](../dist/Pulse-1.2.0.1-portable-win-x64.zip)：12,405,127 B；SHA256 `A121ECF14E2FFA7DEA7A68A27E76C200CB40064AC33A0E24E87888F5A4E16A3D`。
-- [安装包](../dist/PulseSetup-1.2.0.1.exe)：10,073,545 B；SHA256 `5632538DEE84F40F5FDE84C2706DFF37F5CE8C4379CA323B259B2B94D75F7EBD`。
+- [便携包](../../../dist/Pulse-1.2.0.1-portable-win-x64.zip)：12,405,127 B；SHA256 `A121ECF14E2FFA7DEA7A68A27E76C200CB40064AC33A0E24E87888F5A4E16A3D`。
+- [安装包](../../../dist/PulseSetup-1.2.0.1.exe)：10,073,545 B；SHA256 `5632538DEE84F40F5FDE84C2706DFF37F5CE8C4379CA323B259B2B94D75F7EBD`。
 - [逐项核验](https://github.com/EternalLightning/pulse/blob/aad8a3bc9a7f0fcfeff34a98bf3b154f9af8d18d/docs/validation/quality-release-1.2.0.1/artifacts.json)：40 项便携载荷与 build/仓库资源大小和 SHA256 全匹配，五个 EXE FileVersion/ProductVersion/OriginalFilename 正确，无测试或调试文件混入，无内置自测，路径与许可证检查通过。安装包编译成功并记录身份，未单独解包比对或运行安装向导。
 
 ### 安装与验证边界
@@ -237,7 +237,7 @@
 
 ### 1. P2：迟到的 runas 提升与稳定菜单行约束冲突
 
-位置：[context_menu_controller.cpp:289](../src/app/context_menu_controller.cpp#L289)、[fluent_menu.cpp:134](../src/ui/fluent_menu.cpp#L134)、[app_commands.cpp:1074](../src/app/app_commands.cpp#L1074)。
+位置：[context_menu_controller.cpp:289](../../../src/app/context_menu_controller.cpp#L289)、[fluent_menu.cpp:134](../../../src/ui/fluent_menu.cpp#L134)、[app_commands.cpp:1074](../../../src/app/app_commands.cpp#L1074)。
 
 BuildDisplay 可以把晚到的 COM runas 插入 Open 后，而 ReplaceLiveItems 要求原有稳定行的索引不变。例如初始 `[Open, Properties, More(live)]` 变为 `[Open, RunAs(live), Properties, More(live)]` 时，Properties 从索引 1 移到 2，替换函数在稳定行核对时拒绝，调用者没有补救发布路径；同批其他 Shell 行也无法刷新。现有管理员菜单测试预装静态 runas，未覆盖首次晚到场景。
 
@@ -245,7 +245,7 @@ BuildDisplay 可以把晚到的 COM runas 插入 Open 后，而 ReplaceLiveItems
 
 ### 2. P2：USB 排除策略与临时搜索路由没有共享完整的卷身份
 
-位置：[persistent_index_policy.h:128](../src/index/persistent_index_policy.h#L128)、[index_config.cpp:343](../src/index/index_config.cpp#L343)。
+位置：[persistent_index_policy.h:128](../../../src/index/persistent_index_policy.h#L128)、[index_config.cpp:343](../../../src/index/index_config.cpp#L343)。
 
 后台 ProbePersistentDevice 按实际卷解析路径，但 UI 临时搜索判断只按缓存 VolumeInfo.mount_point 做字符串前缀匹配，而缓存来源只枚举盘符。若 USB 卷挂在 `C:\mounted-usb`，用户从该目录访问，后台会正确禁止持久索引，但 UI 看到的 C 盘仍是内部盘，无法识别这个挂载别名，文件名及内容搜索不能按预期切到临时扫描。现有 mounted fixture 没有验证真实卷别名经 IPC 发布后的路由。
 
@@ -253,7 +253,7 @@ BuildDisplay 可以把晚到的 COM runas 插入 Open 后，而 ReplaceLiveItems
 
 ### 3. P2：产品接口删掉后，常规回归入口没有同步维护
 
-位置：[index_engine_test.cpp:39](../src/bench/index_engine_test.cpp#L39)、[index_engine_outstanding_cases.h:84](../src/bench/index_engine_outstanding_cases.h#L84)、[index_engine_test.cpp:601](../src/bench/index_engine_test.cpp#L601)、[index_host_stress.cpp:1](../src/bench/index_host_stress.cpp#L1)、[CMakeLists.txt:222](../CMakeLists.txt#L222)。
+位置：[index_engine_test.cpp:39](../../../src/bench/index_engine_test.cpp#L39)、[index_engine_outstanding_cases.h:84](../../../src/bench/index_engine_outstanding_cases.h#L84)、[index_engine_test.cpp:601](../../../src/bench/index_engine_test.cpp#L601)、[index_host_stress.cpp:1](../../../src/bench/index_host_stress.cpp#L1)、[CMakeLists.txt:222](../../../CMakeLists.txt#L222)。
 
 常规 pulse_index_engine_test 仍调用已不存在的 PreserveOfflineVolumesLocked；pulse_index_host_stress 缺少它直接使用的 transport 与 folder-size 协议头。它们仍是 CMake 常规可构建目标，现有日志已经记录编译失败。私有驱动补头或抽取单一 fixture 可以支持局部验证，不能替代正式入口可构建。
 
@@ -261,7 +261,7 @@ BuildDisplay 可以把晚到的 COM runas 插入 Open 后，而 ReplaceLiveItems
 
 ### 4. P2：新增回归依赖被忽略的临时构建环境，不能随源码稳定复现
 
-位置：[hosted_edit_stability_test.cpp](../src/bench/hosted_edit_stability_test.cpp)、[.gitignore:73](../.gitignore#L73)、[CMakeLists.txt](../CMakeLists.txt)、临时构建器（历史本地附件：`bench_data/hosted-edit-flicker-20261023/build_probe.py`）。
+位置：[hosted_edit_stability_test.cpp](../../../src/bench/hosted_edit_stability_test.cpp)、[.gitignore:73](../../../.gitignore#L73)、[CMakeLists.txt](../../../CMakeLists.txt)、临时构建器（历史本地附件：`bench_data/hosted-edit-flicker-20261023/build_probe.py`）。
 
 hosted_edit_stability_test.cpp、address_edit_stability_test.cpp 等没有对应 CMake 注册。前者的实际构建脚本从 build/CMakeFiles/pulse.dir/objects1.rsp 和另一轮 bench_data/issue-confirm-external/libraries.rsp 拼接链接输入，脚本本身也被 /bench_data/* 忽略。当前机器能够运行，不代表干净检出能构建；测试与修复的长期绑定不足。
 
@@ -269,7 +269,7 @@ hosted_edit_stability_test.cpp、address_edit_stability_test.cpp 等没有对应
 
 ### 5. P2：按大小排序把全目录请求维护绑在每次绘制上
 
-位置：[app_main.cpp:203](../src/app/app_main.cpp#L203)、[folder_sizes_ui.cpp:43](../src/app/folder_sizes_ui.cpp#L43)、[folder_sizes_ui.cpp:71](../src/app/folder_sizes_ui.cpp#L71)、[folder_sizes_ui.cpp:136](../src/app/folder_sizes_ui.cpp#L136)、[folder_sizes.cpp:375](../src/app/folder_sizes.cpp#L375)。
+位置：[app_main.cpp:203](../../../src/app/app_main.cpp#L203)、[folder_sizes_ui.cpp:43](../../../src/app/folder_sizes_ui.cpp#L43)、[folder_sizes_ui.cpp:71](../../../src/app/folder_sizes_ui.cpp#L71)、[folder_sizes_ui.cpp:136](../../../src/app/folder_sizes_ui.cpp#L136)、[folder_sizes.cpp:375](../../../src/app/folder_sizes.cpp#L375)。
 
 大小排序时，每次 Render 都遍历整个 snapshot 为全部目录构造请求，Sync 在共享锁内重建 map/set 并做路径键处理；每帧还无条件 QueueFolderSizeSort，导致没有新尺寸数据时，也会在后续 750 ms 节流到期后重新构造全量 keys 和 is_sorted 检查。鼠标悬停或动画重绘同样进入此链路。750 ms 仅限制后续重排，不限制每帧的请求准备。
 
@@ -277,7 +277,7 @@ hosted_edit_stability_test.cpp、address_edit_stability_test.cpp 等没有对应
 
 ### 6. P2：导航历史继续叠平行栈，依赖补偿函数维持一致性
 
-位置：[app_model.h:44](../src/app/app_model.h#L44)、[app_model.h:245](../src/app/app_model.h#L245)、[app_model.cpp:65](../src/app/app_model.cpp#L65)、[app_model.cpp:78](../src/app/app_model.cpp#L78)、[app_model.cpp:530](../src/app/app_model.cpp#L530)。
+位置：[app_model.h:44](../../../src/app/app_model.h#L44)、[app_model.h:245](../../../src/app/app_model.h#L245)、[app_model.cpp:65](../../../src/app/app_model.cpp#L65)、[app_model.cpp:78](../../../src/app/app_model.cpp#L78)、[app_model.cpp:530](../../../src/app/app_model.cpp#L530)。
 
 原有路径栈、搜索来源栈之外，本轮又加入 viewport 栈，前后方向共六个容器。每次前进/后退/导航都需同步 push/pop；AlignHistoryOrigins 和 AlignHistoryViewports 发现长度不一致时会整组清空并补 null，只检查长度而不能证明语义对齐。增加功能时继续复制对齐补丁，会扩大维护面。
 
@@ -285,7 +285,7 @@ hosted_edit_stability_test.cpp、address_edit_stability_test.cpp 等没有对应
 
 ### 7. P3：慢扩展的 deferred 策略已经不生效，计数与 UI 持久化仍在
 
-位置：[context_menu_prefs.cpp:155](../src/app/context_menu_prefs.cpp#L155)、[context_menu_prefs.cpp:172](../src/app/context_menu_prefs.cpp#L172)、[app_main.cpp:1525](../src/app/app_main.cpp#L1525)。
+位置：[context_menu_prefs.cpp:155](../../../src/app/context_menu_prefs.cpp#L155)、[context_menu_prefs.cpp:172](../../../src/app/context_menu_prefs.cpp#L172)、[app_main.cpp:1525](../../../src/app/app_main.cpp#L1525)。
 
 恢复慢扩展可用性是正确修改。但生产路径已无 ComDeferred 调用或 deferred 调度读取，成功查询达到 500 ms 时仍增加计数并返回 changed，随后在 UI 消息处理中保存完整偏好文件。标记本身的测试继续通过，不能证明存在真实的延后调度功能。
 
@@ -293,7 +293,7 @@ hosted_edit_stability_test.cpp、address_edit_stability_test.cpp 等没有对应
 
 ### 8. P2：性能工具的 p95 与 PASS 文案容易造成错误验收
 
-位置：[index_perf_main.cpp:106](../src/bench/index_perf_main.cpp#L106)、[index_perf_main.cpp:141](../src/bench/index_perf_main.cpp#L141)、[index_perf_main.cpp:154](../src/bench/index_perf_main.cpp#L154)、[index_perf_main.cpp:161](../src/bench/index_perf_main.cpp#L161)。
+位置：[index_perf_main.cpp:106](../../../src/bench/index_perf_main.cpp#L106)、[index_perf_main.cpp:141](../../../src/bench/index_perf_main.cpp#L141)、[index_perf_main.cpp:154](../../../src/bench/index_perf_main.cpp#L154)、[index_perf_main.cpp:161](../../../src/bench/index_perf_main.cpp#L161)。
 
 Percentile 采用 floor(p*(n-1)) 的下取整顺序统计量，五次样本的 p95 实际是第四小值；单次 diagnose 也仍打印 p50/p95。表格 PASS 只根据时间，而最终 enforce 退出码还考虑 error/incomplete，可能出现行内 PASS、整体质量失败。当前报告已明确披露测量限制，但工具输出仍会误导后续使用者。
 
@@ -301,7 +301,7 @@ Percentile 采用 floor(p*(n-1)) 的下取整顺序统计量，五次样本的 p
 
 ### 9. P3：回滚优化后留下无效诊断，旧对照实现需要退出边界
 
-位置：[index_engine.h:110](../src/index/index_engine.h#L110)、[index_host.cpp:448](../src/index/index_host.cpp#L448)、[index_engine.h:418](../src/index/index_engine.h#L418)、[index_engine.cpp:1774](../src/index/index_engine.cpp#L1774)、[index_storage_pair_test.cpp:67](../src/bench/index_storage_pair_test.cpp#L67)。
+位置：[index_engine.h:110](../../../src/index/index_engine.h#L110)、[index_host.cpp:448](../../../src/index/index_host.cpp#L448)、[index_engine.h:418](../../../src/index/index_engine.h#L418)、[index_engine.cpp:1774](../../../src/index/index_engine.cpp#L1774)、[index_storage_pair_test.cpp:67](../../../src/bench/index_storage_pair_test.cpp#L67)。
 
 index_changed 已没有任何赋值，却继续输出并被测试断言为 false，是回滚旧方案后留下的无效指标。另有生产永不启用、仅 friend 对照测试打开的旧分卷查询路径；这部分目前有明确对照用途，不能直接当作无用代码删除，但应在迁移验收后安排移出生产编译或限定保留期。
 

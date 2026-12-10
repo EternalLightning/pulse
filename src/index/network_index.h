@@ -6,7 +6,7 @@
 #pragma once
 
 #include "change_tracking.h"
-#include "index_query.h"
+#include "../model/search_expression.h"
 #include "index_types.h"
 #include <atomic>
 #include <chrono>

@@ -195,11 +195,12 @@ void ClearTextWidthCache() {
         if (const auto found = cache.rows.find(index); found != cache.rows.end())
             return found->second;
 
-        index::ContentResultStore::Row stored;
-        if(vm.content_results && !vm.content_results->Get(index,stored)) {
+        fs::DirEntry stored_entry;
+        std::wstring stored_snippet;
+        if(vm.content_results && !vm.content_results->GetForDisplay(index, stored_entry, stored_snippet)) {
             static const ListEntryView pending{}; return pending;
         }
-        const fs::DirEntry& source = vm.content_results ? stored.entry : (*vm.snapshot)[index];
+        const fs::DirEntry& source = vm.content_results ? stored_entry : (*vm.snapshot)[index];
         const bool penetrated = !source.link_target.empty();
         ListEntryView entry;
         // Keep the on-disk name, including .lnk. Stripping hid the suffix and
@@ -247,7 +248,7 @@ void ClearTextWidthCache() {
         if (!source.change_type_text.empty()) entry.type_text = source.change_type_text;
         entry.starred = vm.tag_catalog && !entry.path.empty() &&
             vm.tag_catalog->IsStarred(entry.path);
-        if(vm.content_results) entry.snippet = std::move(stored.snippet);
+        if(vm.content_results) entry.snippet = std::move(stored_snippet);
         else if (vm.search_snippets && index < vm.search_snippets->size())
             entry.snippet = (*vm.search_snippets)[index];
         if (entry.starred) {
@@ -1549,9 +1550,9 @@ TitleChrome MakeTitleChrome(float window_w, float scale, float title_h) {
 }
 
 constexpr float kSettingsNavW = 200.0f;
-constexpr int kSettingsNavCount = 12;
+constexpr int kSettingsNavCount = 13;
 constexpr bool IsSettingsCategory(int page) { return page == 0 || (page >= 6 && page <= 9); }
-constexpr int kSettingsNavOrder[] = {0, 10, 11, 6, 7, 8, 9, 1, 2, 4};
+constexpr int kSettingsNavOrder[] = {0, 10, 11, 6, 7, 8, 9, 1, 2, 4, 12};
 constexpr int kSettingsNavGroupStart[] = {0, 3, 5, 7, 9};
 constexpr l10n::StringId kSettingsNavTitles[] = {
     l10n::StringId::SettingsAppearance, l10n::StringId::SettingsSearchIndex,
@@ -1561,6 +1562,7 @@ constexpr l10n::StringId kSettingsNavTitles[] = {
     l10n::StringId::SettingsPageSystem, l10n::StringId::SettingsPageFileOps,
     l10n::StringId::Settings,
     l10n::StringId::Settings,
+    l10n::StringId::SettingsCreateLink,
 };
 std::wstring SettingsPageTitle(int page) {
     if (page == 11) return l10n::Pick(L"快捷访问", L"Quick access");
@@ -1589,6 +1591,8 @@ struct SettingsLayout {
     D2D1_RECT_F pulse_card{}, pulse_title{}, pulse_description{}, pulse_restore{}, pulse_preset[4]{}, pulse_preset_description{},
         pulse_tabs{}, pulse_tab[3]{}, pulse_fixed[2]{}, pulse_preview{}, pulse_order_reset{};
     D2D1_RECT_F duplicate_options{};
+    D2D1_RECT_F link_card{}, link_type_label{}, link_type{}, link_target_hint{}, link_action{}, link_status{};
+    D2D1_RECT_F link_path_label[2]{}, link_path[2]{}, link_browse[2]{};
     D2D1_RECT_F section[4]{}, group[4]{}, footer{};
     l10n::StringId section_title[4]{};
     int section_count = 0;
@@ -1734,7 +1738,7 @@ SettingsLayout MakeSettingsLayout(const WindowViewModel& vm, const D2D1_RECT_F& 
     const float nav_height = (l.nav.bottom-l.nav.top)/scale;
     const bool headings = nav_width >= 100*scale && nav_height >= 660;
     const float group_gap = headings ? 30.0f : 8.0f;
-    const float row_height = std::clamp((nav_height-76-5*group_gap)/11, 24.0f, 40.0f);
+    const float row_height = std::clamp((nav_height-76-5*group_gap)/(std::size(kSettingsNavOrder)+1), 24.0f, 40.0f);
     float nav_y = l.nav.top + 12*scale;
     for (int position=0; position<static_cast<int>(std::size(kSettingsNavOrder)); ++position) {
         for (int group=0; group<5; ++group) if (position==kSettingsNavGroupStart[group]) {
@@ -1763,6 +1767,48 @@ SettingsLayout MakeSettingsLayout(const WindowViewModel& vm, const D2D1_RECT_F& 
         y = LayoutSettingsShortcuts(l, vm, scale, y, painter);
     } else if (vm.settings_page == 11) {
         y = LayoutSettingsHomeQuickAccess(l, vm, scale, y, painter);
+    } else if (vm.settings_page == 12) {
+        using I = l10n::StringId;
+        const float left = l.content.left + pad;
+        const float right = std::min(l.content.right - pad, left + 680 * scale);
+        const float inset = 16 * scale;
+        const float inner_left = left + inset, inner_right = right - inset;
+        const float top = y;
+        const auto label = [&] {
+            auto bounds = D2D1::RectF(inner_left, y, inner_right, y + 22 * scale);
+            y = bounds.bottom + 4 * scale;
+            return bounds;
+        };
+        const float control_height = 32 * scale;
+        const float browse_width = std::max(80 * scale, label_btn_w(l10n::Get(I::DupBrowse)));
+        y += inset;
+        l.link_type_label = label();
+        l.link_type = D2D1::RectF(inner_left, y, std::min(inner_right, inner_left + 336 * scale), y + control_height);
+        y = l.link_type.bottom + 14 * scale;
+        for (int path = 0; path < 2; ++path) {
+            l.link_path_label[path] = label();
+            l.link_browse[path] = D2D1::RectF(inner_right - browse_width, y, inner_right, y + control_height);
+            l.link_path[path] = D2D1::RectF(inner_left, y, l.link_browse[path].left - 8 * scale, y + control_height);
+            y = l.link_path[path].bottom;
+            if (path == 0) {
+                y += 4 * scale;
+                const float hint_height = SettingsCaptionHeight(LinkTargetPathHint(), inner_right - inner_left, scale, painter);
+                l.link_target_hint = D2D1::RectF(inner_left, y, inner_right, y + hint_height);
+                y = l.link_target_hint.bottom;
+            }
+            y += 14 * scale;
+        }
+        const float action_width = label_btn_w(l10n::Get(I::SettingsCreateLink));
+        l.link_action = D2D1::RectF(inner_right - action_width, y, inner_right, y + control_height);
+        y = l.link_action.bottom;
+        if (!vm.settings_link_creation.status.empty()) {
+            y += 8 * scale;
+            const float status_height = SettingsCaptionHeight(vm.settings_link_creation.status, inner_right - inner_left, scale, painter);
+            l.link_status = D2D1::RectF(inner_left, y, inner_right, y + status_height);
+            y = l.link_status.bottom;
+        }
+        y += inset;
+        l.link_card = D2D1::RectF(left, top, right, y);
     } else if (vm.settings_page == 1) {
         const float card_left = l.content.left + pad;
         const float card_right = l.content.right - pad;

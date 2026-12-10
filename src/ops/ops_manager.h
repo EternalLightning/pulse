@@ -21,6 +21,8 @@
 #include "delete_service.h"
 #include "destination_guard.h"
 #include "file_lock_owner.h"
+#include "operation_conflict.h"
+#include "operation_status.h"
 #include "recycle_undo_validation.h"
 #include "file_object_reference.h"
 #include "delete_item_progress.h"
@@ -40,6 +42,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -50,65 +53,8 @@ struct DriveLabelBackend;
 struct DeleteIntegrationProbe;
 struct OperationJournalProbe;
 
-enum class OpType { Copy, Move, RecycleDelete, RealDelete, Rename, CreateFolder, CreateTextFile, RestoreRecycle, EmptyRecycle, BatchRename, RemoveEmptyFolder };
 enum class FolderAction { None, GroupSelection, DissolveFolders, RestoreEmptyFolder, RemoveCreatedFolder };
 enum class CollisionPolicy { System, Replace, KeepBoth };
-enum class OpPhase { Queued, Scanning, WaitingForConflict, Running, Paused,
-                     Verifying, Cancelling, Completed, Failed, WaitingForDeleteConfirmation, Cancelled };
-enum class ConflictChoice { Cancel, Replace, Skip, KeepBoth, Continue };
-
-struct ConflictRowInfo {
-    uint64_t row_id = 0; // stable within this task's immutable transfer plan
-    std::wstring source;
-    std::wstring destination;
-    uint64_t source_size = 0;
-    uint64_t destination_size = 0;
-    FILETIME source_modified{};
-    FILETIME destination_modified{};
-    bool source_is_directory = false;
-    bool destination_is_directory = false;
-    bool source_is_reparse = false;
-    bool destination_is_reparse = false;
-};
-
-struct ConflictResolution {
-    uint64_t row_id = 0;
-    ConflictChoice choice = ConflictChoice::Skip;
-};
-
-inline bool ValidConflictResolutions(const std::vector<ConflictRowInfo>& offered_rows,
-                                    const std::vector<ConflictResolution>& resolutions) {
-    if (offered_rows.empty() || resolutions.size() != offered_rows.size()) return false;
-    std::set<uint64_t> offered, selected;
-    for (const auto& row : offered_rows)
-        if (!row.row_id || !offered.insert(row.row_id).second) return false;
-    for (const auto& row : resolutions) {
-        if ((row.choice != ConflictChoice::Replace && row.choice != ConflictChoice::Skip &&
-             row.choice != ConflictChoice::KeepBoth) || !selected.insert(row.row_id).second ||
-            !offered.contains(row.row_id)) return false;
-    }
-    return true;
-}
-
-struct ConflictItemInfo {
-    uint64_t token = 0;
-    uint64_t task_id = 0;
-    std::wstring source;
-    std::wstring destination;
-    uint64_t source_size = 0;
-    uint64_t destination_size = 0;
-    FILETIME source_modified{};
-    FILETIME destination_modified{};
-    bool source_is_directory = false;
-    bool destination_is_directory = false;
-    size_t remaining = 0;
-    bool link_confirmation = false;
-    bool rename = false;
-    std::vector<ConflictRowInfo> rows; // ordinary conflicts only; worker-created immutable snapshot
-    DestinationLinkImpact link_impact;
-    std::function<bool()> still_valid; // status/token only; never filesystem work
-};
-
 struct DeleteRequestTarget {
     std::wstring path;
     std::vector<std::wstring> physical_paths;
@@ -166,45 +112,6 @@ struct UndoEntry {
     std::vector<FileObjectReference> produced_references; // retain virtual filesystem IDs for this session
     bool session_only = false;
     std::vector<std::wstring> cleanup_directories; // known content already restored; only delete these empty directories
-};
-
-struct RestoreItemResult {
-    std::wstring original_path;
-    std::wstring recycle_path;
-    std::wstring destination;
-    bool restored = false;
-    HRESULT error = S_OK;
-};
-
-struct OpStatus {
-    bool active = false;
-    OpType type = OpType::Copy;
-    OpPhase phase = OpPhase::Completed;
-    uint64_t task_id = 0;
-    float percent = -1.0f;    // <0 = nothing to show
-    std::wstring summary;     // one-line status-bar text
-    std::wstring last_error;
-    std::wstring source_label;
-    std::wstring destination_label;
-    std::wstring current_item;
-    uint64_t total_bytes = 0;
-    uint64_t transferred_bytes = 0;
-    uint64_t total_items = 0;
-    uint64_t completed_items = 0;
-    double bytes_per_second = 0.0;
-    double peak_bytes_per_second = 0.0;
-    uint64_t eta_seconds = 0;
-    uint64_t completed_ops = 0; // bumped on every finished op (UI edge detect)
-    uint64_t deletes_without_mutation = 0; // suppress refusal-only model refresh
-    HRESULT failure_hr = S_OK;
-    std::wstring failed_path; // exact failing endpoint, independent of display text
-    bool elevation_retry_available = false;
-    std::wstring elevation_source_path;
-    std::wstring elevation_destination_path;
-    bool lock_retry_available = false; // single rename can retry without Restart Manager owners
-    std::vector<RestoreItemResult> restore_results; // exact selected payload and actual per-item outcome
-    std::wstring locked_path;
-    std::vector<LockOwner> lock_owners;
 };
 
 struct DeleteOutcome {
@@ -350,9 +257,11 @@ public:
     void InvokeShellMenu(uint32_t token, uint32_t item_id,
                          std::wstring verb = {}, std::wstring text = {}); // host auto-closes after
     void CloseShellMenu(uint32_t token);                    // dismissed without invoke
-    // True if a context-menu InvokeCommand finished since the last take
-    // (UI uses this to refresh the folder the verb may have mutated).
-    bool TakeCtxInvokeDone();
+    struct ShellMenuCompletions {
+        bool finished = false;
+        std::wstring errors;
+    };
+    ShellMenuCompletions TakeCtxInvokeDone();
 
     bool CanUndo() const;
     std::wstring UndoLabel() const;   // "撤销移动 xxx" etc; empty if none
@@ -371,7 +280,6 @@ public:
 private:
     friend struct DeleteIntegrationProbe;
     friend struct TransferIntegrationProbe;
-    friend class OperationElevationAdapter;
     friend struct ShellCompletionTestProbe;
     friend struct TerminalMenuTestProbe;
     friend struct UndoIdentityTestProbe;
@@ -488,6 +396,7 @@ private:
     void RunTransfer(const OpRequest& req, uint64_t task_id,
                      const std::vector<TransferPlanEntry>& prior_plan = {});
     void ExecuteFileOperation(QueueItem& item);
+    void RunElevatedDriveLabel(const QueueItem& item);
     void RunFolderAction(const OpRequest& req, uint64_t task_id);
     void ContinueFolderUndo(const OpRequest& req);
     bool RefreshProducedUndoReferences(OpRequest& request);
@@ -516,9 +425,9 @@ private:
     void PersistJournal();
     // Empty when this journal has no serializable recovery records.
     std::wstring JournalJsonLocked(const std::wstring& path) const;
-    bool ConsumeCtxInvokeDone(uint32_t id);   // true = RSP_DONE was a menu invoke
     void RegisterShellMenuQuery(uint32_t token, uint32_t request_id);
-    void RegisterShellMenuInvoke(uint32_t request_id);
+    void RegisterShellMenuInvoke(uint32_t request_id, std::wstring action);
+    void FinishShellMenuInvoke(std::wstring_view action, const ShellCompletion& result);
     void OnCtxItems(uint32_t client_id, std::vector<ShellMenuItem> items, bool partial,
                     std::vector<std::wstring> slow_clsids);
 
@@ -601,8 +510,8 @@ private:
     uint32_t next_menu_token_ = 1;
     std::map<uint32_t, uint32_t> menu_session_by_token_;  // token -> query req id
     std::map<uint32_t, uint32_t> menu_token_by_session_;  // query req id -> token
-    std::set<uint32_t> ctx_invoke_ids_;                   // in-flight invoke req ids
-    std::atomic<uint32_t> ctx_invoke_done_{0};
+    std::map<uint32_t, std::wstring> ctx_invoke_actions_; // invoke req id -> action
+    ShellMenuCompletions ctx_invoke_done_;
 
     // Dedicated IPC forwarding thread; Shell code runs outside this process.
     std::thread open_thread_;

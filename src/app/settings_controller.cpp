@@ -55,6 +55,7 @@ int SettingsController::PageFromName(std::wstring_view name) noexcept {
     if (name == L"operations") return 9;
     if (name == L"shortcuts") return 10;
     if (name == L"quick-access") return 11;
+    if (name == L"create-link") return 12;
     return 0;
 }
 
@@ -70,6 +71,7 @@ const wchar_t* SettingsController::PageName(int page) noexcept {
     if (page == 9) return L"operations";
     if (page == 10) return L"shortcuts";
     if (page == 11) return L"quick-access";
+    if (page == 12) return L"create-link";
     return L"general";
 }
 
@@ -77,7 +79,7 @@ void SettingsController::SelectPage(int page) noexcept {
     CancelGlobalSearchHotkeyCapture();
     EndMenuDrag();
     if (system_context_) system_context_->EndPreviewDrag();
-    page_ = std::clamp(page, 0, 11);
+    page_ = std::clamp(page, 0, 12);
     scroll_ = 0.0f;
 }
 

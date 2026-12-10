@@ -19,4 +19,5 @@ bool RefreshContentResults(AppState& s);
 void CancelContentSelection(AppState& s, const app::Tab& tab);
 bool DeferContentSelection(AppState& s, std::function<void(AppState&)> action, bool focused_only=false);
 void CompleteContentSelection(AppState& s);
+void SuspendContentSearches(AppState& s);
 }

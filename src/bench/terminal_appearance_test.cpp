@@ -2,6 +2,7 @@
 #include "../app/app_internal.h"
 #include "../app/app_terminal.h"
 #include "../app/app_ui_schedule.h"
+#include "../common/user_storage.h"
 #include "../ui/terminal_surface.h"
 #include "../ui/typography.h"
 #include "terminal_menu_cases.h"
@@ -192,10 +193,11 @@ bool WaitFor(Predicate predicate, uint64_t timeout) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace pulse;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const bool scrollback_pass = Check(ui::TerminalScrollbackTest::RetainsViewportAtCapacity(),
+    const bool splitter_only = argc == 2 && std::string_view(argv[1]) == "--splitter-width";
+    const bool scrollback_pass = splitter_only || Check(ui::TerminalScrollbackTest::RetainsViewportAtCapacity(),
         "incoming output retains a scrolled viewport at capacity and follows the tail at offset zero");
     if (FAILED(OleInitialize(nullptr))) return 2;
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
@@ -240,20 +242,84 @@ int main() {
         other_window->renderer.SetTerminalPanelVisible(true);
         other_window->renderer.SnapTerminalPanel();
 
-        state->detailsPanelResizing = true;
+        const auto root = std::filesystem::absolute(L"bench_data") /
+            (L"terminal-width-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+        std::error_code error;
+        if (!Check(std::filesystem::create_directories(root, error), "create isolated terminal width preferences")) return 2;
+        storage::OverrideDefaultRootForTesting(root.wstring());
+        state->appPrefs.persist = true;
+
+        constexpr int restored_width = 610;
+        app::AppPrefs legacy;
+        bool splitter_pass = Check(legacy.FromJson(L"{}", restored_width) &&
+            legacy.terminal_panel_width == restored_width, "older settings retain the saved session width");
+
+        const auto initial = state->renderer.DetailsPanelRect(1200, 850);
+        HandleLButtonDown(state.get(), state->hwnd, WM_LBUTTONDOWN, MK_LBUTTON,
+            MAKELPARAM(static_cast<int>(initial.left) + 1, 240));
         const auto x = static_cast<int>(1200.0f - state->renderer.Margin() - 630.0f);
         const LPARAM drag = MAKELPARAM(x, 240);
+        HandleMouseMove(state.get(), state->hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x - 20, 240));
         HandleMouseMove(state.get(), state->hwnd, WM_MOUSEMOVE, MK_LBUTTON, drag);
+        app::AppPrefs reloaded;
+        reloaded.persist = false;
+        splitter_pass &= Check(state->detailsPanelResizing && !state->appPrefs.SaveDeadline() &&
+            state->core.terminal_panel_resize_width == 630 && state->appPrefs.Save() &&
+            reloaded.Load(restored_width) && reloaded.terminal_panel_width == app::AppPrefs::kDefaultTerminalPanelWidth,
+            "reversing a drag updates the shared preview without persisting its width");
         LRESULT input_result = 0;
         const bool terminal_handled_release = HandleEmbeddedTerminalMessage(*state, WM_LBUTTONUP, 0, drag, input_result);
         if (!terminal_handled_release) HandleLButtonUp(state.get(), state->hwnd, WM_LBUTTONUP, 0, drag);
         const auto resized = state->renderer.DetailsPanelRect(1200, 850);
         const auto mirrored = other_window->renderer.DetailsPanelRect(1200, 850);
+        const auto narrow = other_window->renderer.DetailsPanelRect(780, 850);
+        splitter_pass &= Check(!terminal_handled_release && !state->detailsPanelResizing &&
+            !state->core.terminal_panel_resize_width && resized.left == mirrored.left &&
+            narrow.right > narrow.left && narrow.right - narrow.left < 630.0f &&
+            state->appPrefs.terminal_panel_width == 630, "splitter mirrors the preferred width and caps narrow windows");
+
+        const auto due = state->appPrefs.SaveDeadline();
+        SyncUiScheduling(*state);
+        splitter_pass &= Check(due && state->ui_schedule.deadline == due &&
+            WaitFor([&] {
+                RunUiDeadlines(*state, GetTickCount64());
+                return reloaded.Load(restored_width) && reloaded.terminal_panel_width == 630;
+            }, 5000), "releasing the terminal splitter saves its width for a new application instance");
+
+        other_window->window_tabs.EnsureDefault();
+        auto& other_tab = *other_window->window_tabs.Active();
+        other_tab.terminal = std::make_shared<ui::TerminalSurface>();
+        other_tab.terminal_open = true;
+        other_window->renderer.SetTerminalPanelWidth(ui::kTerminalWidthDip);
+        SyncEmbeddedTerminal(*other_window);
+        other_window->renderer.SnapTerminalPanel();
+        splitter_pass &= Check(other_window->renderer.DetailsPanelRect(1200, 850).left == resized.left,
+            "opening a terminal in another window applies the shared width");
+
+        HandleLButtonDown(state.get(), state->hwnd, WM_LBUTTONDOWN, MK_LBUTTON,
+            MAKELPARAM(static_cast<int>(resized.left) + 1, 240));
+        HandleMouseMove(state.get(), state->hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x + 15, 240));
+        HandleCaptureChanged(state.get(), state->hwnd, WM_CAPTURECHANGED, 0, reinterpret_cast<LPARAM>(other));
+        if (GetCapture() == state->hwnd) ReleaseCapture();
+        splitter_pass &= Check(!state->detailsPanelResizing && !state->core.terminal_panel_resize_width &&
+            state->appPrefs.terminal_panel_width == 615 && state->appPrefs.SaveDeadline() && state->appPrefs.Save(),
+            "losing mouse capture commits the last displayed width");
+
+        state->appPrefs.persist = false;
+        storage::OverrideDefaultRootForTesting(L"");
+        std::filesystem::remove(root / L"app.json", error);
+        std::filesystem::remove(root / L"storage-locations.lock", error);
+        std::filesystem::remove(root, error);
+        splitter_pass &= Check(!error, "clean up isolated terminal width preferences");
         state->core.windows.Remove(other);
         DestroyWindow(other);
-        if (!Check(!terminal_handled_release && !state->detailsPanelResizing && state->core.terminal_panel_width == 630.0f &&
-                resized.left == mirrored.left && resized.right == mirrored.right,
-                "terminal splitter releases and keeps its last width across windows")) return 1;
+        if (!splitter_pass || splitter_only) {
+            state->core.windows.Remove(state->hwnd);
+            DestroyWindow(state->hwnd);
+            state.reset();
+            OleUninitialize();
+            return splitter_pass ? 0 : 1;
+        }
     }
 
     auto& surface = *layout.terminal;

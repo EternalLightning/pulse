@@ -1,12 +1,12 @@
 # 历史维护摘要
 
-2026-10-30 清理补记：两份 2026-10-22 架构审查快照已由[当前源码审查](code-audit-2026-10-30.md)接替。历史建议中关于所有权、异步取消、对象身份和渐进迁移的约束仍保留在本文；它们不等于当前缺陷或已完成的修复。此次只清理重复快照、缓存专用编译附件和可重建测试产物，未删除有效回归源码或恢复备份。明细及本次 Git 提交受限情况见当前审查。
+2026-10-30 的[源码审查](audit/2026-10-30/summary.md)接替了两份 2026-10-22 架构审查快照。下文保留当时关于所有权、异步取消、对象身份和渐进迁移的建议。清理范围、恢复材料与提交状态见该日审查。
 
 整理日期：2026-10-21。本文归并早期阶段审查、临时方案与重复发布验证，保留已验证结论、维护约束及未解决边界。下列结果均为注明日期的历史记录，本次文档清理没有重跑功能测试；不能据此断言当前代码仍有相同缺陷或当前构建已完成相同验收。
 
-已提交的来源可从Git历史追溯，早期清理路径见[清理清单](history-cleanup-manifest-2026-10-21.json)。2026-10-22按用户要求删除过时快照、临时测试附件与重复备份；未提交的旧输出不再作为恢复材料保留。来源路径以下用代码标记作为历史定位，不作为仍存在的文件链接。
+已提交的来源可从 Git 历史追溯。2026-10-22 删除了过时快照、临时测试附件和重复备份。下文的代码路径按当时的位置记录。 [早期清理清单](https://github.com/EternalLightning/pulse/blob/3ae456e7333a479e60da4bf7a8e5639323264003/docs/history-cleanup-manifest-2026-10-21.json)
 
-当前功能说明保留在各主题指南；近期状态以[当前版本验证](validation/README.md)及[Explorer接管审查](explorer-takeover-review-2026-10-19.md)为准。旧动画、预览、标签和发布阶段记录已归并，历史检查不是当前全量验收结论。
+各主题指南从[文档索引](README.md)进入。按日期查看 [验证记录](validation/README.md) 和 [Explorer 接管审查](audit/history/explorer-takeover-review-2026-10-19.md)。
 
 <a id="architecture"></a>
 ## 架构与资源契约（2026-10-05）
@@ -22,7 +22,7 @@
 <a id="operations"></a>
 ## 文件操作、对象身份与恢复（2026-10-07 至 16）
 
-来源：`docs/report.md`、`docs/report-fix-status.md`、`docs/review-fixes-2026-10-09.md`、`docs/pr-1-rename-verification.md`、`docs/validation/archive-retry-recovery-2026-10-15.md`、`docs/validation/1.1.2.0/copy-callback-20261012/review.md`、`docs/validation/1.1.2.0/user-feedback-20261012/rate-results.md`。
+来源：[1.2.1.0 审计报告](audit/history/report.md)、`docs/report-fix-status.md`、`docs/review-fixes-2026-10-09.md`、`docs/pr-1-rename-verification.md`、`docs/validation/archive-retry-recovery-2026-10-15.md`、`docs/validation/1.1.2.0/copy-callback-20261012/review.md`、`docs/validation/1.1.2.0/user-feedback-20261012/rate-results.md`。
 
 - 撤销只接受原操作产生时保存的身份；旧记录缺失身份、替换对象或部分 Move Undo 目标改变时保留未解决历史，不重新采集当前对象后授权删除。跨卷复制式移动通过实际句柄确认源对象后清理；原生回收不得降级永久删除。
 - F03 普通 Medium 令牌的原生回收/还原、复制与新建撤销最终 61 PASS / 0 FAIL。工作区 Low 标签程序曾有权限失败；实际 RID 4096 与等字节副本 RID 8192 对照支持环境解释，不要求用户管理员运行。最后一次身份校验与原生 provider 内部按路径操作间仍有竞态，持久历史也不能完全防护 FileID 复用；这是用户保留的原生回收边界。
@@ -112,7 +112,7 @@ App额外修复选择意图被导航清空、分屏命中/绘制间距、色块�
 - 1.1.3.0恢复日志状态改为配置时才创建，使Shell worker不初始化应用日志容器；对照构建把当时告警范围缩小到该公共状态及生成代码，不代表掌握杀毒私有判定，也不是未来永不告警承诺。
 - 标签合回曾因关闭任一窗口停止共享Shell、回调只归首窗口而无法打开文件。修复为每窗口使用权、每请求回调归属、最后使用者才停止；打开线程上限由2改64，为最多32窗口及退休线程留界。31项Shell、3项五窗口worker和真实窗口50 PASS/0 failures（8次实际EXE写标记）通过。WndProc转移夹具不等于物理鼠标拖放；PNG默认查看器、Outlook/RDP虚拟文件、跨屏DPI未专项验收。系统“打开文件-安全警告”等待确认不能判成启动成功或某个防护产品故障。
 - 1.1.3.2包含180ms首帧淡入、动画关闭/高对比恢复不透明、局部亚克力采样和只读VM命中。历史部署记录曾服务Stopped无权恢复；**后来1.1.3.3记录已恢复Running/Auto**，不要把旧状态当当前事实。未测GPU帧时间和整机资源净变化。
-- 旧发布包与部署附件已被当前版本记录接替，保留发布说明中的确切历史包hash，不能拿旧扫描或旧测试结果背书新载荷。1.1.3.3终端修复历史26 PASS覆盖菜单到启动队列；真实Windows Terminal窗口中的当前目录当时未实际点验。当前文件、回退与服务结果见[当前版本验证](validation/README.md)。
+- 旧发布包和部署附件的哈希见对应的发布说明。1.1.3.3 的 26 项终端修复断言覆盖菜单到启动队列，真实 Windows Terminal 窗口的当前目录当时未实测。 [验证记录](validation/README.md)
 
 ## 本次保留与清理原则
 

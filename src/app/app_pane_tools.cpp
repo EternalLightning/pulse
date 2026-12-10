@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "app_pane_tools.h"
+#include "../ui/file_operation_dialog.h"
 #include "app_internal.h"
 #include "command_catalog.h"
 #include "../common/display_path.h"

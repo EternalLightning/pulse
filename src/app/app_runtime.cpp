@@ -4,11 +4,12 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "app_ui_schedule.h"
+#include "../ui/operation_center.h"
 #include "archive_navigation.h"
-#include "shell_selection.h"
 #include "../ops/archive.h"
 // app_runtime.cpp — extracted from app_main.cpp.
 #include "app_internal.h"
+#include "link_creation_tool.h"
 #include "../common/frame_profile.h"
 #include "cloud_roots.h"
 #include "../fs/cloud_sync_probe.h"
@@ -333,24 +334,6 @@ void BindCurrentLayout(AppState& s) {
     SyncVisibleWatches(s);
 }
 
-void SelectLaunchedFile(AppState& s, const ResolvedOpenTarget& target, app::Tab* tab) {
-    if (!tab) tab = ActiveTab(s);
-    if (!tab || target.file_leaf.empty() || target.file_path.empty() ||
-        !app::SameShellPath(tab->current_path, target.folder)) return;
-    // Resolve through the same visible snapshot/filter checks as Shell delivery.
-    // Loading or stale snapshots retain only the deferred selection intent.
-    std::vector<int> rows;
-    const bool delivered = app::ApplyShellSelection(*tab, s.places, {target.file_path},
-        SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE, rows);
-    if (delivered && !rows.empty() && tab == ActiveTab(s)) EnsureRowVisible(s, *tab, rows.back());
-    // A filter that currently excludes (or cannot resolve) the requested row
-    // must not gain an invisible selection through later listing restoration.
-    if (!delivered && !tab->filter_text.empty()) return;
-    tab->pending_selected_name = tab->FlatView() ? fs::NormalizePath(target.file_path) : target.file_leaf;
-    tab->pending_selected_names = {tab->pending_selected_name};
-    tab->pending_ensure_selection_visible = true;
-}
-
 void RestoreAppWindow(AppState& s) {
     if (s.core.global_ui_owner == s.hwnd) {
         s.tray_controller.RestoreWindow();
@@ -500,6 +483,7 @@ void FillPaneSlots(AppState& s, ui::WindowViewModel& vm) {
             vm.settings_page = app::SettingsController::PageFromName(rest);
             if (vm.settings_page == 10) app::PopulateShortcutSettings(vm, s.appPrefs, s.settings.shortcut_filter());
             if (vm.settings_page == 11) app::PopulateHomeQuickAccessSettings(vm, s.appPrefs);
+            if (vm.settings_page == 12) PopulateLinkCreationView(s, vm);
             vm.settings_scroll = s.settings.scroll();
             vm.settings_terminal_shell = static_cast<int>(s.appPrefs.terminal_shell);
             vm.settings_terminal_display = s.appPrefs.terminal_display;
@@ -1511,6 +1495,7 @@ static std::wstring ContextStatusHint(const app::Tab* tab) {
     std::wstring kind;
     app::ParsePulsePath(tab->current_path, &kind, nullptr);
     if (kind == L"search") return l10n::Get(l10n::StringId::StatusHintSearch);
+    if (IsArchiveView(tab->current_path) && CanEditArchive(*tab)) return {};
     if (tab->net_readonly) return l10n::Get(l10n::StringId::StatusHintReadonly);
     if (tab->SelectedCount() > 0) return l10n::Get(l10n::StringId::StatusHintSelected);
     return l10n::Get(l10n::StringId::StatusHintIdle);
@@ -1696,6 +1681,12 @@ void PrepareViewState(AppState& s) {
     });
     SyncColumnStrips(s);
     PublishReadyPaneProjections(s);
+    for (const auto& pane : Panes(s)) {
+        auto* tab = pane->ActiveTab();
+        if (!tab || !tab->pending_launched_file.waiting_for_projection) continue;
+        app::SyncPaneProjection(*tab, &s.places, ProjectionSubmitter(s), false);
+        ApplyProjectedLaunchedFileSelection(s, *tab);
+    }
 
     const auto* tab = ActiveTab(s);
     std::wstring kind, rest;
@@ -1748,6 +1739,21 @@ void PrepareViewState(AppState& s) {
     s.detailsStarred = s.places.IsStarred(path);
 }
 
+static void BuildToolbarCommandViews(const app::AppPrefs& prefs, const app::CommandContext& context,
+                                     ui::WindowViewModel& vm) {
+    vm.toolbar_order.clear();
+    for (const int command : prefs.toolbar_order) {
+        if (const auto* program = app::FindToolbarProgram(prefs.toolbar_programs, command)) {
+            vm.toolbar_commands.push_back({command, app::ToolbarProgramLabel(program->path), app::kToolbarProgramGlyph,
+                true, ui::fluent::MenuPictogram::None, false, program->path});
+        } else if (app::FindCommandDescriptor(command)) {
+            const auto item = app::BuildCommandMenuItem(command, context);
+            vm.toolbar_commands.push_back({command, item.text, item.glyph, item.enabled, item.pictogram, item.checked, {}});
+        } else continue;
+        vm.toolbar_order.push_back(command);
+    }
+}
+
 ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     if (!s.pane) return {};
     profile::VmProfileProbe vm_profile;
@@ -1772,17 +1778,7 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     vm.pane.row_action_mask = app::RowActionMask(s.ctxMenuPrefs.builtin_hidden,
         s.ctxMenuPrefs.BuiltinOrder(app::BuiltinMenuSurface::RowButtons));
     const auto command_context = BuildCommandContext(s);
-    vm.toolbar_order.clear();
-    for (const int command : s.appPrefs.toolbar_order) {
-        if (const auto* program = app::FindToolbarProgram(s.appPrefs.toolbar_programs, command)) {
-            vm.toolbar_commands.push_back({command, app::ToolbarProgramLabel(program->path), app::kToolbarProgramGlyph,
-                true, ui::fluent::MenuPictogram::None, false, program->path});
-        } else if (app::FindCommandDescriptor(command)) {
-            const auto item = app::BuildCommandMenuItem(command, command_context);
-            vm.toolbar_commands.push_back({command, item.text, item.glyph, item.enabled, item.pictogram, item.checked, {}});
-        } else continue;
-        vm.toolbar_order.push_back(command);
-    }
+    BuildToolbarCommandViews(s.appPrefs, command_context, vm);
     s.renderer.SetToolbarOrder(vm.toolbar_order);
     vm.can_paste = command_context.can_paste;
     vm.selection_has_drive_root = command_context.selection_has_drive_root;
@@ -2214,6 +2210,7 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
         vm.settings_pressed_bounds = input.pressed.control_bounds;
     }
     vm.archive_view = ActiveTab(s) && IsArchiveView(ActiveTab(s)->current_path);
+    vm.can_edit_archive = vm.archive_view && CanEditArchive(*ActiveTab(s));
     const auto* group_tab = ActiveTab(s);
     vm.can_group = group_tab && !group_tab->current_path.empty() &&
         !fs::IsVirtualPath(group_tab->current_path) && !vm.archive_view;
@@ -2297,6 +2294,7 @@ std::wstring TooltipForHover(AppState& s) {
     case R::SettingsNav: {
         if (s.hoverControlIndex == 10) return l10n::Pick(L"快捷键", L"Shortcuts");
         if (s.hoverControlIndex == 11) return l10n::Pick(L"快捷访问", L"Quick access");
+        if (s.hoverControlIndex == 12) return text(I::SettingsCreateLink);
         const I names[]={I::SettingsGeneral,I::SettingsSearchIndex,I::SettingsContextMenu,I::SettingsAboutDiagnostics,I::SettingsDuplicates};
         return s.hoverControlIndex>=0 && s.hoverControlIndex<static_cast<int>(std::size(names)) ? text(names[s.hoverControlIndex]) : L"";
     }
@@ -2387,6 +2385,10 @@ std::wstring TooltipForHover(AppState& s) {
         const auto keys = app::CommandShortcutText(app::EffectiveCommandShortcut(app::CmdDelete));
         return text(I::Delete) + (keys.empty() ? L"" : L"  " + keys);
     }
+    case R::Extract: return text(I::ArchiveExtract) + L"…";
+    case R::ExtractAll: return text(I::ArchiveExtractAll) + L"…";
+    case R::ArchiveAdd: return l10n::Pick(L"添加…", L"Add…");
+    case R::ArchiveDelete: return l10n::Pick(L"删除…", L"Delete…");
     case R::EmptyRecycle: return text(I::EmptyRecycleBin);
     case R::Properties: return text(I::Properties);
     case R::SplitButton: return text(I::SplitLayout);

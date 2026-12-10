@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <cwctype>
+#include <filesystem>
 #include <string_view>
 #include <unordered_set>
 
@@ -65,7 +66,64 @@ ui::FluentMenuItem UndoItem(bool can_undo, const std::wstring& undo_label) {
     return it;
 }
 
+ui::FluentMenuItem CopyPathItem(bool show_shortcut = true) {
+    using S = l10n::StringId;
+    auto item = Item(CmdCopyPath, l10n::Get(S::CopyPath).c_str(), ui::command_icons::kCopyPathGlyph);
+    item.children = {
+        Item(CmdCopyFullPath, l10n::Get(S::CopyFullPath).c_str(), L"", show_shortcut ? L"Ctrl+Shift+C" : nullptr),
+        Item(CmdCopyContainingFolder, l10n::Get(S::CopyContainingFolder).c_str(), L""),
+        Item(CmdCopyFileName, l10n::Get(S::CopyFileName).c_str(), L""),
+        Item(CmdCopyFileStem, l10n::Get(S::CopyFileStem).c_str(), L""),
+        Item(CmdCopyFileExtension, l10n::Get(S::CopyFileExtension).c_str(), L""),
+    };
+    return item;
+}
+
+std::wstring CopyPathPart(int command, const CopyPathTarget& target) {
+    if (command == CmdCopyFullPath) return path::StripExtendedPathPrefix(target.path);
+    if (target.path.empty() || fs::IsVirtualPath(target.path) ||
+        path::IsDriveRootPath(target.path)) return {};
+
+    std::filesystem::path full(path::StripExtendedPathPrefix(target.path));
+    while (!full.has_filename() && full.has_relative_path()) full = full.parent_path();
+    if (command == CmdCopyContainingFolder) {
+        const auto parent = full.parent_path();
+        if (!full.has_filename() || (fs::IsUncPath(target.path) && parent == full.root_path())) return {};
+        return parent.native();
+    }
+
+    const auto name = full.filename();
+    const auto extension = target.directory ? std::filesystem::path{} : name.extension();
+    if (command == CmdCopyFileName) return name.native();
+    if (command == CmdCopyFileStem) return extension.native().size() > 1 ? name.stem().native() : name.native();
+    if (command == CmdCopyFileExtension && extension.native().size() > 1) return extension.native();
+    return {};
+}
+
 } // namespace
+
+void ConfigureCopyPathMenu(std::vector<ui::FluentMenuItem>& items,
+                           std::span<const CopyPathTarget> targets) {
+    const auto item = std::ranges::find(items, CmdCopyPath, &ui::FluentMenuItem::command);
+    if (item == items.end()) return;
+    for (auto& child : item->children) {
+        child.enabled = std::ranges::any_of(targets, [&](const auto& target) {
+            return !CopyPathPart(child.command, target).empty();
+        });
+    }
+    item->enabled = std::ranges::any_of(item->children, &ui::FluentMenuItem::enabled);
+}
+
+std::wstring CopyPathMenuText(int command, std::span<const CopyPathTarget> targets) {
+    std::wstring text;
+    for (const auto& target : targets) {
+        const auto part = CopyPathPart(command, target);
+        if (part.empty()) continue;
+        if (!text.empty()) text += L"\r\n";
+        text += part;
+    }
+    return text;
+}
 
 void OrganizeItemMenu(std::vector<ui::FluentMenuItem>& items) {
     const auto rank = [](const ui::FluentMenuItem& item) {
@@ -127,7 +185,7 @@ std::vector<ui::FluentMenuItem> BuildItemMenu(bool can_undo, const std::wstring&
 
     if (folder)
         items.push_back(Item(CmdOpenInNewTab, l10n::Get(l10n::StringId::OpenNewTab).c_str(), kGlyphOpenInNewTab));
-    items.push_back(Item(CmdCopyPath, l10n::Get(l10n::StringId::CopyPath).c_str(), ui::command_icons::kCopyPathGlyph, L"Ctrl+Shift+C"));
+    items.push_back(CopyPathItem());
     items.push_back(Item(CmdOpenTerminal, l10n::Get(l10n::StringId::OpenTerminalHere).c_str(), kGlyphTerminal));
     items.push_back(Item(CmdProperties, l10n::Get(l10n::StringId::Properties).c_str(), kGlyphProperties, L"Alt+Enter"));
     items.back().separator_after = true;
@@ -245,7 +303,7 @@ std::vector<ui::FluentMenuItem> BuildRecycleItemMenu(bool can_undo,
     items.push_back(Item(CmdRestoreRecycle, l10n::Get(l10n::StringId::Restore).c_str(), kGlyphUndo));
     items.push_back(Item(CmdDelete, l10n::Get(l10n::StringId::PermanentDelete).c_str(), kGlyphDelete, L"Del"));
     items.back().separator_after = true;
-    items.push_back(Item(CmdCopyPath, l10n::Get(l10n::StringId::CopyPath).c_str(), ui::command_icons::kCopyPathGlyph, L"Ctrl+Shift+C"));
+    items.push_back(CopyPathItem());
     items.back().separator_after = true;
     items.push_back(UndoItem(can_undo, undo_label));
     return items;
@@ -283,7 +341,7 @@ std::vector<ui::FluentMenuItem> BuildBackgroundMenu(bool can_paste, bool can_und
     items.push_back(Item(CmdPaste, l10n::Get(l10n::StringId::Paste).c_str(), kGlyphPaste, L"Ctrl+V", can_paste));
     if (can_paste_shortcut)
         items.push_back(Item(CmdPasteShortcut, l10n::Get(l10n::StringId::PasteShortcut).c_str(), kGlyphLink));
-    items.push_back(Item(CmdCopyPath, l10n::Get(l10n::StringId::CopyPath).c_str(), ui::command_icons::kCopyPathGlyph, L"Ctrl+Shift+C"));
+    items.push_back(CopyPathItem());
     items.back().separator_after = true;
     items.push_back(Item(CmdSelectAll, l10n::Get(l10n::StringId::SelectAll).c_str(), kGlyphSelectAll, L"Ctrl+A"));
     items.push_back(Item(CmdInvertSelection, l10n::Get(l10n::StringId::InvertSelection).c_str(), kGlyphInvert, L"Ctrl+I"));
@@ -307,7 +365,7 @@ std::vector<ui::FluentMenuItem> BuildBreadcrumbMenu(bool filesystem, bool drive,
     items.push_back(Item(CmdOpenInNewTab, l10n::Get(l10n::StringId::OpenNewTab).c_str(), kGlyphOpenInNewTab));
     items.push_back(Item(CmdOpen, l10n::Get(l10n::StringId::Open).c_str(), kGlyphOpen));
     items.back().separator_after = true;
-    items.push_back(Item(CmdCopyPath, l10n::Get(l10n::StringId::CopyPath).c_str(), ui::command_icons::kCopyPathGlyph));
+    items.push_back(CopyPathItem(false));
     if (filesystem) {
         if (!drive) {
             items.push_back(Item(CmdCopy, l10n::Get(l10n::StringId::Copy).c_str(), kGlyphCopy));
@@ -332,9 +390,9 @@ std::vector<ui::FluentMenuItem> BuildSortMenu(const BackgroundViewOptions& optio
     items.back().separator_after = true;
     struct FolderSortRow { int command; int value; l10n::StringId label; };
     constexpr FolderSortRow folder_rows[] = {
-        { CmdFolderSortTop, 0, l10n::StringId::FolderSortTop },
-        { CmdFolderSortFollow, 1, l10n::StringId::FolderSortFollow },
-        { CmdFolderSortMixed, 2, l10n::StringId::FolderSortMixed },
+        { CmdFolderSortTop, 0, l10n::StringId::MenuFolderSortTop },
+        { CmdFolderSortFollow, 1, l10n::StringId::MenuFolderSortFollow },
+        { CmdFolderSortMixed, 2, l10n::StringId::MenuFolderSortMixed },
     };
     for (const auto& row : folder_rows) {
         auto child = Item(row.command, l10n::Get(row.label).c_str(), L"", nullptr, options.can_sort);

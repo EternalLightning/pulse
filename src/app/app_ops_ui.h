@@ -8,6 +8,7 @@
 #include "app_runtime.h"
 
 namespace pulse {
+void HandleOperationNotification(AppState& s, HWND hwnd);
 bool SubmitWithConflictResolution(AppState& s, ops::OpRequest request);
 void ReleaseTrayBatch(AppState& s, size_t idx);
 void PasteIntoCurrent(AppState& s);

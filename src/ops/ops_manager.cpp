@@ -5,7 +5,6 @@
 
 // ops_manager.cpp — See ops_manager.h for the contract.
 #include "ops_manager_internal.h"
-#include "operation_elevation_adapter.h"
 #include "operation_presentation.h"
 #include "delete_operation.h"
 #include "produced_undo.h"
@@ -23,9 +22,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cwchar>
 #include <iterator>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace pulse::ops {
@@ -220,7 +221,7 @@ OpStatus QueuedTaskStatus(const OpRequest& request, uint64_t task_id) {
     status.task_id = task_id;
     status.last_error.clear(); status.failed_path.clear(); status.failure_hr = S_OK;
     status.elevation_retry_available = status.lock_retry_available = false;
-    status.locked_path.clear(); status.lock_owners.clear();
+    status.locked_path.clear(); status.lock_owners.clear(); status.pending_delete_paths.clear();
     status.summary = Describe(request);
     SetTaskPaths(status, request);
     status.total_items = !request.delete_targets.empty() ? request.delete_targets.size() : request.sources.size();
@@ -829,9 +830,15 @@ LockReport OpsManager::CaptureLockedFailure(const QueueItem& retry, HRESULT erro
     const std::wstring& failed_item, const LockCancelled& cancelled) {
     const auto generation = lock_retry_generation_.load();
     LockReport report = ProbeFileLocks(error, failed_item, retry.req.sources, LockProtectedDirectory(), cancelled);
-    const bool plain_transfer_retry = (retry.req.type == OpType::Copy || retry.req.type == OpType::Move ||
+    const bool deleting = IsDeleteOperation(retry.req.type);
+    const bool plain_retry = (deleting || retry.req.type == OpType::Copy || retry.req.type == OpType::Move ||
         retry.req.type == OpType::Rename || retry.req.type == OpType::BatchRename) && IsLockFailure(error);
-    if ((!plain_transfer_retry && report.owners.empty()) || (cancelled && cancelled())) return {};
+    if ((!plain_retry && report.owners.empty()) || (cancelled && cancelled())) return {};
+    if (deleting && retry.req.sources.size() > 1) {
+        for (const auto& target : retry.req.delete_targets) report.pending_delete_paths.push_back(target.path);
+        // Owner discovery describes one failure. Keep a plain retry for a batch.
+        for (auto& owner : report.owners) owner.can_terminate = false;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_ || stopping_.load() || generation != lock_retry_generation_.load() ||
         (cancelled && cancelled())) return {};
@@ -847,7 +854,7 @@ bool OpsManager::PrepareLockRetry(QueueItem& item) {
     SetStatus([&](OpStatus& status) {
         status.active = true; status.task_id = item.seq; status.type = item.req.type;
         status.phase = OpPhase::Running; status.summary = Describe(item.req);
-        status.last_error.clear(); status.locked_path.clear(); status.lock_owners.clear();
+        status.last_error.clear(); status.locked_path.clear(); status.lock_owners.clear(); status.pending_delete_paths.clear();
         status.failure_hr = S_OK; status.failed_path.clear();
     });
     const auto cancelled = [&] {
@@ -952,7 +959,7 @@ void OpsManager::ExecuteFileOperation(QueueItem& item) {
         status_.lock_retry_available = false;
         elevation_retry_.reset();
         status_.elevation_retry_available = false;
-        status_.locked_path.clear(); status_.lock_owners.clear();
+        status_.locked_path.clear(); status_.lock_owners.clear(); status_.pending_delete_paths.clear();
         status_.failure_hr = S_OK; status_.failed_path.clear();
     }
     if (!RefreshProducedUndoReferences(item.req)) {
@@ -1021,7 +1028,7 @@ void OpsManager::ExecuteFileOperation(QueueItem& item) {
     }
     if (item.elevated_retry && item.req.type == OpType::Rename && item.req.sources.size() == 1 &&
         pulse::path::IsDriveRootPath(item.req.sources.front())) {
-        OperationElevationAdapter::RunParent(*this, item);
+        RunElevatedDriveLabel(item);
         return;
     }
     if (!PrepareLockRetry(item)) return;
@@ -1818,26 +1825,51 @@ void OpsManager::RegisterShellMenuQuery(uint32_t token, uint32_t request_id) {
     menu_token_by_session_[request_id] = token;
 }
 
-void OpsManager::RegisterShellMenuInvoke(uint32_t request_id) {
+void OpsManager::RegisterShellMenuInvoke(uint32_t request_id, std::wstring action) {
     std::lock_guard lock(menu_mutex_);
-    ctx_invoke_ids_.insert(request_id);
+    ctx_invoke_actions_.emplace(request_id, std::move(action));
 }
 
-bool OpsManager::ConsumeCtxInvokeDone(uint32_t id) {
-    std::lock_guard<std::mutex> lock(menu_mutex_);
-    return ctx_invoke_ids_.erase(id) != 0;
+void OpsManager::FinishShellMenuInvoke(std::wstring_view action, const ShellCompletion& result) {
+    std::wstring detail;
+    const auto hr = static_cast<HRESULT>(result.hr);
+    if (!result.cancelled && FAILED(hr)) {
+        if (!action.empty()) {
+            detail = action;
+            detail += L'\n';
+        }
+        if (!result.error.empty() && result.error != l10n::Get(l10n::StringId::ShellContextInvokeFailed)) {
+            wchar_t code[16]{};
+            swprintf_s(code, L" (0x%08X)", static_cast<unsigned>(hr));
+            detail += result.error;
+            detail += code;
+        } else {
+            const LANGID language = l10n::effective_language() == l10n::Language::EnUS
+                ? MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US) : MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED);
+            detail += format::FileOperationErrorText(hr, language);
+        }
+    }
+    {
+        std::lock_guard lock(menu_mutex_);
+        ctx_invoke_done_.finished = true;
+        if (!detail.empty()) {
+            if (!ctx_invoke_done_.errors.empty()) ctx_invoke_done_.errors += L"\n\n";
+            ctx_invoke_done_.errors += detail;
+        }
+    }
+    if (notify_) notify_();
 }
 
 void OpsManager::OnShellDone(uint32_t id, ShellCompletion result) {
-    if (ConsumeCtxInvokeDone(id)) {
-        ctx_invoke_done_.fetch_add(1, std::memory_order_acq_rel);
-        if (notify_) notify_();
-        return;
-    }
     ShellMenuCallback callback;
     uint32_t token = 0;
     {
-        std::lock_guard lock(menu_mutex_);
+        std::unique_lock lock(menu_mutex_);
+        if (auto invoke = ctx_invoke_actions_.extract(id); invoke) {
+            lock.unlock();
+            FinishShellMenuInvoke(invoke.mapped(), result);
+            return;
+        }
         const auto query = menu_token_by_session_.find(id);
         if (query != menu_token_by_session_.end()) {
             token = query->second;
@@ -1857,8 +1889,9 @@ void OpsManager::OnShellDone(uint32_t id, ShellCompletion result) {
     done_cv_.notify_all();
 }
 
-bool OpsManager::TakeCtxInvokeDone() {
-    return ctx_invoke_done_.exchange(0, std::memory_order_acq_rel) != 0;
+OpsManager::ShellMenuCompletions OpsManager::TakeCtxInvokeDone() {
+    std::lock_guard lock(menu_mutex_);
+    return std::exchange(ctx_invoke_done_, {});
 }
 
 void OpsManager::OnCtxItems(uint32_t client_id, std::vector<ShellMenuItem> items,
@@ -1907,20 +1940,30 @@ void OpsManager::MenuThread() {
             break;
         }
         case MenuJob::Kind::Invoke: {
+            const auto& action = job.text.empty() ? job.verb : job.text;
             uint32_t session = 0;
             {
                 std::lock_guard<std::mutex> lock(menu_mutex_);
                 auto it = menu_session_by_token_.find(job.token);
-                if (it == menu_session_by_token_.end()) break;
-                session = it->second;
-                menu_session_by_token_.erase(it);
-                menu_token_by_session_.erase(session);
+                if (it != menu_session_by_token_.end()) {
+                    session = it->second;
+                    menu_session_by_token_.erase(it);
+                    menu_token_by_session_.erase(session);
+                }
+            }
+            if (!session) {
+                FinishShellMenuInvoke(action, {static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_NOT_FOUND)),
+                    stopping_.load(), l10n::Get(l10n::StringId::ShellContextSessionExpired)});
+                break;
             }
             const uint32_t id = client.InvokeContextMenu(session, job.item_id,
                 job.verb, job.text, [&](uint32_t request_id) {
-                    RegisterShellMenuInvoke(request_id);
+                    RegisterShellMenuInvoke(request_id, action);
                 }, ShellOwner());
-            if (id == 0) { ctx_invoke_done_.fetch_add(1); if (notify_) notify_(); }
+            if (id == 0) {
+                FinishShellMenuInvoke(action, {static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_NOT_READY)),
+                    stopping_.load(), l10n::Get(l10n::StringId::ShellContextWorkerUnavailable)});
+            }
             break;
         }
         case MenuJob::Kind::Close: {
@@ -2092,7 +2135,7 @@ void OpsManager::RunManualRecycleRestore(const OpRequest& req,
         status.failure_hr = cancelled ? S_OK : failure;
         status.failed_path = failed_path;
         status.restore_results = std::move(results);
-        status.lock_retry_available = false; status.locked_path.clear(); status.lock_owners.clear();
+        status.lock_retry_available = false; status.locked_path.clear(); status.lock_owners.clear(); status.pending_delete_paths.clear();
         status.last_error = std::move(failures);
         if (cancelled) {
             status.phase = OpPhase::Cancelled;

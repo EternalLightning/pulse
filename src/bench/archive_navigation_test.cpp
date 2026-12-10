@@ -195,6 +195,75 @@ bool SameIdentity(const WIN32_FILE_ATTRIBUTE_DATA& a, const WIN32_FILE_ATTRIBUTE
         CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) == 0;
 }
 
+int ExtractionConflictUiTest() {
+    using namespace pulse;
+    const auto fixture = stdfs::absolute(stdfs::path(L"bench_data") /
+        (L"archive-conflict-ui-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
+    stdfs::create_directories(fixture / L"source");
+    std::ofstream(fixture / L"source/duplicate.exe") << "archive version";
+    std::ofstream(fixture / L"duplicate.exe") << "existing version";
+    const auto archive = fixture / L"fixture.7z";
+    ops::ArchiveCompressionOptions options;
+    options.format = ops::ArchiveFormat::SevenZip;
+    if (ops::CreateArchive(archive.wstring(), {(fixture / L"source/duplicate.exe").wstring()}, options, false, nullptr)
+        .outcome != ops::ArchiveOutcome::Success) return 1;
+    auto state = std::make_unique<AppState>();
+    state->isolatedTest = true;
+    WNDCLASSW wc{};
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = WindowProc;
+    wc.lpszClassName = L"PulseArchiveConflictFixture";
+    RegisterClassW(&wc);
+    state->hwnd = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP,
+        -30000, -30000, 900, 600, nullptr, nullptr, wc.hInstance, state.get());
+    if (!state->hwnd || !state->worker.Start([](app::WorkResult) {})) return 1;
+    ShowWindow(state->hwnd, SW_SHOWNOACTIVATE);
+    struct ConflictWatch { HWND owner; HWND prompt = nullptr; bool failure = false; } watch{state->hwnd};
+    std::atomic_bool done{false};
+    const auto ui_thread = GetCurrentThreadId();
+    std::thread watchdog([&] {
+        const auto deadline = GetTickCount64() + 15000;
+        while (!done.load()) {
+            EnumThreadWindows(ui_thread, [](HWND window, LPARAM opaque) -> BOOL {
+                auto& watch = *reinterpret_cast<ConflictWatch*>(opaque);
+                if (!IsWindowVisible(window)) return TRUE;
+                wchar_t class_name[128]{}, title[128]{};
+                GetClassNameW(window, class_name, ARRAYSIZE(class_name));
+                const auto owner = GetWindow(window, GW_OWNER);
+                if (std::wstring_view(class_name) == L"PulseFileConflictWindow" &&
+                    GetWindow(owner, GW_OWNER) == watch.owner && !watch.prompt) {
+                    watch.prompt = window;
+                    PostMessageW(window, WM_KEYDOWN, VK_RETURN, 0);
+                } else if (std::wstring_view(class_name) == L"PulseFileOperationWindow" && owner == watch.owner) {
+                    GetWindowTextW(window, title, ARRAYSIZE(title));
+                    if (std::wstring_view(title) == l10n::Get(l10n::StringId::ArchiveExtractFailed)) {
+                        watch.failure = true;
+                        PostMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
+                    }
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&watch));
+            if (GetTickCount64() >= deadline) {
+                std::cerr << "[FAIL] archive conflict UI did not finish\n";
+                TerminateProcess(GetCurrentProcess(), 2);
+            }
+            Sleep(10);
+        }
+    });
+    ExtractArchiveFile(*state, archive.wstring(), ArchiveExtractMode::Here);
+    done.store(true);
+    watchdog.join();
+    state->worker.Stop();
+    DestroyWindow(state->hwnd);
+    std::ifstream input(fixture / L"duplicate.exe", std::ios::binary);
+    const std::string content(std::istreambuf_iterator<char>(input), {});
+    input.close();
+    const bool success = watch.prompt && !watch.failure && content == "archive version";
+    std::cout << (success ? "[PASS] " : "[FAIL] ") << "extract-here shows the conflict prompt and publishes the replacement\n";
+    if (success) stdfs::remove_all(fixture);
+    return success ? 0 : 1;
+}
+
 int LifecycleTests(const std::wstring& external = {}) {
     using namespace pulse;
     int failures = 0;
@@ -284,6 +353,50 @@ int LifecycleTests(const std::wstring& external = {}) {
             removed.view.archive_cancel = removing;
         }
         check(removing->load(), "removing an archive pane cancels its outstanding listing");
+
+        if (external.empty()) {
+            const auto shared_path = (fixture / L"shared.zip").wstring();
+            const auto original = fixture / L"before.txt", addition = fixture / L"after.txt";
+            std::ofstream(original) << "original member";
+            std::ofstream(addition) << "second member";
+            const auto created = ops::CreateArchive(shared_path, {original.wstring()}, {}, false, nullptr);
+            auto other = std::make_unique<AppState>(state.core);
+            other->isolatedTest = true;
+            Probe other_probe;
+            other_probe.state = other.get();
+            other->hwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0,
+                HWND_MESSAGE, nullptr, wc.hInstance, other.get());
+            other->window_tabs.NewTab(fixture.wstring());
+            other->pane = other->window_tabs.Active()->FocusedPane();
+            const bool ready = other->hwnd && SetPropW(other->hwnd, kProbeProperty, &other_probe) &&
+                other->worker.Start([](app::WorkResult) {});
+            check(ready && created.outcome == ops::ArchiveOutcome::Success, "prepare archive shared by two windows");
+            if (ready && created.outcome == ops::ArchiveOutcome::Success) {
+                state.core.windows.Add(state.hwnd, &state);
+                state.core.windows.Add(other->hwnd, other.get());
+                auto& peer_tab = *ActiveTab(*other);
+                StartLoadingPath(state, tab, ArchiveViewPath(shared_path));
+                StartLoadingPath(*other, peer_tab, ArchiveViewPath(shared_path));
+                check(Wait([&] { return !tab.loading && !peer_tab.loading; }) &&
+                    tab.EntryCount() == 1 && peer_tab.EntryCount() == 1, "both windows have the original listing");
+                const auto edited = ops::EditArchive(shared_path, {}, {{addition.wstring(), {}}},
+                    {L"before.txt"}, nullptr, {}, EditableArchiveVersion(tab));
+                check(edited.outcome == ops::ArchiveOutcome::Success, "commit an edit to the shared archive");
+                if (edited.outcome == ops::ArchiveOutcome::Success) {
+                    RefreshEditedArchiveViews(state, edited.path);
+                    const auto updated = [](const app::Tab& view) {
+                        return !view.loading && view.EntryCount() == 1 && view.EntryAt(0).name == L"after.txt";
+                    };
+                    check(Wait([&] { return updated(tab) && updated(peer_tab); }),
+                        "both windows publish the edited archive contents");
+                }
+                state.core.windows.Remove(other->hwnd);
+                state.core.windows.Remove(state.hwnd);
+            }
+            other->worker.Stop();
+            Pump();
+            if (other->hwnd) DestroyWindow(other->hwnd);
+        }
     }
     state.worker.Stop();
     Pump();
@@ -318,6 +431,11 @@ int wmain(int argc, wchar_t** argv) {
     const HRESULT ole = OleInitialize(nullptr);
     if (!check(SUCCEEDED(ole), "initialize fixture UI apartment")) return 1;
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--conflict-only") {
+        const int result = ExtractionConflictUiTest();
+        OleUninitialize();
+        return result;
+    }
     if (lifecycle_only) {
         const int result = LifecycleTests(argc == 3 ? argv[2] : L"");
         OleUninitialize();

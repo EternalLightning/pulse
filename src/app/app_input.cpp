@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "archive_navigation.h"
+#include "../ui/operation_center.h"
 #include "context_menu_settings_drag.h"
 #include "system_ctx_preview_drag.h"
 // app_input.cpp — extracted from app_main.cpp.
@@ -72,26 +73,16 @@ namespace pulse {
 namespace {
 bool internal_file_drag = false;
 
-void ShowPinnedNetworkMenu(AppState& s, const std::wstring& path, POINT point) {
-    if (!EnsureMenu(s)) return;
-    ui::FluentMenuItem open;
-    open.command = 1;
-    open.text = l10n::Get(l10n::StringId::Open);
-    open.glyph = L"\xE8B7";
-    ui::FluentMenuItem remove;
-    remove.command = 2;
-    remove.text = l10n::Get(l10n::StringId::Unpin);
-    remove.glyph = L"\xE77A";
-    const int command = s.menu->TrackPopup(point, {open, remove});
-    if (command == 1) NavigateTo(s, path);
-    else if (command == 2) {
-        const int index = s.places.FindNetwork(path);
-        if (index >= 0) {
-            s.places.networks.erase(s.places.networks.begin() + index);
-            s.places.Save();
-            InvalidateRect(s.hwnd, nullptr, FALSE);
+bool EndDetailsPanelResize(AppState& s) {
+    if (!std::exchange(s.detailsPanelResizing, false)) return false;
+    if (std::exchange(s.terminalPanelResizing, false)) {
+        const auto width = std::exchange(s.core.terminal_panel_resize_width, std::nullopt);
+        if (width && *width != s.appPrefs.terminal_panel_width) {
+            s.appPrefs.terminal_panel_width = *width;
+            if (!s.shot.active && !s.menushot) s.appPrefs.ScheduleSave(GetTickCount64());
         }
     }
+    return true;
 }
 
 void SaveResizedColumns(AppState& s) {
@@ -189,7 +180,7 @@ static void ResetDropTarget(AppState& s) {
 }
 
 void ClearDropFeedback(AppState& s) {
-    ClearHeaderDropHint(s);
+    ClearHeaderDropHint(*s.header_drop_query);
     ResetDropTarget(s);
     s.springRow = -1;
     s.springStart = 0;
@@ -410,7 +401,7 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
                                  static_cast<float>(pt.x), static_cast<float>(pt.y))) {
         // Drag a folder onto a pane title bar (path + nav/view) to open it there.
         const std::wstring folder = virtual_files || app::ShortcutDropRequested(key_state)
-            ? std::wstring() : HeaderDropHint(s, sources);
+            ? std::wstring() : HeaderDropHint(s.header_drop_query, s.worker, s.hwnd, sources);
         if (!folder.empty()) {
             s.dropHeader = true;
             s.dropPaneIndex = hit.pane_index;
@@ -1287,7 +1278,8 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
         if (s->detailsPanelResizing) {
             if ((wParam & MK_LBUTTON) == 0) {
-                s->detailsPanelResizing = false;
+                EndDetailsPanelResize(*s);
+                InvalidateRect(hwnd, nullptr, FALSE);
                 if (GetCapture() == hwnd) ReleaseCapture();
             } else {
                 const float width = (static_cast<float>(s->compositor.Width())
@@ -1295,11 +1287,12 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 // Explorer-style limit: the window decides how far the splitter goes.
                 const float max_width = s->renderer.DetailsMaxWidthDip(
                     static_cast<float>(s->compositor.Width()));
-                if (s->showTerminalPanel) {
-                    s->core.terminal_panel_width = std::clamp(width, ui::kDetailsMinWidthDip,
-                        (std::min)(max_width, ui::kPanelWidthMaxDip));
+                if (s->terminalPanelResizing) {
+                    const int terminal_width = static_cast<int>(std::lround(std::clamp(
+                        width, ui::kDetailsMinWidthDip, (std::min)(max_width, ui::kPanelWidthMaxDip))));
+                    s->core.terminal_panel_resize_width = terminal_width;
                     s->core.windows.ForEach([&](HWND window, AppState& state) {
-                        state.renderer.SetTerminalPanelWidth(s->core.terminal_panel_width);
+                        state.renderer.SetTerminalPanelWidth(static_cast<float>(terminal_width));
                         if (&state != s && state.showTerminalPanel) InvalidateRect(window, nullptr, FALSE);
                     });
                 } else {
@@ -2300,7 +2293,8 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
         if (hit.region == ui::HitTestResult::DetailsResize) {
             s->dragPending = false;
             s->detailsPanelResizing = true;
-            if (s->showTerminalPanel) s->renderer.SnapTerminalPanel();
+            s->terminalPanelResizing = s->showTerminalPanel;
+            if (s->terminalPanelResizing) s->renderer.SnapTerminalPanel();
             SetCapture(hwnd);
             return 0;
         }
@@ -2563,6 +2557,10 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
             ExtractArchiveSelection(*s, false);
         } else if (hit.region == ui::HitTestResult::ExtractAll) {
             ExtractArchiveSelection(*s, true);
+        } else if (hit.region == ui::HitTestResult::ArchiveAdd) {
+            DispatchMenuCommand(*s, app::CmdArchiveAdd);
+        } else if (hit.region == ui::HitTestResult::ArchiveDelete) {
+            DispatchMenuCommand(*s, app::CmdArchiveDelete);
         } else if (hit.region == ui::HitTestResult::EmptyRecycle) {
             EmptyRecycleBin(*s);
         } else if (hit.region == ui::HitTestResult::Properties) {
@@ -3398,7 +3396,7 @@ LRESULT HandleLButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             s->scrollbarHorizontal = false;
             s->scrollbarSidebar = false;
             s->splitterDragging = false;
-            s->detailsPanelResizing = false;
+            EndDetailsPanelResize(*s);
             SaveResizedColumns(*s);
             s->columnResizing = false;
             s->columnResizeIndex = -1;
@@ -3419,7 +3417,7 @@ LRESULT HandleCaptureChanged(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LP
         (void)wParam;
         (void)lParam;
         if (s) {
-            if (std::exchange(s->detailsPanelResizing, false)) InvalidateRect(hwnd, nullptr, FALSE);
+            if (EndDetailsPanelResize(*s)) InvalidateRect(hwnd, nullptr, FALSE);
             CancelSettingsPointer(*s);
             SysCtxPreviewDragCancel(*s);
             PulseMenuPreviewDragCancel(*s);
@@ -3678,8 +3676,8 @@ LRESULT HandleRButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 ShowBreadcrumbMenu(*s, hit.path, sp);
                 return 0;
             }
-            if (s->places.FindNetwork(hit.path) >= 0) {
-                ShowPinnedNetworkMenu(*s, hit.path, sp);
+            if (ShowNetworkSidebarMenu(*s, hit.path, sp,
+                hit.sidebar_section == static_cast<int>(app::SidebarSectionId::Networks))) {
                 s->context_menu.Close();
                 return 0;
             }

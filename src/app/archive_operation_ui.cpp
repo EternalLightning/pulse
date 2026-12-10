@@ -57,7 +57,8 @@ ops::OpStatus ArchiveFailureStatus(const ops::ArchiveOperationResult& result,
 
 bool ShowArchiveProgressWindow(HWND owner, bool dark, COLORREF accent,
     std::atomic_bool& done, std::atomic_bool& cancel,
-    const std::function<ops::OpStatus()>& read_status, bool modal) {
+    const std::function<ops::OpStatus()>& read_status, bool modal,
+    const std::function<void(HWND)>& dispatch_conflict) {
     ui::FileOperationWindow window;
     const bool owner_enabled = modal && IsWindow(owner) && IsWindowEnabled(owner);
     std::unique_ptr<ui::OwnerDimScope> owner_dim;
@@ -117,6 +118,8 @@ bool ShowArchiveProgressWindow(HWND owner, bool dark, COLORREF accent,
     while (!done.load(std::memory_order_acquire)) {
         if (created) refresh();
         if (!IsWindow(owner)) cancel.store(true, std::memory_order_release);
+        if (created && dispatch_conflict && !cancel.load(std::memory_order_acquire))
+            dispatch_conflict(window.IsVisible() ? window.Handle() : nullptr);
         pump_messages();
     }
     if (created && !quitting && !cancel.load(std::memory_order_acquire) && IsWindow(owner)) {

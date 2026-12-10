@@ -10,11 +10,16 @@
 #include "ui_compositor.h"
 #include "content_reveal_animation.h"
 #include "smooth_scroll.h"
-#include "../ops/ops_manager.h"
+#include "../ops/operation_conflict.h"
+#include "../ops/operation_status.h"
 
 #include <deque>
 #include <functional>
 #include <string>
+
+namespace pulse::ops {
+struct DeleteConfirmation;
+}
 
 namespace pulse::ui {
 
@@ -95,6 +100,7 @@ public:
     void Show(bool activate = true);
     void Hide();
     bool IsVisible() const;
+    HWND Handle() const { return hwnd_; }
 
 private:
 #ifdef PULSE_UI_TEST_HOOKS

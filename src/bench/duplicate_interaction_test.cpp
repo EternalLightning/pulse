@@ -122,7 +122,7 @@ int main() {
     SetCursor(previous_cursor);
     click(path_rect);
     check(tab.current_path == root && !IsSettingsTab(&tab), "path click opens its folder in the main pane");
-    check(tab.pending_selected_name == leaf && tab.pending_ensure_selection_visible,
+    check(tab.pending_launched_file.path == root + L"\\" + leaf,
         "path click schedules selection and scrolling after asynchronous loading");
     const auto listing = [&] {
         auto rows = std::make_shared<std::vector<fs::DirEntry>>();

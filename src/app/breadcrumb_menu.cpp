@@ -19,8 +19,11 @@ void ShowBreadcrumbMenu(AppState& s, std::wstring path, POINT screen_pt) {
     const bool drive = path::IsDriveRootPath(path);
     // Keep the clicked path across TrackPopup's nested message loop. Selection
     // commands target file rows and must not be used for breadcrumb ancestors.
-    const int command = s.menu->TrackPopup(screen_pt,
-        app::BuildBreadcrumbMenu(filesystem, drive, fs::IsOpticalDriveRoot(path)));
+    auto items = app::BuildBreadcrumbMenu(filesystem, drive, fs::IsOpticalDriveRoot(path));
+    const app::CopyPathTarget copy_targets[] = {{path, true}};
+    app::ConfigureCopyPathMenu(items, copy_targets);
+    const int command = s.menu->TrackPopup(screen_pt, std::move(items));
+    if (HandleCopyPathMenuCommand(command, copy_targets, s.hwnd)) return;
     const std::wstring shell_path = ClipboardPath(path);
     switch (command) {
     case app::CmdOpenInNewTab:
@@ -28,9 +31,6 @@ void ShowBreadcrumbMenu(AppState& s, std::wstring path, POINT screen_pt) {
         break;
     case app::CmdOpen:
         NavigateTo(s, path, ui::SurfaceMotion::Backward);
-        break;
-    case app::CmdCopyPath:
-        ops::WriteClipboardText(shell_path);
         break;
     case app::CmdCopy:
         if (filesystem && !drive) ops::WriteClipboard({shell_path}, false);

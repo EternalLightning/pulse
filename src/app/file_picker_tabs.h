@@ -9,6 +9,8 @@ namespace pulse::app {
 
 inline constexpr ULONG_PTR kPickerTabsRequest = 0x50554C54; // 'PULT'
 
+// Collect a snapshot on the application UI thread.
+std::vector<ui::PickerPlace> CollectPickerTabs(const AppState& state);
 bool PublishPickerTabs(const AppState& state);
 std::vector<ui::PickerPlace> ReadPickerTabs(HWND source);
 

@@ -5,6 +5,7 @@
 
 #ifdef PULSE_WITH_SELFTEST
 #include "operation_toast_test.h"
+#include "../ui/file_operation_dialog.h"
 #include "app_internal.h"
 #include "../common/localization.h"
 #include <cmath>

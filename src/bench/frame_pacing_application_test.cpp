@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../app/app_internal.h"
+#include "../ui/operation_center.h"
 #include "../app/app_ui_schedule.h"
 #include "../common/user_storage.h"
 #include "../common/windows_compat.h"

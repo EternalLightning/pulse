@@ -32,6 +32,7 @@
 #include <wrl/client.h>
 
 #if defined(PULSE_HAS_LUMATEXT)
+#include "lumatext_mask_target.h"
 #include <lumatext/lumatext.hpp>
 #endif
 
@@ -519,18 +520,18 @@ struct LumaTextRenderer::Impl {
         blit_dc->SetDpi(96.0f, 96.0f);
         blit_dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-        auto renderer_desc = LumaText::Descriptor<lt_d2d_desc>();
-        renderer_desc.render_target = recording_dc.Get();
-        renderer_desc.manage_begin_end_draw = false;
-        if (lt_d2d_renderer_create(context.get(), &renderer_desc, renderer.put()) != LT_OK) {
-            return false;
-        }
-
-        renderer_desc.render_target=target_dc.Get();
-        if(lt_d2d_renderer_create(context.get(),&renderer_desc,layout_renderer.put())!=LT_OK)
+        const auto create_renderer = [&](ID2D1RenderTarget* dc, LumaText::Renderer& destination) {
+            auto mask_target = Microsoft::WRL::Make<LumaTextMaskTarget>(dc);
+            if (!mask_target) return false;
+            auto desc = LumaText::Descriptor<lt_d2d_desc>();
+            desc.render_target = mask_target.Get();
+            desc.manage_begin_end_draw = false;
+            return lt_d2d_renderer_create(context.get(), &desc, destination.put()) == LT_OK;
+        };
+        if (!create_renderer(recording_dc.Get(), renderer)) return false;
+        if (!create_renderer(target_dc.Get(), layout_renderer))
             layout_renderer.reset();
-        renderer_desc.render_target=blit_dc.Get();
-        if(lt_d2d_renderer_create(context.get(),&renderer_desc,edit_renderer.put())!=LT_OK)
+        if (!create_renderer(blit_dc.Get(), edit_renderer))
             edit_renderer.reset();
 
         if (!MakeFace(FontPath(L"msyh.ttc"), yahei_regular) ||

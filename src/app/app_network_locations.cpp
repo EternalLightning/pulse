@@ -10,6 +10,7 @@
 #include "server_address.h"
 #include "../common/localization.h"
 #include "../ui/connect_server_dialog.h"
+#include "../ui/fluent_menu.h"
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -43,6 +44,14 @@ std::vector<app::NetworkLocation> Locations(const AppState& s) {
         pins.push_back({pin.name.empty() ? pin.unc : pin.name, pin.unc, false});
     return app::MergeNetworkLocations(pins, s.network_locations
         ? s.network_locations->items : std::vector<app::NetworkLocation>{});
+}
+const app::NetworkLocation* FindSystemLocation(const AppState& s, const std::wstring& path) {
+    if (!s.network_locations) return nullptr;
+    const auto& items = s.network_locations->items;
+    const auto item = std::find_if(items.begin(), items.end(), [&](const auto& location) {
+        return app::SameNetworkLocation(location.path, path);
+    });
+    return item != items.end() ? &*item : nullptr;
 }
 void RefreshViews(AppState& s) {
     ForEachPane(s, [&](app::Pane& pane) {
@@ -184,14 +193,46 @@ void CancelNetworkLocations(AppState& s) {
     if (s.network_locations) s.network_locations->cancelled = true;
 }
 bool OpenSystemNetworkShortcut(AppState& s, const std::wstring& path) {
-    if (!s.network_locations) return false;
-    for (const auto& item : s.network_locations->items) {
-        if (item.shell_link && app::SameNetworkLocation(item.path, path)) {
-            s.ops.OpenWith(path);
-            return true;
+    const auto* location = FindSystemLocation(s, path);
+    if (!location || !location->shell_link) return false;
+    s.ops.OpenWith(location->path);
+    return true;
+}
+bool ShowNetworkSidebarMenu(AppState& s, const std::wstring& path, POINT point, bool in_network_section) {
+    const bool pinned = s.places.FindNetwork(path) >= 0;
+    if (!pinned && (!in_network_section || !FindSystemLocation(s, path))) return false;
+    if (!EnsureMenu(s)) return true;
+
+    using I = l10n::StringId;
+    constexpr int kOpen = 1, kRemove = 2;
+    ui::FluentMenuItem open;
+    open.command = kOpen;
+    open.text = l10n::Get(I::Open);
+    open.glyph = L"\xE8B7";
+    ui::FluentMenuItem remove;
+    remove.command = kRemove;
+    remove.text = l10n::Get(pinned ? I::Unpin : I::SidebarHideNetworkLocation);
+    if (pinned) remove.glyph = L"\xE77A";
+    const int command = s.menu->TrackPopup(point, {open, remove});
+    if (s.exit_requested || s.core.exiting || !IsWindow(s.hwnd)) return true;
+    if (command == kOpen) {
+        NavigateTo(s, path);
+    } else if (command == kRemove) {
+        if (pinned) {
+            const int index = s.places.FindNetwork(path);
+            if (index < 0) return true;
+            s.places.networks.erase(s.places.networks.begin() + index);
+            s.places.Save();
+        } else {
+            const auto& hidden = s.places.HiddenSidebarNetworks();
+            if (!FindSystemLocation(s, path) || std::any_of(hidden.begin(), hidden.end(),
+                [&](const auto& location) { return app::SameNetworkLocation(location, path); })) return true;
+            s.places.HideSidebarNetwork(app::NetworkLocationKey(path));
         }
+        InvalidateRect(s.hwnd, nullptr, FALSE);
+        s.core.windows.ForEach([](HWND hwnd, AppState&) { InvalidateRect(hwnd, nullptr, FALSE); });
     }
-    return false;
+    return true;
 }
 void ShowConnectServer(AppState& s) {
     if (s.exit_requested || s.core.exiting || !ActiveTab(s)) return;

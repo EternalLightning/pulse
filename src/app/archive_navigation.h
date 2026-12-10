@@ -14,7 +14,12 @@ constexpr UINT WM_ARCHIVE_RESULT = WM_APP + 66;
 bool IsArchiveView(const std::wstring& path);
 std::wstring ArchiveViewPath(const std::wstring& file, const std::wstring& prefix = {});
 void LoadArchiveView(AppState& s, app::Tab& tab, bool refresh = false);
+void RefreshEditedArchiveViews(AppState& s, const std::wstring& file);
 bool OpenArchiveSelection(AppState& s);
+bool CanEditArchive(const app::Tab& tab);
+std::optional<ops::ArchiveFileVersion> EditableArchiveVersion(const app::Tab& tab);
+enum class ArchiveExtractMode { Dialog, Here, OwnFolder };
+void ExtractArchiveFile(AppState& s, std::wstring file, ArchiveExtractMode mode);
 void ExtractArchiveSelection(AppState& s, bool all);
 void UpdateArchiveOpenPassword(app::Tab& tab, const std::wstring& source_view,
     uint64_t source_generation, const std::wstring& file, const std::wstring& password,

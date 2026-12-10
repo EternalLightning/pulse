@@ -56,4 +56,5 @@ DefaultManagerResult ApplyDefaultFileManager(const std::wstring& executable,
 // The same restore operation is used by disabling and the pre-uninstall command.
 DefaultManagerResult RestoreDefaultFileManager(const std::wstring& executable,
     DefaultManagerRegistry registry = {});
+DefaultManagerResult RestoreInteractiveDefaultFileManager(const std::wstring& executable);
 } // namespace pulse::app

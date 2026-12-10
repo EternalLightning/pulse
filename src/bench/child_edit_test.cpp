@@ -4,10 +4,13 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../ui/edit_host.h"
+#include "../ui/file_name_edit_paste.h"
 #include "../ui/ui_compositor.h"
 #include "../ui/typography.h"
 #include "../ui/lumatext_renderer.h"
+#include "../ui/lumatext_mask_target.h"
 #include <cstdio>
+#include <array>
 #include <string>
 #include <commctrl.h>
 #include <cstdint>
@@ -29,6 +32,93 @@ LRESULT CALLBACK ObserveEdit(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR
 void Check(bool ok, const char* message) {
     std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", message);
     if (!ok) ++failures;
+}
+
+void RunFileNamePasteChecks(HWND parent) {
+    using pulse::ui::HandleFileNamePaste;
+    const auto edit = pulse::ui::CreateChildEdit(parent, L"old.txt");
+    Check(edit != nullptr, "create native rename edit without using the desktop clipboard");
+    if (!edit) return;
+    static std::wstring clipboard;
+    const auto read = [](HWND) { return clipboard; };
+    const auto text = [=] {
+        wchar_t value[128]{};
+        GetWindowTextW(edit, value, ARRAYSIZE(value));
+        return std::wstring(value);
+    };
+    SendMessageW(edit, EM_SETSEL, 0, 3);
+    clipboard = L"\r\n第一行\n第二行\r三\u0085四\u2028五\u2029六\v七\f八 ";
+    Check(HandleFileNamePaste(edit, WM_PASTE, 0, read) && text() == L"第一行第二行三四五六七八 .txt",
+        "paste removes line breaks and preserves Unicode, spaces and the unselected extension");
+    Check(SendMessageW(edit, EM_UNDO, 0, 0) && text() == L"old.txt",
+        "filtered paste can be undone as a single edit");
+    SendMessageW(edit, EM_SETSEL, 0, 3);
+    clipboard = L"A\nB";
+    Check(HandleFileNamePaste(edit, WM_CHAR, 0x16, read) && text() == L"AB.txt",
+        "Ctrl+V uses the same filter");
+    SendMessageW(edit, EM_SETSEL, 0, 2);
+    clipboard = L"\r\n\u2028";
+    Check(HandleFileNamePaste(edit, WM_PASTE, 0, read) && text() == L"AB.txt" &&
+        SendMessageW(edit, EM_GETSEL, 0, 0) == MAKELONG(0, 2),
+        "a paste containing only line breaks preserves the selected text");
+    SendMessageW(edit, EM_SETREADONLY, TRUE, 0);
+    clipboard = L"changed";
+    Check(HandleFileNamePaste(edit, WM_PASTE, 0, read) && text() == L"AB.txt",
+        "read-only rename edit ignores paste");
+    SendMessageW(edit, EM_SETREADONLY, FALSE, 0);
+    SendMessageW(edit, EM_SETLIMITTEXT, 7, 0);
+    clipboard = L"abcd\nef";
+    Check(HandleFileNamePaste(edit, WM_PASTE, 0, read) && text() == L"abc.txt",
+        "filtered paste respects the native edit limit");
+    BYTE keyboard[256]{};
+    if (GetKeyboardState(keyboard)) {
+        const BYTE original_shift = keyboard[VK_SHIFT], original_control = keyboard[VK_CONTROL];
+        keyboard[VK_SHIFT] |= 0x80;
+        keyboard[VK_CONTROL] &= 0x7f;
+        SendMessageW(edit, EM_SETSEL, 0, 3);
+        clipboard = L"E\r\nF";
+        Check(SetKeyboardState(keyboard) && HandleFileNamePaste(edit, WM_KEYDOWN, VK_INSERT, read) &&
+            text() == L"EF.txt", "Shift+Insert uses the same filter");
+        keyboard[VK_SHIFT] = original_shift;
+        keyboard[VK_CONTROL] = original_control;
+        SetKeyboardState(keyboard);
+    } else {
+        Check(false, "read the test thread's keyboard state for Shift+Insert");
+    }
+    Check(!HandleFileNamePaste(edit, WM_CHAR, L'X', read), "ordinary typing remains native");
+    DestroyWindow(edit);
+}
+
+void RunGlyphMaskChecks(HWND parent) {
+    using namespace pulse::ui;
+    const std::array<uint8_t, 6> source{12, 34, 56, 78, 90, 123};
+    std::vector<uint8_t> padded(8, 255);
+    UINT32 pitch = 3;
+    Check(AlignLumaTextMaskRows(source.data(), {3, 2}, pitch, padded) == S_OK &&
+          pitch == 4 && padded == std::vector<uint8_t>{12, 34, 56, 0, 78, 90, 123, 0},
+          "A8 upload preserves the glyph and pads every row, including the last");
+    const std::array<uint8_t, 4> aligned{10, 20, 30, 40};
+    Check(AlignLumaTextMaskRows(aligned.data(), {4, 1}, pitch, padded) == S_FALSE &&
+          pitch == 4 && padded.size() == 8,
+          "an already aligned A8 upload keeps its original buffer");
+
+    Compositor compositor;
+    const bool ready = parent && compositor.Init(parent, true);
+    Check(ready && compositor.LumaTextAvailable(), "the pinned SDK initializes through the mask target");
+    if (!ready) return;
+    compositor.RecreateTextFormats(1.0f);
+    auto* dc = compositor.Dc();
+    dc->BeginDraw();
+    const auto dark = D2D1::ColorF(0x202020);
+    const auto light = D2D1::ColorF(0xFFFFFF);
+    const bool text = compositor.DrawLumaText(L"Glyph masks 中文 0123", compositor.TextFormat(),
+        D2D1::RectF(8, 8, 300, 38), light, dark);
+    const bool title = compositor.DrawDialogTitle(L"Glyph layout 字形", D2D1::RectF(8, 50, 300, 80), light);
+    const HRESULT hr = dc->EndDraw();
+    const auto* stats = compositor.GetLumaTextStats();
+    Check(text && title && SUCCEEDED(hr) && stats && stats->freetype_glyphs > 0 &&
+          stats->draw_calls >= 2 && stats->fallback_draws == 0,
+          "the real SDK draws glyph masks through command-list and layout targets on WARP");
 }
 LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
     auto& compositor = *reinterpret_cast<pulse::ui::Compositor*>(data);
@@ -165,6 +255,18 @@ int wmain(int argc, wchar_t** argv) {
         foreground_profile ? WS_OVERLAPPEDWINDOW : WS_POPUP,
         foreground_profile ? 100 : -30000, foreground_profile ? 100 : -30000,
         700, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--file-name-paste") {
+        RunFileNamePasteChecks(parent);
+        if (parent) DestroyWindow(parent);
+        CoUninitialize();
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--glyph-mask-upload") {
+        RunGlyphMaskChecks(parent);
+        if (parent) DestroyWindow(parent);
+        CoUninitialize();
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--visibility") {
         RunEditVisibilityChecks(parent);
         DestroyWindow(parent);

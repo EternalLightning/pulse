@@ -6,7 +6,6 @@
 #include "delete_operation.h"
 #include "operation_elevation_adapter.h"
 #include "produced_undo.h"
-#include "../shell_host/delete_fileop.h"
 #include "../fs/fs_recycle.h"
 #include "../fs/drive_kind.h"
 #include "../ipc/shell_client.h"
@@ -254,6 +253,13 @@ std::vector<DeleteOutcome> OpsManager::DrainDeleteOutcomes() {
     return results;
 }
 
+// Transfer callback flags do not encode IFileOperation's recycle mode.
+// Only actual recycle failures can request a new permanent-delete confirmation.
+bool NeedsPermanentDeleteConfirmation(HRESULT error) noexcept {
+    return error == COPYENGINE_E_RECYCLE_FORCE_NUKE || error == COPYENGINE_E_RECYCLE_SIZE_TOO_BIG ||
+        error == COPYENGINE_E_RECYCLE_PATH_TOO_LONG || error == COPYENGINE_E_RECYCLE_BIN_NOT_FOUND;
+}
+
 bool IsDeleteBackendLost(HRESULT error) noexcept {
     return error == HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE) ||
         error == HRESULT_FROM_WIN32(ERROR_PIPE_NOT_CONNECTED) ||
@@ -359,6 +365,8 @@ void OpsManager::FinishDelete(const QueueItem& item, std::wstring error,
         status.active = false; status.percent = -1;
         status.task_id = item.seq; status.type = item.req.type;
         status.locked_path = locks.path; status.lock_owners = locks.owners;
+        status.lock_retry_available = lock_retry_.has_value();
+        status.pending_delete_paths = locks.pending_delete_paths;
         ++status.completed_ops;
         if (!executed) ++status.deletes_without_mutation;
         status.completed_items = deleted_paths.size() + recycled_paths.size();
@@ -594,6 +602,8 @@ void OpsManager::RunDelete(const QueueItem& item,
     std::vector<std::wstring> actual, recycled, recycle_destinations;
     std::wstring failed_path;
     uint32_t hr = 0;
+    HRESULT deferred_error = S_OK;
+    std::wstring deferred_path, deferred_message;
     bool cancelled = false;
     uint64_t execution_token = prepared.token;
     const auto admitted_paths = IndexSourcePaths(admitted.req.sources);
@@ -628,7 +638,7 @@ void OpsManager::RunDelete(const QueueItem& item,
             for (size_t i = 0; i < group.second.size(); ++i)
                 request.items.push_back({group.second[i], {},
                     expected_identities.empty() ? FileIdentity{} : expected_identities[i], {}});
-            const auto result = OperationElevationAdapter::Recycle(request, ui_hwnd_.load(),
+            const auto result = RecycleWithElevation(request, ui_hwnd_.load(),
                 [&] { return stopping_.load() || delete_cancel_.load() || shell_cancel_requested_.load(); },
                 [&](size_t done, size_t total, const std::wstring& path) {
                     shell_activity_tick_ = GetTickCount64();
@@ -701,9 +711,24 @@ void OpsManager::RunDelete(const QueueItem& item,
             }
             failed_path = std::move(completion.failed_path);
         }
-        if (FAILED(static_cast<HRESULT>(hr)) || cancelled) break;
+        if (cancelled) break;
+        if (FAILED(static_cast<HRESULT>(hr))) {
+            const auto failure = static_cast<HRESULT>(hr);
+            if (!format::IsDeleteItemFailure(failure)) break;
+            if (SUCCEEDED(deferred_error) || (IsLockFailure(failure) && !IsLockFailure(deferred_error))) {
+                deferred_error = failure;
+                deferred_path = failed_path;
+                deferred_message = error;
+            }
+            hr = 0;
+        }
         if (!group.first && !recycle_roots.empty())
             execution_token = delete_service_.ReserveExecutionToken(prepared.token);
+    }
+    if (SUCCEEDED(static_cast<HRESULT>(hr)) && FAILED(deferred_error)) {
+        hr = static_cast<uint32_t>(deferred_error);
+        failed_path = std::move(deferred_path);
+        error = std::move(deferred_message);
     }
     const auto logical = MapDeletedTargets(*accepted, actual);
     std::vector<std::wstring> logical_recycled, logical_destinations;
@@ -725,7 +750,7 @@ void OpsManager::RunDelete(const QueueItem& item,
     const bool backend_lost = IsDeleteBackendLost(static_cast<HRESULT>(hr));
     const bool uncertain = backend_lost || !physical_complete;
     if (!item.req.is_undo && !cancelled && !delete_cancel_.load() && !stopping_.load() &&
-        shell::NeedsPermanentDeleteConfirmation(static_cast<HRESULT>(hr))) {
+        NeedsPermanentDeleteConfirmation(static_cast<HRESULT>(hr))) {
         // The recycle-only host refused fallback before mutation. Admit only
         // the remaining exact roots again, now visibly as permanent in Pulse.
         auto fallback = RemainingDeleteRetry(admitted, *accepted, actual);

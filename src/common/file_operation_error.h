@@ -45,6 +45,24 @@ inline DWORD FileOperationMessageCode(HRESULT error) noexcept {
     }
 }
 
+inline bool IsSharingFailure(HRESULT error) noexcept {
+    const auto code = FileOperationMessageCode(error);
+    return code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION || code == ERROR_USER_MAPPED_FILE;
+}
+
+inline bool IsDeleteItemFailure(HRESULT error) noexcept {
+    switch (FileOperationMessageCode(error)) {
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+    case ERROR_USER_MAPPED_FILE:
+    case ERROR_ACCESS_DENIED:
+    case ERROR_DIR_NOT_EMPTY:
+        return true;
+    default:
+        return false;
+    }
+}
+
 inline std::wstring FileOperationErrorText(HRESULT error, LANGID language = 0) {
     if (SUCCEEDED(error)) return {};
     wchar_t* raw = nullptr;

@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "device_navigation.h"
+#include "../ui/file_operation_dialog.h"
 #include "app_internal.h"
 #include "../common/localization.h"
 #include <algorithm>

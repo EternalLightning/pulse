@@ -7,6 +7,7 @@
 
 #include "../common/localization.h"
 #include "file_identity.h"
+#include "operation_conflict.h"
 #include "file_object_reference.h"
 #include "../common/file_create.h"
 #include "../fs/cloud_state.h"
@@ -26,15 +27,6 @@
 #include <vector>
 
 namespace pulse::ops {
-
-enum class DestinationLinkKind { DirectorySymbolicLink, Junction, FileSymbolicLink, HardLink };
-
-struct DestinationLinkImpact {
-    DestinationLinkKind kind = DestinationLinkKind::HardLink;
-    std::wstring path;
-    std::wstring resolved_path;
-    DWORD link_count = 0;
-};
 
 // Worker-only. A confirmation authorizes a snapshot, not a path string. Directory
 // leases deny both deletion and reparse writes, including the resolved directory.

@@ -22,6 +22,7 @@ struct LockOwner {
 struct LockReport {
     std::wstring path;
     std::vector<LockOwner> owners;
+    std::vector<std::wstring> pending_delete_paths;
 };
 
 using LockCancelled = std::function<bool()>;

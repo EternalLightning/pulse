@@ -53,6 +53,7 @@ MainRenderer::~MainRenderer() {
 void MainRenderer::ResetSurfaceTransitions() {
     details_open_motion_ = {};
     terminal_mode_motion_ = {};
+    archive_toolbar_motion_ = {};
     details_section_motion_ = {};
     details_motion_window_width_ = 0;
     details_exit_commands_.reset();
@@ -374,6 +375,9 @@ void MainRenderer::Render(const WindowViewModel& vm, const D2D1_RECT_F& rect,
     }
     ++settings_switch_frame_;
     settings_switch_now_ = AnimationTimeMs();
+    archive_toolbar_motion_.Tick(vm.archive_view, settings_switch_now_,
+        !vm.settings_open && motion_enabled_ && !IsHighContrast(), BinaryTransition::kDisclosureMs);
+    surface_animating_ |= archive_toolbar_motion_.Pending();
     if (!vm.details_motion_sampled) {
         TickDetailsPanelAnimation(settings_switch_now_, rect.right, motion_enabled_ && !IsHighContrast());
         TickDetailsSections(vm, settings_switch_now_, rect.right, motion_enabled_ && !IsHighContrast());

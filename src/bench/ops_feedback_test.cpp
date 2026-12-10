@@ -3,12 +3,11 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
-#include "../ops/ops_manager.h"
+#include "../ops/delete_operation.h"
 #include "../ops/recycle_undo_validation.h"
 #include "../ipc/shell_client.h"
 #include "../common/localization.h"
 #include "../common/file_operation_error.h"
-#include "../shell_host/delete_fileop.h"
 #include "../shell_host/recycle_fileop.h"
 #include <shlobj.h>
 #include <aclapi.h>
@@ -453,9 +452,9 @@ int wmain(int argc, wchar_t** argv) {
     const auto root = std::filesystem::absolute(std::filesystem::path(L"bench_data") /
         (L"ops-feedback-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
     std::filesystem::create_directories(root);
-    Check(pulse::shell::NeedsPermanentDeleteConfirmation(COPYENGINE_E_RECYCLE_SIZE_TOO_BIG) &&
-        !pulse::shell::NeedsPermanentDeleteConfirmation(E_ACCESSDENIED) &&
-        !pulse::shell::NeedsPermanentDeleteConfirmation(HRESULT_FROM_WIN32(ERROR_NETWORK_ACCESS_DENIED)),
+    Check(pulse::ops::NeedsPermanentDeleteConfirmation(COPYENGINE_E_RECYCLE_SIZE_TOO_BIG) &&
+        !pulse::ops::NeedsPermanentDeleteConfirmation(E_ACCESSDENIED) &&
+        !pulse::ops::NeedsPermanentDeleteConfirmation(HRESULT_FROM_WIN32(ERROR_NETWORK_ACCESS_DENIED)),
         "only exact recycling failures request a new Pulse permanent confirmation");
     const auto source = root / L"locked.txt", target = root / L"renamed.txt";
     OpRequest rename;

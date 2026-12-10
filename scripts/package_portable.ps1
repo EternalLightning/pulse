@@ -24,16 +24,7 @@ foreach ($file in $files) { Copy-Item -LiteralPath (Join-Path $build $file) -Des
 foreach ($file in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $repo $file) -Destination (Join-Path $payload $file)
 }
-$archiveTools = Join-Path $build '7zip'
-foreach ($file in @('7z.exe', '7z.dll', 'License.txt')) {
-    if (-not (Test-Path -LiteralPath (Join-Path $archiveTools $file))) { throw "Missing archive dependency: $file" }
-}
-Copy-Item -LiteralPath $archiveTools -Destination (Join-Path $payload '7zip') -Recurse
-# Take legal material and corresponding source from the repository even if
-# the build directory predates a licensing-only update.
-foreach ($file in @('License.txt', 'README.md', 'LGPL-2.1-or-later.txt', 'GPL-2.0-or-later.txt', '7z2603-src.7z')) {
-    Copy-Item -LiteralPath (Join-Path $repo "third_party/7zip/$file") -Destination (Join-Path $payload '7zip')
-}
+Copy-Item -LiteralPath (Join-Path $repo 'third_party/7zip') -Destination (Join-Path $payload '7zip') -Recurse
 foreach ($license in @('PDFium', 'LumaText')) {
     $source = Join-Path $build "licenses/$license"
     if (-not (Test-Path -LiteralPath $source)) { throw "Missing licenses: $source" }

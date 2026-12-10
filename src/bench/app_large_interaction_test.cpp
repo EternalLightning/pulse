@@ -92,8 +92,8 @@ int main() {
     tab->current_path = app::MakeSearchPath(L"fixture");
     tab->snapshot = rows; tab->snapshot_path = tab->current_path; tab->SelectOnly(1);
     DispatchMenuCommand(s, app::CmdOpenPath);
-    Check(tab->current_path == folder && tab->pending_selected_name == leaf &&
-        tab->pending_ensure_selection_visible, "open location retains intent after navigation clears old state");
+    Check(tab->current_path == folder && tab->pending_launched_file.path == full,
+        "open location retains intent after navigation clears old state");
     // No disk worker starts here; assign an admitted generation for the injected completion.
     tab->pending_generation = 900001;
     app::WorkResult loaded;

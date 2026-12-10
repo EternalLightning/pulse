@@ -5,20 +5,15 @@
 
 #pragma once
 
-#include "ops_manager.h"
+#include "../ipc/file_operation_protocol.h"
+#include <functional>
 
 namespace pulse::ops {
 
-// Volume labels and recycle-only requests use the worker; other consented retries use IFileOperation.
-class OperationElevationAdapter {
-public:
-    static void RunParent(OpsManager& manager, const OpsManager::QueueItem& item);
-    static int RunWorker(int argc, wchar_t** argv);
-    static ipc::ShellOperationResult Recycle(const ipc::ShellOperationRequest& request, HWND owner,
-        const std::function<bool()>& cancelled, const std::function<void(size_t, size_t, const std::wstring&)>& progress);
+ipc::ShellOperationResult RecycleWithElevation(const ipc::ShellOperationRequest& request, HWND owner,
+    const std::function<bool()>& cancelled, const std::function<void(size_t, size_t, const std::wstring&)>& progress);
 #ifdef PULSE_OPERATION_ELEVATION_TESTING
-    static bool CodecChecksForTest();
+bool VolumeLabelCodecChecksForTest();
 #endif
-};
 
 } // namespace pulse::ops

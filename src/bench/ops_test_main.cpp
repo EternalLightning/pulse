@@ -1361,6 +1361,99 @@ int RunTerminalArgumentTests() {
     return g_fail ? 1 : 0;
 }
 
+int RunDeferredBatchRegressions(std::wstring_view mode) {
+    namespace fs = std::filesystem;
+    const auto root = fs::path(SandboxRoot() + L"-deferred-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64()));
+    fs::create_directories(root);
+    if (mode == L"transfer") {
+        g_ops.Start([] {});
+        for (const auto type : {ops::OpType::Copy, ops::OpType::Move}) {
+            const auto parent = root / (type == ops::OpType::Copy ? L"copy" : L"move");
+            fs::create_directories(parent / L"src");
+            fs::create_directories(parent / L"dst");
+            const auto collision = (parent / L"src/collision.txt").wstring();
+            const auto ready = (parent / L"src/ready.txt").wstring();
+            const auto old = (parent / L"dst/collision.txt").wstring();
+            const auto output = (parent / L"dst/ready.txt").wstring();
+            MakeFile(collision, "new", 3); MakeFile(ready, "ready", 5); MakeFile(old, "old", 3);
+            const auto task = g_ops.Submit(SimpleOp(type, {collision.c_str(), ready.c_str()}, (parent / L"dst").c_str()));
+            bool answered = false;
+            const auto deadline = GetTickCount64() + 30000;
+            while (!FinishedTask(task) && GetTickCount64() < deadline) {
+                if (!answered) if (const auto pending = g_ops.PendingConflict(); pending && pending->task_id == task) {
+                    Check(pending->rows.size() == 1 && Exists(output) && FileHash(collision) != FileHash(old) &&
+                        (type != ops::OpType::Move || !Exists(ready)),
+                        L"nonconflicting item commits before the name conflict is shown");
+                    g_ops.ResolveConflict(pending->token, type == ops::OpType::Copy
+                        ? ops::ConflictChoice::Replace : ops::ConflictChoice::Cancel, false);
+                    answered = true;
+                }
+                Sleep(1);
+            }
+            const auto terminal = FinishedTask(task);
+            if (!terminal) AbortOperationFixture(task, L"deferred transfer terminates");
+            Check(answered && Exists(output) && (type == ops::OpType::Copy
+                ? terminal->phase == ops::OpPhase::Completed && FileHash(collision) == FileHash(old)
+                : terminal->phase == ops::OpPhase::Cancelled && FileHash(collision) != FileHash(old)),
+                L"remaining decision preserves earlier completed operations");
+        }
+    } else {
+        const auto folder = root / L"selected";
+        fs::create_directory(folder);
+        ops::OpRequest request;
+        const bool recycle = mode == L"recycle";
+        request.type = recycle ? ops::OpType::RecycleDelete : ops::OpType::RealDelete;
+        for (int i = 0; i < 24; ++i) {
+            auto& file = request.sources.emplace_back((folder / (std::to_wstring(i) + L".txt")).wstring());
+            MakeFile(file, "fixture", 7);
+        }
+        const std::vector<std::wstring> locked{request.sources[1], request.sources[14]};
+        HANDLE first = CreateFileW(locked[0].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        HANDLE second = CreateFileW(locked[1].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        Check(first != INVALID_HANDLE_VALUE && second != INVALID_HANDLE_VALUE, L"hold two fixture files without delete sharing");
+        auto identity = ops::FileObjectReference::Open(request.sources.back());
+        const auto owner = CreateWindowExW(0, L"STATIC", L"Deferred delete fixture", WS_POPUP,
+            -30000, -30000, 200, 100, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        g_ops.SetUiWindow(owner);
+        g_ops.Start([&] {
+            if (const auto pending = g_ops.PendingDeleteConfirmation()) {
+                const bool owned = std::all_of(pending->plan.targets.begin(), pending->plan.targets.end(), [&](const auto& target) {
+                    return target.physical_paths.size() == 1 &&
+                        fs::path(path::StripExtendedPathPrefix(target.physical_paths.front())).parent_path() == folder;
+                });
+                g_ops.ResolveDeleteConfirmation(pending->token, owned && !recycle);
+            }
+        });
+        const auto status = RunOp(request);
+        if (first != INVALID_HANDLE_VALUE) CloseHandle(first);
+        if (second != INVALID_HANDLE_VALUE) CloseHandle(second);
+        const auto remaining = std::count_if(request.sources.begin(), request.sources.end(), [](const auto& file) { return Exists(file); });
+        wprintf(L"[DIAG] phase=%d hr=0x%08lX remaining=%zu retry=%d\n", static_cast<int>(status.phase),
+            static_cast<unsigned long>(status.failure_hr), static_cast<size_t>(remaining), status.lock_retry_available);
+        Check(status.phase == ops::OpPhase::Failed && status.completed_items == 22 && remaining == 2 &&
+            Exists(locked[0]) && Exists(locked[1]), L"one deletion attempt processes every unblocked file");
+        Check(status.lock_retry_available && status.pending_delete_paths == locked,
+            L"one retry contains only the two outstanding files");
+        identity = {};
+        const auto completed_before_retry = g_ops.Status().completed_ops;
+        if (g_ops.RetryLockedOperation(status.task_id, false)) {
+            Check(WaitOpDone(completed_before_retry) && g_ops.Status().phase == ops::OpPhase::Completed &&
+                g_ops.Status().completed_items == 2 && !Exists(locked[0]) && !Exists(locked[1]),
+                L"after releasing locks one retry removes the remaining files");
+        } else Check(false, L"remaining delete request can be retried");
+        if (recycle) for (int round = 0; round < 2 && g_ops.CanUndo(); ++round) {
+            const auto completed = g_ops.Status().completed_ops;
+            if (!g_ops.Undo() || !WaitOpDone(completed)) break;
+        }
+        g_ops.SetUiWindow(nullptr);
+        if (owner) DestroyWindow(owner);
+    }
+    g_ops.Stop();
+    if (root.filename().wstring().starts_with(L"opstest-deferred-") && !fs::is_symlink(root)) fs::remove_all(root);
+    return g_fail ? 1 : 0;
+}
+
 int RunOpsTests(int argc, wchar_t** argv) {
     if (argc > 1 && std::wstring_view(argv[1]).starts_with(L"--file-operation-")) {
         std::fprintf(stderr, "file-operation matrix/performance modes moved to pulse_file_operation_matrix_test\n");
@@ -1369,6 +1462,8 @@ int RunOpsTests(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--replacement-fixture-child") return 0;
     if (argc == 3 && std::wstring_view(argv[1]) == L"--batch-replacement-parent")
         return RunBatchReplacementRegressions(argv[2]);
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--deferred-batch")
+        return RunDeferredBatchRegressions(argv[2]);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--json-parser-only")
         return RunJsonUndoParserRegressions();
     if (argc == 3 && std::wstring_view(argv[1]) == L"--network-fixture") {

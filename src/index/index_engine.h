@@ -16,7 +16,7 @@
 #include "folder_size_index.h"
 #include "folder_size_protocol.h"
 #include "index_config.h"
-#include "index_query.h"
+#include "../model/search_expression.h"
 #include "index_types.h"
 #include "index_delta.h"
 #include "change_tracking.h"

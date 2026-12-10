@@ -4,7 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "filename_pinyin.h"
-#include "index_query.h"
+#include "search_expression.h"
 #include <algorithm>
 #include <array>
 #include <string_view>

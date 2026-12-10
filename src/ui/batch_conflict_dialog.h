@@ -6,7 +6,7 @@
 #pragma once
 #include "../common/localization.h"
 #include "window_helpers.h"
-#include "../ops/ops_manager.h"
+#include "../ops/operation_conflict.h"
 #include <optional>
 #include <vector>
 

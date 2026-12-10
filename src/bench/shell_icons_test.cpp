@@ -32,6 +32,18 @@
 
 namespace pulse::ui {
 struct ShellIconCacheTestAccess {
+    static ComPtr<ID2D1Bitmap> BitmapFromIcon(ShellIconCache& cache, HICON icon) {
+        ComPtr<ID2D1Bitmap> bitmap;
+        ipc::ShellIconPixels pixels;
+        if (!cache.dc_ || !cache.EnsureWic() ||
+                !shell::ConvertShellIconPixels(icon, 4, pixels)) return bitmap;
+        const auto properties = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        cache.dc_->CreateBitmap(D2D1::SizeU(pixels.width, pixels.height), pixels.pixels.data(),
+            pixels.stride, &properties, &bitmap);
+        return bitmap;
+    }
+
     static bool CustomFolders() {
         bool ok = true;
         const auto check = [&](bool passed, const char* label) {
@@ -735,7 +747,7 @@ struct ShellIconCacheTestAccess {
         bool ok = true;
         auto check = [&](UINT canvas, const RECT& art, UINT expected, bool shadow, const char* name) {
             HICON icon = MakeIcon(canvas, art, shadow);
-            auto bitmap = cache.BitmapFromIcon(icon);
+            auto bitmap = BitmapFromIcon(cache, icon);
             if (icon) DestroyIcon(icon);
             const auto size = bitmap.get() ? bitmap->GetPixelSize() : D2D1::SizeU();
             const bool result = size.width == expected && size.height == expected;

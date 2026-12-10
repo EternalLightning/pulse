@@ -16,6 +16,7 @@ struct ArchiveExtractOptions {
     std::wstring password;
     bool create_folder = true;
 };
+std::wstring SuggestedArchiveFolder(const std::wstring& archive_path);
 
 bool ShowArchiveExtractDialog(HWND owner, bool dark, COLORREF accent,
                               const std::wstring& archive_path, bool all,

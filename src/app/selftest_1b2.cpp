@@ -1871,8 +1871,10 @@ void TestMenuModel() {
           items[0].quick_swatches[3].command == CmdRename &&
           !items[0].quick_swatches[0].glyph.empty(),
           L"menu: icon strip carries 剪切/复制/删除/重命名");
-    Check(items.size() > 3 && items[3].shortcut == L"Ctrl+Shift+C",
-          L"menu: 复制路径 carries Ctrl+Shift+C");
+    Check(items.size() > 3 && !items[3].children.empty() &&
+          items[3].children[0].command == CmdCopyFullPath &&
+          items[3].children[0].shortcut == L"Ctrl+Shift+C",
+          L"menu: full path carries Ctrl+Shift+C");
     auto folder_items = BuildItemMenu(false, L"", true);
     Check(folder_items.size() == 10, L"menu: folder item menu adds 在新标签打开");
     Check(folder_items.size() > 4 &&

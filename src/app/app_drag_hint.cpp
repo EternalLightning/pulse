@@ -3,21 +3,23 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
-#include "app_internal.h"
+#include "app_drag_hint.h"
+#include "app_worker.h"
+#include "../ui/drag_drop.h"
 
 namespace pulse {
 
-void ClearHeaderDropHint(AppState& s) {
-    std::lock_guard lock(s.header_drop_query->mutex);
-    ++s.header_drop_query->hint_generation;
-    s.header_drop_query->hint_sources.clear();
-    s.header_drop_query->folder_hint.clear();
-    s.header_drop_query->hint_ready = false;
+void ClearHeaderDropHint(HeaderDropQueryState& state) {
+    std::lock_guard lock(state.mutex);
+    ++state.hint_generation;
+    state.hint_sources.clear();
+    state.folder_hint.clear();
+    state.hint_ready = false;
 }
 
-std::wstring HeaderDropHint(AppState& s, const std::vector<std::wstring>& sources) {
+std::wstring HeaderDropHint(std::shared_ptr<HeaderDropQueryState> state, app::WorkerPool& worker,
+                            HWND hwnd, const std::vector<std::wstring>& sources) {
     if (sources.empty()) return {};
-    const auto state = s.header_drop_query;
     uint64_t generation = 0;
     bool start = false;
     {
@@ -32,8 +34,7 @@ std::wstring HeaderDropHint(AppState& s, const std::vector<std::wstring>& source
     }
     if (start) {
         const std::weak_ptr<HeaderDropQueryState> weak = state;
-        const HWND hwnd = s.hwnd;
-        const bool accepted = s.worker.EnqueueIo([weak, hwnd, generation, sources] {
+        const bool accepted = worker.EnqueueIo([weak, hwnd, generation, sources] {
             const auto cancelled = [weak, generation] {
                 const auto current = weak.lock();
                 if (!current) return true;

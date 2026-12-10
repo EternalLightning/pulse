@@ -15,9 +15,9 @@
 #include "search_history.h"
 #include "saved_search.h"
 #include "network_recent_store.h"
-#include "../ui/panel_metrics.h"
 #include "../ui/render_caches.h"
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace pulse {
@@ -46,7 +46,7 @@ struct AppCore {
     app::SavedSearchStore saved_searches;
     std::shared_ptr<app::NetworkRecentStore> network_recent;
     std::shared_ptr<index::StartupIndexMigration> startup_index_migration;
-    float terminal_panel_width = ui::kTerminalWidthDip;
+    std::optional<int> terminal_panel_resize_width;
     bool shared_preferences_loaded = false;
     bool session_preferences_saves_enabled = false;
     app::LocalWindowPlacement local_window_placement;

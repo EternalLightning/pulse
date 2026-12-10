@@ -91,6 +91,19 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
             i, -1, i == 0 || !vm.settings_storage_pending);
         for (int i = 0; i < 2 + static_cast<int>(vm.settings_transfer_pending); ++i)
             add(l.transfer_action[i], H::SettingsDiagnosticsAction, i + 3, -1, !vm.settings_transfer_busy);
+    } else if (vm.settings_page == 12) {
+        const auto link = [&](D2D1_RECT_F bounds, int index, bool enabled = true) {
+            const float offset = settings_content_surface_.IncomingOffset(L"12").value_or(0.0f);
+            bounds.left += offset;
+            bounds.right += offset;
+            add(bounds, H::SettingsCreateLink, index, -1, enabled);
+        };
+        link(l.link_type, LinkTypeChoice);
+        for (int path = 0; path < 2; ++path) {
+            link(l.link_path[path], LinkTargetPath + path);
+            link(l.link_browse[path], LinkBrowseTarget + path);
+        }
+        link(l.link_action, LinkCreate, vm.settings_link_creation.ready);
     } else if (vm.settings_page == 11) {
         add(l.home_access_add, H::SettingsHomeQuickAccess, HomeAccessAddFolder);
         add(l.home_access_reset, H::SettingsHomeQuickAccess, HomeAccessReset);

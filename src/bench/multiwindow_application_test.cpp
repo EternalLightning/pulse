@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../app/app_internal.h"
+#include "../ui/file_operation_dialog.h"
 #include "../app/app_exit.h"
 #include "../app/settings_transfer_ui.h"
 #include "../app/app_input.h"
@@ -467,6 +468,8 @@ int RunAppLifecycleChecks() {
     AppState state;
     state.isolatedTest = true;
     state.safeMode = true;
+    app::WindowSessionSnapshot preferences;
+    app::LoadSessionPreferences(preferences, &state.core.session_preferences_saves_enabled);
     const HWND hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
         wc.lpszClassName, L"Pulse lifecycle fixture", WS_OVERLAPPEDWINDOW & ~WS_CAPTION,
         -20000, -20000, 1080, 760, nullptr, nullptr, wc.hInstance, &state);
@@ -530,7 +533,6 @@ int RunAppLifecycleChecks() {
     state.sidebarHiddenMask = 1u << static_cast<int>(app::SidebarSectionId::Tags);
     Check(SendMessageW(hwnd, WM_QUERYENDSESSION, 0, ENDSESSION_LOGOFF) == TRUE,
         "logoff query accepts after saving the current preference snapshot");
-    app::WindowSessionSnapshot preferences;
     Check(app::LoadSessionPreferences(preferences) &&
         preferences.sidebar_hidden == static_cast<int>(state.sidebarHiddenMask) &&
         state.core.windows.Count() == 1,
@@ -575,10 +577,11 @@ int RunSessionChecks() {
         "prepare an isolated legacy session with three windows and multiple tabs");
     for (int cycle = 0; cycle < 3; ++cycle) {
         app::WindowSessionSnapshot preferences;
-        Check(app::LoadSessionPreferences(preferences) && preferences.sidebar_hidden == legacy.sidebar_hidden &&
+        AppState state;
+        Check(app::LoadSessionPreferences(preferences, &state.core.session_preferences_saves_enabled) &&
+            preferences.sidebar_hidden == legacy.sidebar_hidden &&
             preferences.quick_access_hidden == legacy.quick_access_hidden,
             "startup ignores saved navigation while retaining hidden sidebar sections and links");
-        AppState state;
         state.isolatedTest = true;
         state.sidebarHiddenMask = static_cast<uint32_t>(preferences.sidebar_hidden);
         state.sidebarCollapsedMask = static_cast<uint32_t>(preferences.sidebar_collapsed);

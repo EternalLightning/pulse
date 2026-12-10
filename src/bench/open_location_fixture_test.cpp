@@ -80,16 +80,16 @@ int main() {
     Check(created != INVALID_HANDLE_VALUE, "isolated target file created");
     if (created != INVALID_HANDLE_VALUE) CloseHandle(created);
 
-    for (bool extended : {false, true}) {
-        std::printf("[DIAG] %s search-hit path\n", extended ? "extended" : "ordinary");
-        const std::wstring selected = extended ? L"\\\\?\\" + file.wstring() : file.wstring();
+    for (const bool extended : {false, true}) {
+        std::printf("[DIAG] %s search-hit path\n", extended ? "extended with mixed case" : "ordinary");
+        const std::wstring selected = extended
+            ? L"\\\\?\\" + (directory / L"Z-TARGET.TXT").wstring() : file.wstring();
         OpenSearchHit(s, selected);
         auto* tab = ActiveTab(s);
         const std::wstring folder = tab->current_path;
         Check(app::SameShellPath(folder, directory.wstring()),
             "CmdOpenPath navigates from search results to the containing folder");
-        Check(tab->pending_selected_names == std::vector<std::wstring>{kTargetName} &&
-            tab->pending_selected_name == kTargetName && tab->pending_ensure_selection_visible,
+        Check(tab->pending_launched_file.path == selected,
             "CmdOpenPath queues the selected file and ensure-visible intent");
 
         // Workers stay stopped. Inject the same production completion boundary
@@ -102,13 +102,13 @@ int main() {
         loaded.snapshot = Listing(directory.wstring());
         ApplyWorkerResult(s, loaded);
         Check(tab->pending_generation == generation && !tab->snapshot &&
-            tab->pending_ensure_selection_visible && !tab->pending_selected_names.empty(),
+            tab->pending_launched_file.path == selected,
             "stale parent listing cannot consume the requested selection");
         loaded.generation = generation;
         ApplyWorkerResult(s, loaded);
         Check(tab->IsSelected(kTargetRow) && tab->selected_index == kTargetRow &&
             tab->SelectedCount() == 1 && !tab->pending_generation &&
-            tab->pending_selected_names.empty() && !tab->pending_ensure_selection_visible,
+            tab->pending_launched_file.path.empty(),
             "matching delayed listing selects only the requested file");
         ui::PaneViewModel pane;
         app::FillPaneViewModel(pane, *s.pane, &s.places);
@@ -132,13 +132,13 @@ int main() {
         loaded.error_code = ERROR_CANCELLED;
         ApplyWorkerResult(s, loaded);
         Check(tab->current_path == app::MakeHomePath() && tab->snapshot == current_snapshot &&
-            tab->banner_message == current_banner && tab->pending_selected_names.empty(),
+            tab->banner_message == current_banner && tab->pending_launched_file.path.empty(),
             "cancelled old listing cannot change the replacement view");
         loaded.error = loaded.cancelled = false;
         loaded.error_code = ERROR_SUCCESS;
         ApplyWorkerResult(s, loaded);
-        Check(tab->current_path == app::MakeHomePath() && tab->pending_selected_names.empty() &&
-            !tab->pending_ensure_selection_visible && !tab->IsSelected(kTargetRow),
+        Check(tab->current_path == app::MakeHomePath() && tab->pending_launched_file.path.empty() &&
+            !tab->IsSelected(kTargetRow),
             "navigation cancels reveal intent and rejects the late parent listing");
     }
 

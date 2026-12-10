@@ -5,10 +5,36 @@
 
 // app_navigation.h — Navigation, watches, search, and virtual places.
 #pragma once
-#include "app_runtime.h"
-#include "../fs/fs_net_cache.h"
+#include "../model/view_mode.h"
+#include "../ui/sort_types.h"
+#include "../ui/surface_motion.h"
+#include <windows.h>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
 
 namespace pulse {
+struct AppState;
+namespace app {
+struct DisplayAliasSearchResult;
+struct Pane;
+struct Tab;
+struct WorkResult;
+enum class LayoutPreset;
+}
+namespace fs { struct DirNotifyEvent; struct UncProbeResult; }
+namespace index {
+struct Query;
+struct SearchResult;
+struct ContentSearchRequest;
+struct ContentSearchUpdate;
+}
+namespace ui {
+enum class GroupMode;
+using model::ViewMode;
+}
+
 std::vector<std::wstring> CollectPanePaths(const AppState& s);
 std::vector<ui::ViewMode> CollectPaneViews(const AppState& s);
 int CollectFocusedPaneIndex(const AppState& s);
@@ -49,6 +75,7 @@ void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path,
 void ResumeTransferredTab(AppState& s, app::Tab& tab);
 void CancelTransferredListing(AppState& s, const app::Tab& tab);
 void ApplyWorkerResult(AppState& s, app::WorkResult& res);
+void ApplyProjectedLaunchedFileSelection(AppState& s, app::Tab& tab);
 void ProcessPendingResults(AppState& s);
 void CaptureListingSelection(app::Tab& tab);
 bool PathHasPendingRefresh(AppState& s, const std::wstring& path);

@@ -5,10 +5,11 @@
 
 #pragma once
 
-#include "ops_manager.h"
+#include "operation_status.h"
 #include "../common/display_path.h"
 #include "../common/file_operation_error.h"
 #include "../common/progress_percent.h"
+#include <algorithm>
 
 namespace pulse::ops {
 

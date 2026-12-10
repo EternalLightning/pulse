@@ -29,6 +29,8 @@
 #include "../common/path_utils.h"
 #include "../common/diagnostics_exporter.h"
 #include "snapshot_patch.h"
+#include "shell_selection.h"
+#include <utility>
 #include "entry_order_hold.h"
 #include "session.h"
 #include "../fs/fs_net_cache.h"
@@ -135,6 +137,7 @@ static std::wstring ShellViewTitle(const std::wstring& path) {
 static void FailListing(AppState& s, app::Tab& tab, DWORD error) {
     tab.loading = false;
     tab.pending_generation = 0;
+    tab.pending_launched_file = {};
     s.explicit_entry_refreshes.erase(&tab);
     SetPathFailure(tab, error);
 }
@@ -1036,6 +1039,47 @@ static void RefreshFlatListing(AppState& s, app::Tab& tab, bool force = false) {
         tab.sort_column, tab.sort_direction, app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode), {}, tab.network_identity));
 }
 
+static void RefreshLaunchedFileListing(AppState& s, app::Tab& tab) {
+    if (tab.FlatView()) RefreshFlatListing(s, tab);
+    else RefreshPath(s, tab.current_path);
+}
+
+static bool ApplyLaunchedFileSelection(AppState& s, app::Tab& tab, const std::wstring& path) {
+    std::vector<int> rows;
+    if (!app::ApplyShellSelection(tab, s.places, {path},
+            SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE, rows)) return false;
+    if (&tab == ActiveTab(s)) {
+        EnsureRowVisible(s, tab, rows.front());
+        CancelScrollAnimation(s);
+        s.scrollTargetY = tab.scroll_y;
+    }
+    return true;
+}
+
+void SelectLaunchedFile(AppState& s, const ResolvedOpenTarget& target, app::Tab* tab) {
+    if (!tab) tab = ActiveTab(s);
+    if (!tab || target.file_path.empty() || !app::SameShellPath(tab->current_path, target.folder)) return;
+    tab->pending_launched_file = {};
+    if (ApplyLaunchedFileSelection(s, *tab, target.file_path)) return;
+    const bool published = tab->snapshot && app::SameShellPath(tab->snapshot_path, tab->current_path);
+    if (published && !tab->pending_generation && tab->WaitingForFileGroupProjection() &&
+            app::FindShellSelectionRow(*tab, target.file_path) >= 0) {
+        tab->pending_launched_file = {target.file_path, false, true};
+        return;
+    }
+    if (!tab->filter_text.empty()) return;
+    // A refresh already in progress may have enumerated before the file appeared.
+    tab->pending_launched_file = {target.file_path, published && tab->pending_generation != 0};
+    if (published && tab->pending_generation == 0) RefreshLaunchedFileListing(s, *tab);
+}
+
+void ApplyProjectedLaunchedFileSelection(AppState& s, app::Tab& tab) {
+    if (!tab.pending_launched_file.waiting_for_projection || tab.loading ||
+            tab.pending_generation || tab.WaitingForFileGroupProjection()) return;
+    auto request = std::exchange(tab.pending_launched_file, {});
+    ApplyLaunchedFileSelection(s, tab, request.path);
+}
+
 void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, PathLoadReason reason) {
     const auto retained_snapshot = reason == PathLoadReason::SearchInput ? tab.snapshot : nullptr;
     const auto retained_content = reason == PathLoadReason::SearchInput ? tab.content_results : nullptr;
@@ -1099,6 +1143,7 @@ void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, Path
     tab.pending_selected_name.clear();
     tab.pending_selected_names.clear();
     tab.pending_ensure_selection_visible = false;
+    tab.pending_launched_file = {};
     tab.pending_generation = 0;
     tab.applied_generation = 0;
     const auto history_viewport = tab.pending_history_viewport;
@@ -1419,6 +1464,7 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
     }
     if (!res.flat && !res.projection_only && !fs::IsVirtualPath(res.path)) s.gitRoots[res.path] = res.git_root;
     bool any = false;
+    app::Tab* retry_launch = nullptr;
     ForEachPane(s, [&](app::Pane& pane) {
         app::Tab* tab = pane.ActiveTab();
         if (!tab || tab->FlatView() != res.flat || tab->current_path != res.path ||
@@ -1528,10 +1574,27 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
                 s.scrollTargetY = tab->scroll_y;
                 s.scrollAnimating = false;
             }
+            auto& pending_launch = tab->pending_launched_file;
+            if (!pending_launch.path.empty()) {
+                if (startedRename || ApplyLaunchedFileSelection(s, *tab, pending_launch.path)) {
+                    pending_launch = {};
+                } else if (tab->WaitingForFileGroupProjection() &&
+                        app::FindShellSelectionRow(*tab, pending_launch.path) >= 0) {
+                    pending_launch.waiting_for_projection = true;
+                } else if (!tab->filter_text.empty() ||
+                        (!again && !res.projection_only && !pending_launch.retry_missing)) {
+                    pending_launch = {};
+                } else if (!again) {
+                    pending_launch.waiting_for_projection = false;
+                    pending_launch.retry_missing = false;
+                    retry_launch = tab;
+                }
+            }
             RevealPendingCreatedItem(s, *tab);
             if (res.flat && tab->flat_refresh_pending) RefreshFlatListing(s, *tab);
     });
     if (again) RefreshPath(s, res.path);
+    else if (retry_launch) RefreshLaunchedFileListing(s, *retry_launch);
     if (!any) return;
     if (!res.projection_only && fs::IsRecycleViewPath(res.path)) {
         s.recycle_listing_generation = res.generation;
@@ -1740,6 +1803,7 @@ void ToggleFlatView(AppState& s) {
         tab->pending_selected_names.clear();
         tab->pending_selected_name.clear();
         tab->pending_ensure_selection_visible = false;
+        tab->pending_launched_file = {};
         tab->pending_created_name.clear();
         tab->pending_created_names.clear();
         tab->scroll_x = 0.0f;
@@ -2517,7 +2581,7 @@ bool ActivateExistingFolderTab(AppState& s, const std::wstring& path) {
             if (!tab || tab->current_path.empty()) continue;
             const std::wstring tab_path = fs::NormalizePath(tab->current_path);
             if (_wcsicmp(tab_path.c_str(), normalized.c_str()) != 0) continue;
-            SwitchTab(s, i);
+            if (i != s.window_tabs.active) SwitchTab(s, i);
             FocusPane(s, pane.get());
             RecordRecentOpen(s, normalized, app::PlaceItemKind::Folder);
             return true;

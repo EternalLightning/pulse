@@ -35,7 +35,7 @@
 #include "../ipc/file_identity_protocol.h"
 #include "../common/crash_reporter.h"
 #ifdef PULSE_OPERATION_ELEVATION_HOST
-#include "../ops/operation_elevation_adapter.h"
+#include "operation_elevation_worker.h"
 #endif
 #include <windows.h>
 #include <shellapi.h>
@@ -748,8 +748,10 @@ void CtxInvoke(const CtxSessionData& d, IContextMenu* menu, UINT id_first,
     info.lpDirectoryW = dir.empty() ? nullptr : dir.c_str();
     info.nShow = SW_SHOWNORMAL;
     const HRESULT hr = menu->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&info));
-    SendDone(invoke_req_id, hr, false,
-             FAILED(hr) ? l10n::Get(l10n::StringId::ShellContextInvokeFailed).c_str() : L"");
+    const bool cancelled = hr == E_ABORT || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ||
+        hr == COPYENGINE_E_USER_CANCELLED;
+    SendDone(invoke_req_id, hr, cancelled,
+             FAILED(hr) && !cancelled ? l10n::Get(l10n::StringId::ShellContextInvokeFailed).c_str() : L"");
 }
 
 bool SessionCloseRequested(uint32_t sid) {
@@ -1328,7 +1330,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     pulse::l10n::Initialize(nullptr, locale);
 #ifdef PULSE_OPERATION_ELEVATION_HOST
     if (__argc > 1 && wcscmp(__wargv[1], L"--file-operation-worker") == 0)
-        return pulse::ops::OperationElevationAdapter::RunWorker(__argc, __wargv);
+        return pulse::shell::RunFileOperationElevationWorker(__argc, __wargv);
 #endif
     if (__argc == 4 && wcscmp(__wargv[1], L"--query-worker") == 0) {
         const DWORD parent = static_cast<DWORD>(_wcstoui64(__wargv[2], nullptr, 10));

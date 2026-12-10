@@ -17,6 +17,7 @@
 #include "command_catalog.h"
 #include "../index/index_types.h"
 #include <optional>
+#include <span>
 #include <string>
 
 namespace pulse::app {
@@ -144,6 +145,23 @@ enum MenuCmd : int {
     CmdCollapseFileGroups = 5804,
     CmdFlatView = 5805,
     CmdEjectDrive = 5806,
+    CmdArchiveAdd = 5810,
+    CmdArchiveDelete,
+    CmdArchiveOpen,
+    CmdArchiveExtract,
+    CmdArchiveExtractHere,
+    CmdArchiveExtractFolder,
+    CmdArchiveTest,
+    CmdArchiveCreateZip,
+    CmdArchiveCreate7z,
+    CmdArchiveAdvanced,
+    CmdArchiveSha256,
+    CmdArchiveCrc32,
+    CmdCopyFullPath = 5822,
+    CmdCopyContainingFolder,
+    CmdCopyFileName,
+    CmdCopyFileStem,
+    CmdCopyFileExtension,
     // Explorer integration (优化.md §7): registry static verbs bound to the
     // current selection (+index into the StaticVerb list) and pulse_shell
     // IContextMenu session items (+host menu id, up to 0x7FFF).
@@ -164,6 +182,15 @@ struct ShellMenuEntry {
     std::wstring clsid;     // handler CLSID when known ("{guid}")
     std::wstring handler;   // handler display name for the settings catalog
 };
+
+struct CopyPathTarget {
+    std::wstring path;
+    bool directory = false;
+};
+
+void ConfigureCopyPathMenu(std::vector<ui::FluentMenuItem>& items,
+                           std::span<const CopyPathTarget> targets);
+std::wstring CopyPathMenuText(int command, std::span<const CopyPathTarget> targets);
 
 // Context menu for a selected entry: common actions, navigation, file
 // operations, tools, organization, properties. The controller collects Explorer rows

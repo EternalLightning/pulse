@@ -72,8 +72,8 @@ struct ShellCompletionTestProbe {
     static void RegisterQuery(OpsManager& manager, uint32_t token, uint32_t id) {
         manager.RegisterShellMenuQuery(token, id);
     }
-    static void RegisterInvoke(OpsManager& manager, uint32_t id) {
-        manager.RegisterShellMenuInvoke(id);
+    static void RegisterInvoke(OpsManager& manager, uint32_t id, std::wstring action = {}) {
+        manager.RegisterShellMenuInvoke(id, std::move(action));
     }
     static void PrepareWait(OpsManager& manager, uint32_t id) {
         manager.current_req_id_.store(id);
@@ -154,16 +154,19 @@ inline int RunShellCompletionRegressions() {
         first.SetShellMenuCallback([&](uint32_t token, auto items, bool partial, auto slow) {
             if (token == 91 && items.empty() && !partial && slow.empty()) ++menu_callbacks;
         });
-        Probe::RegisterInvoke(first, 502);
+        Probe::RegisterInvoke(first, 502, L"Extract here");
         Probe::RegisterQuery(first, 91, 503);
         Probe::DispatchDone(retired_owner, 501);
         Probe::DispatchDone(retired_owner, 502);
         Probe::DispatchDone(retired_owner, 503);
         Completion actual;
+        const auto menu = first.TakeCtxInvokeDone();
         check(Probe::Owner(first) == retired_owner && Probe::Pending(first) == 1 &&
-              first.TakeCtxInvokeDone() && menu_callbacks == 1 && !Probe::Registered(first, 91, 503) &&
+              menu.finished && menu.errors.find(L"Extract here") != std::wstring::npos &&
+              menu.errors.find(L"owner completion (0x80070005)") != std::wstring::npos &&
+              menu_callbacks == 1 && !Probe::Registered(first, 91, 503) &&
               Probe::Wait(first, 501, actual) && actual.hr == static_cast<uint32_t>(E_ACCESSDENIED),
-              "file and menu callbacks survive mailbox retirement and retain completion routing");
+              "menu failure reports the selected action, helper detail and HRESULT without consuming file evidence");
         first.Stop();
         Probe::DispatchDone(retired_owner, 504);
         Probe::DispatchDone(survivor_owner, 505);
@@ -204,8 +207,10 @@ inline int RunShellCompletionRegressions() {
         Probe::Done(manager, 301, file);
         Probe::RegisterInvoke(manager, 302);
         Probe::Done(manager, 302, evidence(L"menu-invoke", static_cast<uint32_t>(S_OK), false));
-        check(manager.TakeCtxInvokeDone() && !manager.TakeCtxInvokeDone() && Probe::Pending(manager) == 1,
-              "menu invoke completion stays out of file operation results");
+        const auto success = manager.TakeCtxInvokeDone();
+        check(success.finished && success.errors.empty() && !manager.TakeCtxInvokeDone().finished &&
+              Probe::Pending(manager) == 1,
+              "successful menu invoke requests one refresh with no error and leaves file results alone");
         size_t callbacks = 0;
         manager.SetShellMenuCallback([&](uint32_t token, auto items, bool partial, auto slow) {
             if (token == 77 && items.empty() && !partial && slow.empty()) ++callbacks;
@@ -216,6 +221,26 @@ inline int RunShellCompletionRegressions() {
         check(callbacks == 1 && Probe::Pending(manager) == 1 && !Probe::Registered(manager, 77, 303) &&
               Probe::Wait(manager, 301, actual) && same(actual, file),
               "menu query failure releases its session without overwriting file evidence");
+    }
+    {
+        OpsManager manager;
+        const auto cancelled = static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+        Probe::RegisterInvoke(manager, 601, L"Cancelled action");
+        Probe::Done(manager, 601, {cancelled, true, {}});
+        const auto cancelled_invoke = manager.TakeCtxInvokeDone();
+        check(cancelled_invoke.finished && cancelled_invoke.errors.empty(),
+              "provider cancellation requests refresh without an error");
+        Probe::RegisterInvoke(manager, 602, L"Interrupted action");
+        Probe::RegisterInvoke(manager, 603, L"Other failed action");
+        Probe::Done(manager, 602, {cancelled, false, L"Worker unavailable"});
+        Probe::Done(manager, 603, {static_cast<uint32_t>(E_FAIL), false, {}});
+        const auto failed_invokes = manager.TakeCtxInvokeDone();
+        check(failed_invokes.finished &&
+              failed_invokes.errors.find(L"Interrupted action\nWorker unavailable (0x800704C7)") != std::wstring::npos &&
+              failed_invokes.errors.find(L"Other failed action") != std::wstring::npos &&
+              failed_invokes.errors.find(L"0x80004005") != std::wstring::npos &&
+              manager.TakeCtxInvokeDone().errors.empty() && Probe::Pending(manager) == 0,
+              "one refresh retains every pending failure, including an interrupted worker without explicit cancellation");
     }
     {
         OpsManager manager;

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "app_internal.h"
+#include "../ui/file_operation_dialog.h"
+#include "link_creation_tool.h"
 #include "settings_input.h"
 #include "settings_value_dialog.h"
 #include "system_ctx_model.h"
@@ -61,11 +63,16 @@ void ScrollToFocus(AppState& state) {
     const auto& bounds = state.settings_input.focus.control_bounds;
     if (state.settings_input.focus.region != H::SettingsNav) {
         const float margin = 4 * state.scale;
-        float offset = state.settings.scroll();
+        const float current = state.settings.scroll();
+        float offset = current;
         if (bounds.top < content.top + margin) offset += bounds.top - content.top - margin;
         else if (bounds.bottom > content.bottom - margin)
             offset += (std::min)(bounds.bottom - content.bottom + margin, bounds.top - content.top - margin);
-        state.settings.SetScroll(offset, state.renderer.SettingsMaxScroll(vm, rect.right, rect.bottom));
+        const float maximum = state.renderer.SettingsMaxScroll(vm, rect.right, rect.bottom);
+        if (vm.settings_page == 12) {
+            if (const float delta = std::clamp(offset, 0.0f, maximum) - current; delta != 0.0f)
+                StartSmoothScroll(state, delta);
+        } else state.settings.SetScroll(offset, maximum);
     }
     for (const auto& target : state.renderer.SettingsControls(BuildVm(state, false), rect)) {
         if (SameTarget(target, state.settings_input.focus)) {
@@ -380,6 +387,20 @@ bool HandleSettingsKey(AppState& state, WPARAM key, LPARAM flags) {
     const auto found = std::find_if(targets.begin(), targets.end(), [&](const H& item) {
         return SameTarget(item, input.focus);
     });
+    if (input.page == 12 && (key == VK_PRIOR || key == VK_NEXT || key == VK_HOME || key == VK_END)) {
+        const auto vm = BuildVm(state, false);
+        const auto rect = WindowBounds(state);
+        const auto content = state.renderer.SettingsContentBounds(vm, rect);
+        const float maximum = state.renderer.SettingsMaxScroll(vm, rect.right, rect.bottom);
+        const float offset = state.settings.scroll();
+        const float page = content.bottom - content.top;
+        const float target = key == VK_HOME ? 0.0f : key == VK_END ? maximum :
+            std::clamp(offset + (key == VK_PRIOR ? -page : page), 0.0f, maximum);
+        CancelScrollAnimation(state);
+        StartSmoothScroll(state, target - offset);
+        InvalidateRect(state.hwnd, nullptr, FALSE);
+        return true;
+    }
     if (key == VK_TAB || (input.keyboard && (key == VK_UP || key == VK_DOWN ||
         key == VK_LEFT || key == VK_RIGHT))) {
         CancelSettingsPointer(state);
@@ -390,6 +411,7 @@ bool HandleSettingsKey(AppState& state, WPARAM key, LPARAM flags) {
         input.keyboard = true;
         SetFocus(state.hwnd);
         ScrollToFocus(state);
+        FocusLinkCreationPath(state, input.focus);
         return true;
     }
     if (input.keyboard && (key == VK_SPACE || key == VK_RETURN)) {

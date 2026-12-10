@@ -4,7 +4,9 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "app_exit.h"
-#include "app_internal.h"
+#include "app_navigation.h"
+#include "app_state.h"
+#include "content_results_ui.h"
 #include "exit_confirmation.h"
 #include "../common/localization.h"
 #include "../ui/file_operation_dialog.h"

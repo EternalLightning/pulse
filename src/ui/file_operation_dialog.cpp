@@ -6,6 +6,7 @@
 #include "../common/windows_compat.h"
 #include "file_operation_dialog.h"
 #include "dialog_keyboard.h"
+#include "../ops/delete_service.h"
 #include "../ops/operation_presentation.h"
 #include "../common/localization.h"
 #include "../common/display_path.h"
@@ -2168,10 +2169,10 @@ bool ShowRenameLockedDialog(HWND owner, const ops::OpStatus& status, bool dark,
 LockedItemChoice ShowLockedItemDialog(HWND owner, const ops::OpStatus& status,
     const LockedItemDialogText& text, bool dark, D2D1_COLOR_F accent,
     std::function<bool()> still_valid) {
-    const bool plain_transfer_retry = status.lock_retry_available && !status.active &&
+    const bool offers_plain_retry = status.lock_retry_available && !status.active &&
         status.phase == ops::OpPhase::Failed && status.task_id && still_valid &&
-        (status.type == ops::OpType::Copy || status.type == ops::OpType::Move);
-    if ((status.lock_owners.empty() && !plain_transfer_retry) || (still_valid && !still_valid()))
+        (status.type == ops::OpType::Copy || status.type == ops::OpType::Move || ops::IsDeleteOperation(status.type));
+    if ((status.lock_owners.empty() && !offers_plain_retry) || (still_valid && !still_valid()))
         return LockedItemChoice::Cancel;
     const bool can_end = !status.lock_owners.empty() &&
         std::all_of(status.lock_owners.begin(), status.lock_owners.end(),
@@ -2180,8 +2181,14 @@ LockedItemChoice ShowLockedItemDialog(HWND owner, const ops::OpStatus& status,
     const auto name = status.locked_path.substr(separator == std::wstring::npos ? 0 : separator + 1);
     ConfirmDialogSpec spec;
     spec.title = text.title;
+    const bool batch_delete = !status.pending_delete_paths.empty();
     spec.message = status.lock_owners.empty()
         ? l10n::Get(l10n::StringId::LockedItemGenericMessage) : text.message;
+    if (batch_delete) {
+        spec.message = l10n::Pick(L"这些项目暂时无法删除。处理后可以重试。",
+            L"These items could not be deleted. Resolve the issue and retry them.");
+        for (const auto& file : status.pending_delete_paths) spec.rows.push_back({SummarizeDeletePath(file), true});
+    }
     const auto marker = spec.message.find(L"{name}");
     if (marker != std::wstring::npos) spec.message.replace(marker, 6, name);
     for (const auto& process : status.lock_owners) {
@@ -2189,10 +2196,10 @@ LockedItemChoice ShowLockedItemDialog(HWND owner, const ops::OpStatus& status,
         if (!process.image_path.empty()) description += L"\n" + path::FriendlyPathText(process.image_path);
         spec.rows.push_back({std::move(description), false});
     }
-    if (status.lock_owners.empty()) {
+    if (status.lock_owners.empty() && !batch_delete) {
         const auto& file = status.failed_path.empty() ? status.locked_path : status.failed_path;
         if (!file.empty()) spec.rows.push_back({path::FriendlyPathText(file), true});
-    } else spec.note = can_end ? text.end_hint : text.close_hint;
+    } else if (!status.lock_owners.empty()) spec.note = can_end ? text.end_hint : text.close_hint;
     spec.confirm_text = can_end ? text.end_retry : text.retry;
     spec.cancel_text = text.cancel;
     spec.cancel_is_default = true;

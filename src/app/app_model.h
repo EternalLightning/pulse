@@ -6,9 +6,16 @@
 // app_model.h — Split tree, Pane, Tab, staging tray models.
 #pragma once
 #include "../fs/fs_enum.h"
+#include "../fs/git_status.h"
 #include "../fs/fs_recycle.h"
 #include "../fs/fs_snapshot.h"
-#include "../ui/ui_renderer.h"
+#include "../model/details_columns.h"
+#include "../model/display_aliases.h"
+#include "../ui/binary_transition.h"
+#include "../ui/row_tag_dots.h"
+#include "../ui/sort_types.h"
+#include "../ui/surface_motion.h"
+#include "../ui/view_layout.h"
 #include "places.h"
 #include "column_view_model.h"
 #include "entry_order_hold.h"
@@ -32,6 +39,13 @@
 #include <unordered_set>
 
 namespace pulse { struct ContentSizeSummary; struct ContentSelectionRestore; }
+namespace pulse::ui {
+struct PaneViewModel;
+struct RowPresentationCache;
+struct SidebarGroup;
+class TerminalSurface;
+struct WindowViewModel;
+}
 namespace pulse::app {
 
 // When navigating from a descendant to one of its ancestors, returns the
@@ -144,6 +158,11 @@ struct Tab {
     std::wstring pending_selected_name;
     std::vector<std::wstring> pending_selected_names;
     bool pending_ensure_selection_visible = false;
+    struct PendingLaunchedFile {
+        std::wstring path;
+        bool retry_missing = false;
+        bool waiting_for_projection = false;
+    } pending_launched_file;
     std::wstring pending_created_name;
     std::vector<std::wstring> pending_created_names;
     std::vector<EntryRenameHint> held_renames;
@@ -225,11 +244,12 @@ struct Tab {
     mutable std::shared_ptr<const PaneProjection> view_projection;
     mutable std::shared_ptr<PaneProjection> pending_view_projection;
     std::optional<std::pair<uint64_t, float>> projection_reveal_selection;
-    mutable std::shared_ptr<const ui::PaneViewModel::TagDots> view_tag_dots;
+    mutable std::shared_ptr<const ui::RowTagDots> view_tag_dots;
     mutable std::shared_ptr<ui::RowPresentationCache> view_row_cache;
 
     void ClearSelection();
     void PruneFileGroupSelection();
+    bool WaitingForFileGroupProjection() const;
     bool EntryVisible(int index) const;
     // A hidden entry needs "show hidden"; an entry that is hidden *and* system is
     // also a protected operating system file and needs its own option, the way

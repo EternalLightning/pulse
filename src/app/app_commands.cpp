@@ -4,7 +4,9 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "app_ui_schedule.h"
+#include "../ui/text_diff_window.h"
 #include "archive_navigation.h"
+#include "archive_commands.h"
 #include "shell_registry_watch_context.h"
 // app_commands.cpp — extracted from app_main.cpp.
 #include "quick_access.h"
@@ -236,6 +238,12 @@ void CopySelectedPath(AppState& s) {
         text += ClipboardPath(paths[i]);
     }
     ops::WriteClipboardText(text);
+}
+
+bool HandleCopyPathMenuCommand(int command, std::span<const app::CopyPathTarget> targets, HWND owner) {
+    if (command < app::CmdCopyFullPath || command > app::CmdCopyFileExtension) return false;
+    ops::WriteClipboardText(app::CopyPathMenuText(command, targets), owner);
+    return true;
 }
 
 void CreateNewItem(AppState& s, bool folder, bool arbitrary_file) {
@@ -756,6 +764,18 @@ void DispatchMenuCommand(AppState& s, int cmd) {
         break;
     case app::CmdExtract: ExtractArchiveSelection(s, false); return;
     case app::CmdExtractAll: ExtractArchiveSelection(s, true); return;
+    case app::CmdArchiveAdd:
+    case app::CmdArchiveDelete:
+    case app::CmdArchiveOpen:
+    case app::CmdArchiveExtract:
+    case app::CmdArchiveExtractHere:
+    case app::CmdArchiveExtractFolder:
+    case app::CmdArchiveTest:
+    case app::CmdArchiveCreateZip:
+    case app::CmdArchiveCreate7z:
+    case app::CmdArchiveAdvanced:
+    case app::CmdArchiveSha256:
+    case app::CmdArchiveCrc32: RunArchiveCommand(s, cmd); return;
     case app::CmdRefresh:
         if (const auto* tab = ActiveTab(s)) {
             s.store.MarkDirty(tab->current_path);
@@ -1101,6 +1121,7 @@ std::vector<ui::FluentMenuItem> BuildFinderItemMenu(
     app::AppendEjectDriveCommand(items, paths.size() == 1 && fs::IsOpticalDriveRoot(paths.front()));
     if (tab) AppendCloudCommands(s, *tab, items);
     app::OrganizeItemMenu(items);
+    if (tab) AppendArchiveFileCommands(items, *tab, paths);
     return items;
 }
 
@@ -1368,8 +1389,25 @@ void ShowItemContextMenu(AppState& s, POINT screen_pt) {
     if(DeferContentSelection(s,[=](AppState& v){ShowItemContextMenu(v,screen_pt);})) return;
     if (!EnsureMenu(s)) return;
     app::Tab* tab = ActiveTab(s);
-    const std::vector<std::wstring> paths =
-        tab ? SelectedFullPaths(*tab) : std::vector<std::wstring>{};
+    if (tab && IsArchiveView(tab->current_path)) {
+        s.context_menu.Close();
+        const int command = s.menu->TrackPopup(screen_pt, ArchiveViewMenu(*tab, false));
+        if (command != app::CmdNone) DispatchMenuCommand(s, command);
+        return;
+    }
+    std::vector<std::wstring> paths;
+    std::vector<app::CopyPathTarget> copy_targets;
+    if (tab) {
+        const auto indices = tab->SelectedIndices();
+        paths.reserve(indices.size());
+        copy_targets.reserve(indices.size());
+        for (const int index : indices) {
+            auto path = EntryFullPath(*tab, index);
+            if (path.empty()) continue;
+            paths.push_back(path);
+            copy_targets.push_back({std::move(path), tab->EntryAt(static_cast<size_t>(index)).is_dir});
+        }
+    }
     if (tab && !paths.empty() && !IsRecycleTab(tab))
         StartCtxQuery(s, paths, false, StaticVerbKey(*tab, tab->SelectedIndices()));
     s.context_menu.SeedComItemsFromCache();
@@ -1377,6 +1415,7 @@ void ShowItemContextMenu(AppState& s, POINT screen_pt) {
     std::wstring undoLabel = s.ops.UndoLabel();
     const auto quick_paths = QuickAccessTargets(tab, false);
     auto base_items = BuildFinderItemMenu(s, s.ops.CanUndo(), undoLabel);
+    app::ConfigureCopyPathMenu(base_items, copy_targets);
     s.context_menu.OpenMenu(base_items);
     auto display = IsRecycleTab(tab) ? app::ApplyBuiltinMenuPrefs(std::move(base_items),
                                          s.ctxMenuPrefs, app::BuiltinMenuSurface::Item)
@@ -1386,6 +1425,7 @@ void ShowItemContextMenu(AppState& s, POINT screen_pt) {
     const int cmd = s.menu->TrackPopup(screen_pt, std::move(display));
     s.context_menu.CloseMenu();
     if (HandleShellMenuCommand(s, cmd)) return;
+    if (HandleCopyPathMenuCommand(cmd, copy_targets, s.hwnd)) return;
     if (cmd == app::CmdEjectDrive && paths.size() == 1) {
         s.ops.ExecuteVerb(paths.front(), L"eject");
         return;
@@ -1401,6 +1441,12 @@ void ShowBackgroundContextMenu(AppState& s, POINT screen_pt) {
     if (!EnsureMenu(s)) return;
     app::Tab* tab = ActiveTab(s);
     if (!tab) return;
+    if (IsArchiveView(tab->current_path)) {
+        s.context_menu.Close();
+        const int command = s.menu->TrackPopup(screen_pt, ArchiveViewMenu(*tab, true));
+        if (command != app::CmdNone) DispatchMenuCommand(s, command);
+        return;
+    }
     if (app::IsDeviceTab(tab)) {
         StartCtxQuery(s, {tab->current_path}, true, L":device:background");
         s.context_menu.OpenMenu(app::BuildDeviceBackgroundMenu(BuildCommandContext(s)));
@@ -1459,6 +1505,8 @@ void ShowBackgroundContextMenu(AppState& s, POINT screen_pt) {
     const auto recent_changes_path = app::RecentChangesMenuPath(*tab, true);
     const auto terminal_path = app::TerminalMenuPath(*tab, true);
     auto base_items = app::BuildBackgroundMenu(canPaste, s.ops.CanUndo(), undoLabel, can_paste_shortcut);
+    const app::CopyPathTarget copy_targets[] = {{tab->current_path, true}};
+    app::ConfigureCopyPathMenu(base_items, copy_targets);
     if (terminal_path.empty())
         std::erase_if(base_items, [](const auto& item) { return item.command == app::CmdOpenTerminal; });
     app::AppendRecentChangesCommand(base_items, recent_changes_path, s.appPrefs.change_tracking_enabled);
@@ -1472,6 +1520,7 @@ void ShowBackgroundContextMenu(AppState& s, POINT screen_pt) {
     const int cmd = s.menu->TrackPopup(screen_pt, std::move(display));
     s.context_menu.CloseMenu();
     if (HandleShellMenuCommand(s, cmd)) return;
+    if (HandleCopyPathMenuCommand(cmd, copy_targets, s.hwnd)) return;
     if (HandleQuickAccessCommand(s, cmd, quick_paths)) return;
     if (cmd == app::CmdPasteShortcut) {
         QueuePasteShortcuts(s, workspace_path, clipboard_sequence);
@@ -1953,12 +2002,16 @@ void ShowToolbarMore(AppState& s) {
         item.separator_after = true;
         items.insert(items.end() - 1, std::move(item));
     };
-    if (IsArchiveView(tab->current_path) && layout.extract.right <= layout.extract.left) {
-        ui::FluentMenuItem extract;
-        extract.command=app::CmdExtract; extract.text=l10n::Get(l10n::StringId::ArchiveExtract); extract.enabled=tab->SelectedCount()>0;
-        append_context(extract);
-        extract.command=app::CmdExtractAll; extract.text=l10n::Get(l10n::StringId::ArchiveExtractAll); extract.enabled=!tab->loading;
-        append_context(std::move(extract));
+    if (IsArchiveView(tab->current_path)) {
+        const auto append_missing = [&](const D2D1_RECT_F& bounds, int command, bool enabled) {
+            if (bounds.right <= bounds.left) append_context(ArchiveMenuItem(command, enabled));
+        };
+        const bool selected = tab->SelectedCount() > 0;
+        append_missing(layout.extract, app::CmdExtract, selected);
+        append_missing(layout.extract_all, app::CmdExtractAll, !tab->loading);
+        append_missing(layout.archive_add, app::CmdArchiveAdd, CanEditArchive(*tab));
+        append_missing(layout.archive_delete, app::CmdArchiveDelete, selected && CanEditArchive(*tab));
+        append_context(ArchiveMenuItem(app::CmdArchiveTest, !tab->loading));
     }
     if (IsRecycleTab(tab) && layout.empty_recycle.right <= layout.empty_recycle.left) {
         const bool can_empty = !tab->loading && (!s.recycle_info.valid || s.recycle_info.items > 0);

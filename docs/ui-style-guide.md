@@ -199,9 +199,9 @@
 | “中”下竖短、“照”底部像被切掉 | 对应 100% DPI 复现中，有/无裁切的整行像素差为零；按小字号字形栅格化差异处理，不能据此盲目扩大所有文字框 |
 | 多种弹窗为什么仍不一致 | 字体参数一致不等于后端一致；简单表单复用输入宿主，复杂窗口共用控件与标题入口，系统标题栏有独立边界 |
 
-- [首批 8 项 UI 修复](ui-consistency-fix-validation-2026-11-13.txt)。
-- [12 项弹窗实现问题与 2 项风格差异修复](popup-ui-consistency-fix-validation-2026-11-13.txt)。
-- [主界面、插画、选色与材质后续记录](main-ui-consistency-fix-validation-2026-11-13.txt)。
+- [首批 8 项 UI 修复](audit/history/ui-consistency-fix-validation-2026-11-13.txt)。
+- [12 项弹窗实现问题与 2 项风格差异修复](audit/history/popup-ui-consistency-fix-validation-2026-11-13.txt)。
+- [主界面、插画、选色与材质后续记录](audit/history/main-ui-consistency-fix-validation-2026-11-13.txt)。
 - 2026-11-15 的标题与输入修复记录在本地 `bench_data/text-unification-2026-11-15/verification.md`；含四档 DPI 参考像素检查、定向测试、28 张实际窗口截图。这是已有运行记录，整理本文时没有重跑。
 
 `bench_data` 的日志和图片为本地验证产物，不保证随仓库分发。规范依赖可追踪的源码入口与已提交文档。规则发生变化时更新本文及覆盖评估，历史报告保留原日期和当时结论。

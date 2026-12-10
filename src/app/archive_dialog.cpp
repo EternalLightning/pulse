@@ -11,6 +11,15 @@
 #include <filesystem>
 
 namespace pulse::app {
+std::wstring SuggestedArchiveFolder(const std::wstring& archive_path) {
+    const std::filesystem::path archive(archive_path);
+    auto name = archive.stem();
+    if (archive.extension() == L".001" &&
+        (path::EqualInsensitive(name.extension().wstring(), L".zip") ||
+         path::EqualInsensitive(name.extension().wstring(), L".7z"))) name = name.stem();
+    return name.wstring();
+}
+
 bool ShowArchiveExtractDialog(HWND owner, bool dark, COLORREF accent,
                               const std::wstring& archive_path, bool all,
                               ArchiveExtractOptions& options,
@@ -33,7 +42,7 @@ bool ShowArchiveExtractDialog(HWND owner, bool dark, COLORREF accent,
         return pick_folder && pick_folder(dialog, value);
     };
     if (all) {
-        spec.checkbox_text = l10n::Get(l10n::StringId::ArchiveCreateFolderPrefix) + archive.stem().wstring();
+        spec.checkbox_text = l10n::Get(l10n::StringId::ArchiveCreateFolderPrefix) + SuggestedArchiveFolder(archive_path);
         spec.checked = options.create_folder;
     }
     spec.validate = [](const std::vector<std::wstring>& values) {

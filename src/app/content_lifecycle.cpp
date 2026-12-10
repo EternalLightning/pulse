@@ -3,7 +3,8 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
-#include "app_internal.h"
+#include "app_navigation.h"
+#include "app_runtime.h"
 #include "content_results_ui.h"
 #include "../common/localization.h"
 

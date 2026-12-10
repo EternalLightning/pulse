@@ -1477,13 +1477,12 @@ void MainRenderer::DrawSinglePane(const WindowViewModel& vm, const PaneViewModel
     dc->PushAxisAlignedClip(rows_viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     surface.Paint(dc, pane_rect, navigation_key, navigation_ready, settings_switch_now_,
         motion_enabled_ && !IsHighContrast(), kFolderNavigationTravelDip * scale_, kFolderNavigationDurationMs, [&] {
-            view_transition.Render(dc, ViewModeTransitionIdentity(pane), pane.view_mode, rows_viewport,
+            view_transition.Paint(dc, ViewModeTransitionIdentity(pane), pane.view_mode, rows_viewport,
                 D2D1::Point2F(pane.scroll_x, pane.scroll_y), pane.view_generation, settings_switch_now_,
-                animate_view, pane.view_mode_direct, pane.view_mode_revision, [&] {
-                    return ViewModeFrameSignature(pane, theme, focused || !split, vm.hover_region, vm.hover_control_index);
-                }, [&] {
+                animate_view, pane.view_mode_direct, [&] {
                     y = rows_top;
                     const float listH = bottom - y;
+                    dc->PushAxisAlignedClip(rows_viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     if (view_transition.Pending()) item_reflow_surfaces_[painting_pane_].Reset();
                     const int hover_group = vm.hover_region == HitTestResult::FileGroupHeader && vm.hover_pane_index == pane_index
                         ? vm.hover_control_index : -1;
@@ -1491,7 +1490,9 @@ void MainRenderer::DrawSinglePane(const WindowViewModel& vm, const PaneViewModel
                     if ((!pane.loading || pane.is_changes) && pane.EntryCount() == 0 && !pane.date_groups &&
                         !item_reflow_surfaces_[painting_pane_].Pending())
                         DrawPaneEmptyState(vm, pane, rows_viewport, pane_index, theme);
-                });
+                    dc->PopAxisAlignedClip();
+                }, pane.view_mode_revision, ViewModeFrameSignature(pane, theme, focused || !split,
+                    vm.hover_region, vm.hover_control_index));
             RetainViewModeFrame(pane, view_transition);
             surface_animating_ |= view_transition.Pending();
     }, pane.is_file_system || pane.is_query_search ? L"items" :
@@ -1743,14 +1744,12 @@ void MainRenderer::DrawList(const PaneViewModel& vm, float x, float y, float w, 
         motion_enabled_ && vm.picker_animation_enabled && !IsHighContrast() && (vm.is_file_system || vm.is_query_search) &&
         (!vm.loading || vm.search_retaining_results) && !vm.is_recent && !vm.is_changes &&
         vm.rename_index < 0 && !vm.marquee_active && vm.EntryCount() > 0;
-    transition.Render(compositor_->Dc(), ViewModeTransitionIdentity(vm), vm.view_mode,
+    transition.Paint(compositor_->Dc(), ViewModeTransitionIdentity(vm), vm.view_mode,
         D2D1::RectF(x, y, x + w, y + h), D2D1::Point2F(vm.scroll_x, vm.scroll_y),
-        vm.view_generation, settings_switch_now_, animate, vm.view_mode_direct, vm.view_mode_revision, [&] {
-            return ViewModeFrameSignature(vm, theme, pane_focused, hover_region, hover_control_index);
-        }, [&] {
+        vm.view_generation, settings_switch_now_, animate, vm.view_mode_direct, [&] {
             if (transition.Pending()) item_reflow_surfaces_[painting_pane_].Reset();
             DrawListItems(vm, x, y, w, h, theme, hover_region, hover_control_index, pane_focused);
-        });
+        }, vm.view_mode_revision, ViewModeFrameSignature(vm, theme, pane_focused, hover_region, hover_control_index));
     RetainViewModeFrame(vm, transition);
     surface_animating_ |= transition.Pending();
 }
@@ -1899,7 +1898,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
     const uint64_t paint_revision = (icon_cache_.ContentRevision() * 1099511628211ull) ^
         thumbnail_cache_.ContentRevision() ^ (vm.tag_catalog ? vm.tag_catalog->TagRevision() : 0);
     reflow.SetPaintRevision(paint_revision);
-    if (reflow.Pending()) view_transition.Reset();
+    if (reflow.Pending()) view_transition.SuppressCapture();
     surface_animating_ |= reflow.Pending();
     list_profile.Mark(profile::PaintPhase::ListMotion);
     const DetailsColumnLayout detailsColumns = DetailsColumns(viewport, vm);
@@ -2152,18 +2151,17 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
             requestedPixels = std::max(256l, requestedPixels);
         else if (vm.view_mode == ViewMode::MediumIcons)
             requestedPixels = std::max(128l, requestedPixels);
-        view_transition.DrawIcon(dc, src, iconRect, [&](const D2D1_RECT_F& painted_icon) {
-            if (ghosted) dc->PushLayer(D2D1::LayerParameters(painted_icon, nullptr,
+        view_transition.Icon(dc, motion_key, iconRect, src, [&] {
+            if (ghosted) dc->PushLayer(D2D1::LayerParameters(iconRect, nullptr,
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.55f), nullptr);
             if (UsesThumbnails(vm.view_mode))
                 prefetch_pixels = static_cast<uint32_t>(std::clamp(requestedPixels, 32l, 512l));
             const bool drewThumbnail = !e.record_only && UsesThumbnails(vm.view_mode) &&
-                thumbnail_cache_.Draw(dc, painted_icon, e.path, e.attrs,
+                thumbnail_cache_.Draw(dc, iconRect, e.path, e.attrs,
                     static_cast<uint32_t>(std::clamp(requestedPixels, 32l, 512l)),
                     vm.view_generation, e.modified_value, e.size_value)
                     == PreviewDrawResult::Bitmap;
-            if (!drewThumbnail) DrawEntryIcon(e, painted_icon.left, painted_icon.top,
-                std::min(painted_icon.right - painted_icon.left, painted_icon.bottom - painted_icon.top), row_theme);
+            if (!drewThumbnail) DrawEntryIcon(e, iconRect.left, iconRect.top, renderedIconSize, row_theme);
             if (ghosted) dc->PopLayer();
         });
 
@@ -2754,6 +2752,20 @@ void MainRenderer::RetainViewModeFrame(const PaneViewModel& vm, const ViewModeTr
     });
 }
 
+int MainRenderer::ViewModeIconFromPoint(const PaneViewModel& vm, D2D1_RECT_F viewport, float x, float y) const {
+    if (x < viewport.left || x >= viewport.right || y < viewport.top || y >= viewport.bottom ||
+        std::none_of(view_mode_transitions_.begin(), view_mode_transitions_.end(),
+            [](const ViewModeTransition& transition) { return transition.Pending(); })) return -1;
+    const auto identity = ViewModeTransitionIdentity(vm);
+    const D2D1_POINT_2F scroll{vm.scroll_x, vm.scroll_y};
+    for (const auto& transition : view_mode_transitions_) {
+        if (!transition.Matches(identity, vm.view_mode, viewport, scroll, vm.view_generation)) continue;
+        const int source = transition.HitTest(x, y);
+        if (source >= 0 && vm.ViewIndex(source) >= 0) return source;
+    }
+    return -1;
+}
+
 int MainRenderer::ItemFromPointInPane(const PaneViewModel& vm,
                                       const D2D1_RECT_F& full_bounds,
                                       float x, float y) const {
@@ -2765,6 +2777,7 @@ int MainRenderer::ItemFromPointInPane(const PaneViewModel& vm,
 
 int MainRenderer::FileItemFromPoint(const PaneViewModel& vm, const ViewLayout& layout,
                                      const D2D1_RECT_F& list, float x, float y) const {
+    if (const int source = ViewModeIconFromPoint(vm, list, x, y); source >= 0) return source;
     if (const auto* reflow = ItemReflowFor(vm, list)) {
         const int source = reflow->HitTest(x, y);
         if (vm.embedded_picker) return vm.ViewIndex(source) >= 0 ? source : -1;

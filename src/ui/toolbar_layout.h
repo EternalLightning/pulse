@@ -31,7 +31,7 @@ struct ToolbarCommandPlacement {
 };
 struct ToolbarLayout {
     std::array<D2D1_RECT_F, 4> navigation{};
-    D2D1_RECT_F address{}, search{}, operations{}, create{}, extract{}, extract_all{}, empty_recycle{};
+    D2D1_RECT_F address{}, search{}, operations{}, create{}, extract{}, extract_all{}, archive_add{}, archive_delete{}, empty_recycle{};
     D2D1_RECT_F sort{}, group{}, filter{}, overflow{};
     std::array<D2D1_RECT_F, 9> commands{};
     std::vector<ToolbarCommandPlacement> placed_commands;
@@ -76,12 +76,6 @@ inline ToolbarLayout MakeToolbarLayout(float width, float scale, float top, floa
         x += command_width + (command == 186 ? 12*scale : 4*scale);
     }
     if (!out.placed_commands.empty()) x -= 4*scale;
-    if (archive && x+8*scale+64*scale+6*scale+128*scale <= left_limit) {
-        out.extract = {x+8*scale,top+50*scale,x+72*scale,top+82*scale};
-        out.extract_all = {out.extract.right+6*scale,top+50*scale,
-                           out.extract.right+134*scale,top+82*scale};
-        x = out.extract_all.right;
-    } else if (archive) out.has_overflow = true;
     if (recycle && x+8*scale+144*scale <= left_limit) {
         out.empty_recycle = {x+8*scale,top+50*scale,x+152*scale,top+82*scale};
         x = out.empty_recycle.right;
@@ -89,6 +83,22 @@ inline ToolbarLayout MakeToolbarLayout(float width, float scale, float top, floa
     const float filter_max = std::clamp(filter_right-x-dropdown_span-action_gap,
                                         filter_base,220*scale);
     const float filter_width = filter_base + (filter_max-filter_base)*std::clamp(filter_expand,0.0f,1.0f);
+    if (archive) {
+        const float archive_limit = left_limit - (filter_width - filter_base);
+        float archive_x = x + ((!out.placed_commands.empty() || out.empty_recycle.right > out.empty_recycle.left)
+            ? action_gap : 0.0f);
+        const auto place_archive = [&](D2D1_RECT_F& button, float width_dip) {
+            const float right = archive_x + width_dip * scale;
+            if (right > archive_limit) return;
+            button = {archive_x, top + 50 * scale, right, top + 82 * scale};
+            archive_x = right + 4 * scale;
+        };
+        place_archive(out.extract, 78.0f);
+        place_archive(out.extract_all, 116.0f);
+        place_archive(out.archive_add, 64.0f);
+        place_archive(out.archive_delete, 78.0f);
+        out.has_overflow = true; // Test archive is always available in More.
+    }
     out.filter = {filter_right-filter_width,top+50*scale,filter_right,top+82*scale};
     out.group = {out.filter.left-action_gap-dropdown_width,top+50*scale,
                  out.filter.left-action_gap,top+82*scale};

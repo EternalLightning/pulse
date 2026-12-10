@@ -205,7 +205,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             }
         }
         if (ContainsPt(lay.content, x, y)) {
-            if (vm.settings_page == 10 || vm.settings_page == 11) {
+            if (vm.settings_page == 10 || vm.settings_page == 11 || vm.settings_page == 12) {
                 for (const auto& control : SettingsControls(vm, rect))
                     if (control.region != HitTestResult::SettingsNav && ContainsPt(control.control_bounds, x, y)) return control;
                 return r;
@@ -531,7 +531,8 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
     // Drawing and hit testing share both toolbar rows.
     if (x >= EffectiveSidebarWidth(rect.right) && y < title_bar_height_ + toolbar_height_) {
         const auto toolbar = MakeToolbarLayout(rect.right, scale_, title_bar_height_, margin_,
-            NewButtonWidthPx(rect.right-EffectiveSidebarWidth(rect.right) < 600 * scale_), EffectiveSidebarWidth(rect.right), vm.pane.filter_expand, vm.archive_view, vm.pane.is_recycle, vm.toolbar_order);
+            NewButtonWidthPx(rect.right-EffectiveSidebarWidth(rect.right) < 600 * scale_), EffectiveSidebarWidth(rect.right),
+            vm.pane.filter_expand, vm.archive_view || archive_toolbar_motion_.value > 0.0f, vm.pane.is_recycle, vm.toolbar_order);
         const HitTestResult::Region nav[] = {HitTestResult::NavBack, HitTestResult::NavForward,
             HitTestResult::NavUp, HitTestResult::NavRefresh};
         const bool searchOverlay=vm.address_searching && rect.right-EffectiveSidebarWidth(rect.right)<480*scale_;
@@ -567,8 +568,10 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             return r;
         }
         if (vm.settings_open) return r;
-        if (vm.archive_view && RectContains(toolbar.extract,x,y)) {r.region=HitTestResult::Extract; return r;}
-        if (vm.archive_view && RectContains(toolbar.extract_all,x,y)) {r.region=HitTestResult::ExtractAll; return r;}
+        if (vm.archive_view && vm.pane.selected_count > 0 && RectContains(toolbar.extract,x,y)) {r.region=HitTestResult::Extract; return r;}
+        if (vm.archive_view && !vm.pane.loading && RectContains(toolbar.extract_all,x,y)) {r.region=HitTestResult::ExtractAll; return r;}
+        if (vm.can_edit_archive && RectContains(toolbar.archive_add,x,y)) {r.region=HitTestResult::ArchiveAdd; return r;}
+        if (vm.can_edit_archive && vm.pane.selected_count > 0 && RectContains(toolbar.archive_delete,x,y)) {r.region=HitTestResult::ArchiveDelete; return r;}
         if (vm.pane.is_recycle && RectContains(toolbar.empty_recycle,x,y)) {
             if (vm.can_empty_recycle) r.region=HitTestResult::EmptyRecycle;
             return r;
@@ -1030,6 +1033,11 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                 return out;
             }
             const auto list_bounds = PaneListRect(paneRc, extra, paneVm.view_mode);
+            if (const int source = ViewModeIconFromPoint(paneVm, list_bounds, x, y); source >= 0) {
+                out.region = HitTestResult::Row;
+                out.index = source;
+                return out;
+            }
             const auto layout = MakeFileLayout(paneVm, list_bounds, paneVm.scroll_x, paneVm.scroll_y);
             if (!paneVm.loading) {
                 const int group = layout.GroupHeaderHit(x, y);

@@ -25,7 +25,7 @@ try {
         if ($LASTEXITCODE) { throw 'Pulse build failed.' }
     }
     $taskLines = Get-Content (Join-Path $taskBuild 'build.ninja')
-    $taskCompile = ($taskLines | Select-String '^build CMakeFiles.pulse.dir.src.app.address_search.cpp.obj:' | Select-Object -First 1).LineNumber
+    $taskCompile = ($taskLines | Select-String '^build CMakeFiles.pulse(?:_application_objects)?\.dir.src.app.address_search.cpp.obj:' | Select-Object -First 1).LineNumber
     $taskLink = ($taskLines | Select-String '^build Pulse.exe:' | Select-Object -First 1).LineNumber
     if (!$taskCompile -or !$taskLink) { throw 'Expected the single-configuration Ninja build.' }
     $taskCompileArgs = ($taskLines[$taskCompile..($taskCompile + 5)] | Where-Object { $_ -match '^  (DEFINES|FLAGS|INCLUDES) = ' }) -replace '^  \w+ = ', ''

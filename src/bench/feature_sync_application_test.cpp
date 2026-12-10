@@ -4,15 +4,20 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../app/app_internal.h"
+#include "../app/app_input.h"
 #include "../app/app_network_locations.h"
 #include "../app/network_locations.h"
 #include "../app/cloud_roots.h"
 #include "../app/cloud_commands.h"
+#include "../app/context_menu.h"
+#include "../common/user_storage.h"
 #include "../ui/ui_renderer_internal.h"
 #include "../ui/cloud_status.h"
 #include "snapshot_output.h"
+#include <array>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 
 #include "settings_categories_cases.h"
@@ -22,7 +27,159 @@
 #include "cloud_sidebar_cases.h"
 #include "native_material_layer_cases.h"
 
+namespace pulse::ui {
+struct FluentMenuTestPeer {
+    static bool ChooseByLabel(HWND window, l10n::StringId label) {
+        auto* menu = reinterpret_cast<FluentMenu*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (!menu || !menu->open_ || menu->animating_out_) return false;
+        for (int index = 0; index < menu->model_.Count(); ++index) {
+            const auto* item = menu->model_.At(index);
+            if (item && item->enabled && item->text == l10n::Get(label)) {
+                menu->InvokeCommand(item->command);
+                return true;
+            }
+        }
+        std::puts("[DIAG] requested command is missing from the opened menu");
+        menu->BeginDismiss();
+        return false;
+    }
+};
+}
+
 namespace {
+pulse::l10n::StringId network_menu_label;
+bool network_menu_invoked;
+
+void CALLBACK SelectNetworkMenuCommand(HWND, UINT, UINT_PTR timer, DWORD) {
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM context) -> BOOL {
+        wchar_t name[64]{};
+        GetClassNameW(window, name, ARRAYSIZE(name));
+        if (wcscmp(name, L"PulseFluentMenu") != 0 || !IsWindowVisible(window)) return TRUE;
+        network_menu_invoked = pulse::ui::FluentMenuTestPeer::ChooseByLabel(window, network_menu_label);
+        KillTimer(nullptr, static_cast<UINT_PTR>(context));
+        return FALSE;
+    }, static_cast<LPARAM>(timer));
+}
+
+int CheckNetworkSidebar(pulse::AppState& s) {
+    using namespace pulse;
+    int failures = 0;
+    const auto check = [&](bool ok, const char* name) {
+        std::cout << (ok ? "[PASS] " : "[FAIL] ") << name << std::endl;
+        failures += !ok;
+    };
+    const auto root = std::filesystem::absolute(L"bench_data/network-sidebar-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    const auto hood = root / L"NetHood";
+    std::filesystem::create_directories(hood);
+    storage::OverrideDefaultRootForTesting(root.wstring());
+    SetEnvironmentVariableW(L"PULSE_TEST_NETWORK_LOCATIONS", hood.c_str());
+    const auto shortcut = hood / L"Imported.url";
+    const auto another = hood / L"Second.url";
+    for (const auto& file : {shortcut, another})
+        std::ofstream(file) << "[InternetShortcut]\nURL=https://fixture.invalid/\n";
+
+    s.places.persist = true;
+    auto* tab = ActiveTab(s);
+    tab->current_path = kNetworkLocationsPath;
+    RequestNetworkLocations(s);
+    for (int attempt = 0; attempt < 100 && s.sidebar.system_networks.size() < 2; ++attempt) {
+        MsgWaitForMultipleObjectsEx(0, nullptr, 20, 0, 0);
+        PumpNetworkLocations(s);
+    }
+    check(s.sidebar.system_networks.size() == 2, "isolated Windows network shortcuts load into the sidebar");
+
+    const auto bounds = D2D1::RectF(0, 0, 640, 680);
+    SetWindowPos(s.hwnd, nullptr, 0, 0, 640, 680, SWP_NOZORDER | SWP_NOACTIVATE);
+    s.compositor.Resize(640, 680);
+    const auto slot_for = [&](const std::wstring& path) -> std::optional<D2D1_RECT_F> {
+        const auto vm = BuildVm(s, false);
+        std::vector<ui::SidebarSlot> slots;
+        ui::LayoutSidebar(vm, s.renderer.SidebarRect(bounds.right, bounds.bottom), s.scale, slots);
+        for (const auto& slot : slots) {
+            if (slot.group < 0) continue;
+            const auto& group = vm.sidebar[static_cast<size_t>(slot.group)];
+            if (group.id != static_cast<int>(app::SidebarSectionId::Networks)) continue;
+            if (path.empty() ? (slot.kind == ui::SidebarSlot::Header || slot.kind == ui::SidebarSlot::Rail)
+                : slot.item >= 0 &&
+                app::SameNetworkLocation(group.items[static_cast<size_t>(slot.item)].path, path)) return slot.rc;
+        }
+        return {};
+    };
+    const auto choose = [&](const std::wstring& path, l10n::StringId command) {
+        const auto slot = slot_for(path);
+        if (!slot) {
+            std::puts("[DIAG] requested network sidebar row is outside the fixture layout");
+            return false;
+        }
+        const int x = static_cast<int>(slot->left + 24);
+        const int y = static_cast<int>((slot->top + slot->bottom) / 2);
+        const auto hit = s.renderer.HitTest(BuildVm(s, false), bounds, static_cast<float>(x), static_cast<float>(y));
+        const bool hit_expected = hit.sidebar_section == static_cast<int>(app::SidebarSectionId::Networks) &&
+            (path.empty() ? hit.region == ui::HitTestResult::SidebarHeader
+                : hit.region == ui::HitTestResult::SidebarItem && app::SameNetworkLocation(hit.path, path));
+        if (!hit_expected) {
+            std::printf("[DIAG] sidebar point (%d,%d) hit region %d, section %d\n",
+                x, y, static_cast<int>(hit.region), hit.sidebar_section);
+            return false;
+        }
+        network_menu_label = command;
+        network_menu_invoked = false;
+        const auto timer = SetTimer(nullptr, 0, 200, SelectNetworkMenuCommand);
+        if (!timer) return false;
+        HandleRButtonUp(&s, s.hwnd, WM_RBUTTONUP, 0, MAKELPARAM(x, y));
+        KillTimer(nullptr, timer);
+        if (!network_menu_invoked) std::puts("[DIAG] right-click returned before the popup accepted test input");
+        return network_menu_invoked;
+    };
+    check(choose(shortcut.wstring(), l10n::StringId::SidebarHideNetworkLocation) &&
+        !slot_for(shortcut.wstring()) && slot_for(another.wstring()),
+        "right-click hides only the selected Windows location from the sidebar");
+    check(std::filesystem::exists(shortcut) && tab->EntryCount() == 3,
+        "the Windows shortcut and Browse devices entry remain available");
+    app::PlacesCatalog reloaded;
+    check(s.places.FlushPendingSave(true) && reloaded.Load() &&
+        reloaded.HiddenSidebarNetworks() == std::vector{shortcut.wstring()}, "hidden location survives a catalog reload");
+    const bool restored = choose(L"", l10n::StringId::SidebarRestoreNetworkLocations) &&
+        slot_for(shortcut.wstring()) && s.places.HiddenSidebarNetworks().empty();
+    if (!restored) {
+        std::printf("[DIAG] restore leaves %zu hidden locations, collapsed mask %lu, hidden mask %lu\n",
+            s.places.HiddenSidebarNetworks().size(), static_cast<unsigned long>(s.sidebarCollapsedMask),
+            static_cast<unsigned long>(s.sidebarHiddenMask));
+    }
+    check(restored, "network section context menu restores the hidden shortcut");
+    s.places.FlushPendingSave(true);
+
+    ui::FluentMenu preview;
+    if (!preview.Create(s.hwnd, &s.compositor, s.scale)) return 2;
+    for (const auto* language : {L"zh-CN", L"en-US"}) {
+        l10n::SetLanguage(language);
+        const std::array<std::wstring_view, 3> labels = l10n::effective_language() == l10n::Language::ZhCN
+            ? std::array<std::wstring_view, 3>{L"文件夹始终置顶", L"文件夹跟随排序方向", L"文件夹与文件混排"}
+            : std::array<std::wstring_view, 3>{L"Folders always first", L"Folders follow sort direction", L"Mix folders and files"};
+        app::BackgroundViewOptions options;
+        options.folder_sort = 1;
+        const auto items = app::BuildSortMenu(options);
+        ui::FluentMenuModel menu;
+        menu.SetItems(items);
+        bool fits = true;
+        for (const float scale : {1.0f, 1.5f}) {
+            menu.Layout(s.compositor.DwriteFactory(), scale);
+            for (size_t i = 0; i < labels.size(); ++i) {
+                const int row = menu.Count() - static_cast<int>(labels.size() - i);
+                const auto* item = menu.At(row);
+                fits &= item && !menu.LabelTruncated(row) && item->radio_group &&
+                    (item->radio == (i == 1)) && item->text == labels[i];
+            }
+        }
+        check(fits, "localized folder sort choices fit at 100% and 150% with the selected radio row");
+        check(preview.SaveDebugSnapshot((root / (std::wstring(language) + L"-sort-menu.png")).c_str(), items),
+            "render the localized production sort submenu");
+    }
+    CancelNetworkLocations(s);
+    return failures ? 1 : 0;
+}
+
 int CheckFileDrag(pulse::AppState& s) {
     using namespace pulse;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -144,10 +301,11 @@ int main(int argc, char** argv) {
     }
     using namespace pulse;
     const bool file_drag_only = argc == 2 && std::string_view(argv[1]) == "--file-drag-only";
+    const bool network_sidebar_only = argc == 2 && std::string_view(argv[1]) == "--network-sidebar-only";
     if (FAILED(OleInitialize(nullptr))) return 2;
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
     const auto output = std::filesystem::absolute(L"docs/validation/upstream-features-20261028/screenshots");
-    if (!file_drag_only) {
+    if (!file_drag_only && !network_sidebar_only) {
         std::filesystem::create_directories(output);
         SetEnvironmentVariableW(L"PULSE_TEST_DATA_DIR", output.c_str());
         SetEnvironmentVariableW(L"PULSE_TEST_CLOUD_SYNC", L"仅在线文档.txt=0;本地可用文档.txt=0;始终保留的文档.txt=0");
@@ -170,10 +328,10 @@ int main(int argc, char** argv) {
     state.renderer.SetCompositor(&state.compositor);
     state.window_tabs.EnsureDefault();
     BindCurrentLayout(state);
-    if (file_drag_only) {
+    if (file_drag_only || network_sidebar_only) {
         SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
         state.compositor.RecreateTextFormats(state.scale);
-        const int result = CheckFileDrag(state);
+        const int result = network_sidebar_only ? CheckNetworkSidebar(state) : CheckFileDrag(state);
         state.renderer.SetCompositor(nullptr);
         state.compositor.Shutdown();
         DestroyWindow(state.hwnd);

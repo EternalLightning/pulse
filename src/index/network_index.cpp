@@ -9,7 +9,7 @@
 #include "index_transport_security.h"
 #include "index_config.h"
 #include "../common/user_storage.h"
-#include "index_query.h"
+#include "../model/search_expression.h"
 #include "../common/utf8_file.h"
 #include "../common/json_utils.h"
 #include <algorithm>

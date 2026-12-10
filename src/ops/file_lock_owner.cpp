@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "file_lock_owner.h"
+#include "../common/file_operation_error.h"
 #include <restartmanager.h>
 #include <winsvc.h>
 #include <algorithm>
@@ -135,15 +136,11 @@ std::vector<RM_PROCESS_INFO> Owners(const std::vector<std::wstring>& files, std:
 }
 
 bool IsLockFailure(HRESULT error) noexcept {
-    for (const auto code : {ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_USER_MAPPED_FILE})
-        if (error == HRESULT_FROM_WIN32(code)) return true;
-    return error == static_cast<HRESULT>(0x80270027u) || error == static_cast<HRESULT>(0x80270028u);
+    return format::IsSharingFailure(error);
 }
 
 bool MayBeLockFailure(HRESULT error) noexcept {
-    return IsLockFailure(error) || error == E_ACCESSDENIED ||
-        error == HRESULT_FROM_WIN32(ERROR_DIR_NOT_EMPTY) ||
-        error == static_cast<HRESULT>(0x80270021u) || error == static_cast<HRESULT>(0x80270022u);
+    return format::IsDeleteItemFailure(error);
 }
 
 LockReport ProbeFileLocks(HRESULT error, const std::wstring& failed_item,

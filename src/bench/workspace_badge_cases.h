@@ -7,6 +7,7 @@
 
 #include "../app/app_model.h"
 #include "../app/places.h"
+#include "../ui/ui_renderer.h"
 #include <cstdio>
 
 inline int RunWorkspaceBadgeChecks() {

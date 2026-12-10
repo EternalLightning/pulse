@@ -98,7 +98,6 @@ private:
     static int ImageListId(float desired_pixels) noexcept;
 #ifdef PULSE_SHELL_ICONS_TESTING
     bool EnsureWic();
-    ComPtr<ID2D1Bitmap> BitmapFromIcon(HICON icon);
 #endif
     bool EnsureWorker();
     int GenericIndex(const std::wstring& name, bool is_dir, DWORD attrs);

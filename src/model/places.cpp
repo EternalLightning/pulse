@@ -216,6 +216,7 @@ bool PlacesCatalog::Load() {
     workspaces.clear();
     tags.clear();
     networks.clear();
+    hidden_sidebar_networks_.clear();
     quick_access_paths.clear();
     quick_access_order.clear();
     starred_items.clear();
@@ -295,6 +296,7 @@ bool PlacesCatalog::Load() {
         n.unc = pulse::json::ExtractString(block_doc, L"unc");
         if (!n.unc.empty()) networks.push_back(std::move(n));
     }
+    hidden_sidebar_networks_ = pulse::json::ExtractStringArray(doc, L"hidden_sidebar_networks");
 
     for (const auto& path : pulse::json::ExtractStringArray(doc, L"quick_access_paths")) {
         const auto normalized = Norm(path);
@@ -453,6 +455,7 @@ PlacesCatalog::SaveSnapshot PlacesCatalog::CaptureSaveSnapshot() const {
     snapshot.workspaces = workspaces;
     snapshot.tags = tags;
     snapshot.networks = networks;
+    snapshot.hidden_sidebar_networks = hidden_sidebar_networks_;
     snapshot.quick_access_paths = quick_access_paths;
     snapshot.quick_access_order = quick_access_order;
     snapshot.starred_items = starred_items;
@@ -609,7 +612,9 @@ std::wstring PlacesCatalog::SnapshotJson(const SaveSnapshot& snapshot) {
     std::vector<std::wstring> legacy_starred;
     legacy_starred.reserve(snapshot.starred_items.size());
     for (const auto& item : snapshot.starred_items) legacy_starred.push_back(item.path);
-    f << L"  ],\n  \"starred\":";
+    f << L"  ],\n  \"hidden_sidebar_networks\":";
+    writeArr(snapshot.hidden_sidebar_networks);
+    f << L",\n  \"starred\":";
     writeArr(legacy_starred);
     f << L",\n  \"quick_access_paths\":";
     writeArr(snapshot.quick_access_paths);
@@ -780,6 +785,19 @@ int PlacesCatalog::PinNetwork(const std::wstring& unc, const std::wstring& name)
     networks.push_back(std::move(p));
     Save();
     return static_cast<int>(networks.size()) - 1;
+}
+
+void PlacesCatalog::HideSidebarNetwork(std::wstring path) {
+    hidden_sidebar_networks_.push_back(std::move(path));
+    MarkPlacesDirty();
+    QueuePlacesSave();
+}
+
+void PlacesCatalog::RestoreSidebarNetworks() {
+    if (hidden_sidebar_networks_.empty()) return;
+    hidden_sidebar_networks_.clear();
+    MarkPlacesDirty();
+    QueuePlacesSave();
 }
 
 void PlacesCatalog::SetNetworkStatus(const std::wstring& unc, fs::NetStatus status, DWORD rtt_ms) {

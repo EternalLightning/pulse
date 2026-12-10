@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "index_query.h"
+#include "../model/search_expression.h"
 #include "index_types.h"
 #include "search_result_merge.h"
 #include "persistent_index_policy.h"

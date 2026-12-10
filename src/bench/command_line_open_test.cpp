@@ -19,6 +19,7 @@ void Check(bool value, const char* name) {
 }
 
 int wmain() {
+    using namespace std::string_literals;
     using pulse::app::CaptureStartupOpenPath;
     using pulse::app::SingleInstanceCoordinator;
     for (const auto* option : {L"-Embedding", L"--unknown", L"/Embedding", L"/automation"}) {
@@ -63,6 +64,38 @@ int wmain() {
     }
     Check(!SingleInstanceCoordinator::PrepareOpenPath(std::wstring(L"a\0b", 3), forwarded),
         "embedded NUL is rejected before sending");
+
+    for (const auto* archive_path : {L"C:\\Folder with spaces\\archive.zip", L"\\\\server\\share\\archive.7z",
+            L"\\\\?\\C:\\archive.zip", L"\\\\?\\UNC\\server\\share\\archive.tar"}) {
+        const auto archive = pulse::app::ParseArchiveShellRequest(L"extract-here", archive_path);
+        Check(archive && archive->action == L"extract-here" && archive->path == archive_path,
+            "an archive verb preserves absolute Windows paths");
+    }
+    for (const auto* archive_path : {L"archive.zip", L"C:archive.zip", L"pulse:archive:a.zip", L"\\\\.\\pipe\\x.zip",
+            L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\a.zip", L"C:\\a.zip:stream", L"C:\\x\nC:\\a.zip",
+            L"\\\\server\\share", L"C:\\"}) {
+        Check(!pulse::app::ParseArchiveShellRequest(L"extract", archive_path),
+            "archive startup rejects a relative, special, incomplete or malformed path");
+    }
+    Check(!pulse::app::ParseArchiveShellRequest(L"open", L"C:\\archive.zip"),
+        "unknown archive actions are rejected");
+
+    data.dwData = SingleInstanceCoordinator::ArchiveShellMessageId();
+    for (auto payload : {L"test\nC:\\Folder with spaces\\archive.zip"s, L"test"s,
+            L"invalid\nC:\\archive.zip"s, L"test\nC:\\a\0b.zip"s}) {
+        data.cbData = static_cast<DWORD>((payload.size() + 1) * sizeof(wchar_t));
+        data.lpData = payload.data();
+        const auto archive = SingleInstanceCoordinator::DecodeArchiveShellAction(&data);
+        const bool expect_valid = payload == L"test\nC:\\Folder with spaces\\archive.zip";
+        Check(expect_valid ? (archive && archive->action == L"test" &&
+                archive->path == L"C:\\Folder with spaces\\archive.zip") : !archive,
+            "archive IPC decodes one valid action and path pair only");
+        Check(!SingleInstanceCoordinator::DecodeOpenPath(&data, decoded),
+            "archive IPC cannot be decoded as normal activation or navigation");
+    }
+    --data.cbData;
+    Check(!SingleInstanceCoordinator::DecodeArchiveShellAction(&data), "archive IPC rejects truncated UTF-16");
+
     Check(SetCurrentDirectoryW(original) != FALSE, "restore this test process directory");
     std::error_code error;
     std::filesystem::remove_all(fixture, error);

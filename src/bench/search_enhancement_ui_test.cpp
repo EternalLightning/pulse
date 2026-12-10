@@ -6,7 +6,7 @@
 #include "../ui/name_highlight.h"
 #include "../ui/address_search_layout.h"
 #include "../app/search_query.h"
-#include "../index/filename_pinyin.h"
+#include "../model/filename_pinyin.h"
 #include <algorithm>
 #include <array>
 #include <chrono>

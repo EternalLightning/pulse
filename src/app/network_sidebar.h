@@ -7,10 +7,12 @@
 #include "app_model.h"
 #include "network_locations.h"
 #include "../common/localization.h"
+#include "../ui/ui_renderer.h"
+#include <span>
 
 namespace pulse::app {
 inline void AppendSystemNetworkLocations(ui::SidebarGroup& networks,
-    const std::vector<SidebarEntry>& imported) {
+    const std::vector<SidebarEntry>& imported, std::span<const std::wstring> hidden) {
     ui::SidebarItem browse;
     browse.label = l10n::Get(l10n::StringId::NetworkBrowseDevices);
     browse.path = L"pulse:networks";
@@ -19,6 +21,8 @@ inline void AppendSystemNetworkLocations(ui::SidebarGroup& networks,
     browse.icon_color = ui::HexColor(0x38BDF8);
     networks.items.insert(networks.items.begin(), std::move(browse));
     for (const auto& entry : imported) {
+        if (std::any_of(hidden.begin(), hidden.end(),
+            [&](const auto& path) { return SameNetworkLocation(path, entry.path); })) continue;
         if (std::any_of(networks.items.begin(), networks.items.end(),
             [&](const auto& item) { return SameNetworkLocation(item.path, entry.path); })) continue;
         ui::SidebarItem item;

@@ -4,9 +4,12 @@
 // Existing third-party notices and license terms remain applicable.
 
 #pragma once
-#include "app_state.h"
+#include <windows.h>
+#include <cstddef>
 
 namespace pulse {
+struct AppState;
+
 bool IsWindowTransferDesktopSurface(HWND hwnd);
 // A covered point has a real top-level window above the desktop, even when
 // that window is not a Pulse transfer target.

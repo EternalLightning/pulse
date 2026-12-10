@@ -417,10 +417,15 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
             }
         }
     }
+    size_t first_conflict = work.size();
     if (plan_complete && req.collision_policy == CollisionPolicy::System) {
+        first_conflict = static_cast<size_t>(std::stable_partition(work.begin(), work.end(),
+            [](const Work& item) { return !item.conflict; }) - work.begin());
+    }
+    const auto resolve_conflicts = [&] {
         ConflictItemInfo info;
         info.task_id = task_id;
-        for (size_t i = 0; i < work.size(); ++i) if (work[i].conflict) {
+        for (size_t i = first_conflict; i < work.size(); ++i) {
             const auto& item = work[i];
             info.rows.push_back({i + 1, item.entry.source, item.entry.destination, item.entry.bytes, Bytes(item.target),
                 item.entry.modified, item.target.ftLastWriteTime, item.entry.directory,
@@ -459,7 +464,7 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
             }
             pending_conflict_.reset(); resolved_conflict_rows_.clear();
         }
-    }
+    };
     TransferOutcome outcome;
     outcome.task_id = task_id; outcome.type = req.type; outcome.plan_complete = plan_complete;
     OpRequest completed = req; completed.sources.clear(); completed.undo_produced_identities.clear();
@@ -516,6 +521,14 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         if (transfer_pause_.load() && !cancelled()) {
             std::unique_lock lock(transfer_control_mutex_);
             transfer_control_cv_.wait(lock, [&] { return !transfer_pause_.load() || cancelled(); });
+        }
+        if (i == first_conflict && SUCCEEDED(failure) && !cancelled()) {
+            resolve_conflicts();
+            SetStatus([&](OpStatus& status) {
+                for (size_t j = first_conflict; j < work.size(); ++j)
+                    if (work[j].choice == ConflictChoice::Skip) status.total_bytes -= work[j].entry.bytes;
+                status.total_bytes = (std::max)(status.total_bytes, completed_bytes);
+            });
         }
         if (FAILED(failure) || cancelled()) {
             if (entry.source_identity.Get()) unstarted.push_back(entry);

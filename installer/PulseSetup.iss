@@ -57,6 +57,7 @@ CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
 UninstallDisplayIcon={app}\Pulse.exe
+ChangesAssociations=yes
 
 [Languages]
 ; ChineseSimplified.isl is bundled in installer/Languages (community translation,
@@ -80,10 +81,7 @@ Source: "third_party\d2d-mica\LICENSE"; DestDir: "{app}\licenses\d2d-mica"; Flag
 Source: "third_party\d2d-mica\README.pulse.md"; DestDir: "{app}\licenses\d2d-mica"; Flags: ignoreversion
 Source: "third_party\sqlite\README.md"; DestDir: "{app}\licenses\SQLite"; Flags: ignoreversion
 Source: "third_party\ib-pinyin-cpp\README.pulse.txt"; DestDir: "{app}\licenses\ib-pinyin"; Flags: ignoreversion
-Source: "{#BuildDir}\7zip\*"; DestDir: "{app}\7zip"; Excludes: "License.txt,README.md,LGPL-2.1-or-later.txt,GPL-2.0-or-later.txt,7z2603-src.7z"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "third_party\7zip\*.txt"; DestDir: "{app}\7zip"; Flags: ignoreversion
-Source: "third_party\7zip\README.md"; DestDir: "{app}\7zip"; Flags: ignoreversion
-Source: "third_party\7zip\7z2603-src.7z"; DestDir: "{app}\7zip"; Flags: ignoreversion
+Source: "third_party\7zip\*"; DestDir: "{app}\7zip"; Flags: ignoreversion recursesubdirs createallsubdirs
 #ifdef AppLocalRuntime
 ; Local MD builds bundle the matching CRT; CI uses the static runtime.
 Source: "{#BuildDir}\msvc-runtime\*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
@@ -108,6 +106,7 @@ Source: "{#BuildDir}\Pulse.Integration.exe"; DestDir: "{app}"; Flags: ignorevers
 Source: "{#BuildDir}\{#BridgeFileName}"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 
 [InstallDelete]
+Type: files; Name: "{app}\7zip\7z2603-src.7z"
 ; The Shell helper was renamed; remove only the superseded app-local binary.
 Type: files; Name: "{app}\pulse_shell.exe"
 ; The integration helper now follows the other Pulse helper filenames.
@@ -126,13 +125,7 @@ Name: "{group}\{cm:UninstallProgram,Pulse}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Pulse"; Filename: "{app}\Pulse.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Classes\Pulse.Archive"; ValueType: string; ValueData: "Pulse Archive"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Pulse.Archive\DefaultIcon"; ValueType: string; ValueData: "{app}\Pulse.exe,0"
-Root: HKCU; Subkey: "Software\Classes\Pulse.Archive\shell\open\command"; ValueType: string; ValueData: """{app}\Pulse.exe"" ""%1"""
-Root: HKCU; Subkey: "Software\Classes\.zip\OpenWithProgids"; ValueType: string; ValueName: "Pulse.Archive"; ValueData: ""; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Classes\.7z\OpenWithProgids"; ValueType: string; ValueName: "Pulse.Archive"; ValueData: ""; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Classes\.001\OpenWithProgids"; ValueType: string; ValueName: "Pulse.Archive"; ValueData: ""; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Classes\.rar\OpenWithProgids"; ValueType: string; ValueName: "Pulse.Archive"; ValueData: ""; Flags: uninsdeletevalue
+#include "archive_registration.iss"
 ; Same key the in-app preference manages (src/app/app_prefs.cpp).
 ; Note: with an elevated install this lands in the installing user's hive.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Pulse"; ValueData: """{app}\Pulse.exe"""; Tasks: startup; Flags: uninsdeletevalue
@@ -434,31 +427,9 @@ begin
   end;
 end;
 
-procedure DeleteFolderOpenOverride(const ClassName: String);
-var
-  Cmd: String;
-  Exe: String;
-  DefaultVerb: String;
-begin
-  Exe := Lowercase(ExpandConstant('{app}\Pulse.exe'));
-  if RegQueryStringValue(HKCU,
-    'Software\Classes\' + ClassName + '\shell\open\command', '', Cmd) then
-  begin
-    if Pos(Exe, Lowercase(Cmd)) > 0 then
-      RegDeleteKeyIncludingSubkeys(HKCU,
-        'Software\Classes\' + ClassName + '\shell\open');
-  end;
-  if RegQueryStringValue(HKCU,
-    'Software\Classes\' + ClassName + '\shell', '', DefaultVerb) then
-  begin
-    if CompareText(DefaultVerb, 'open') = 0 then
-      RegDeleteValue(HKCU, 'Software\Classes\' + ClassName + '\shell', '');
-  end;
-end;
-
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  BridgeResult: Integer;
+  ResultCode: Integer;
   PulseExe: String;
 begin
   if CurUninstallStep = usUninstall then
@@ -466,9 +437,12 @@ begin
     PulseExe := ExpandConstant('{app}\Pulse.exe');
     if FileExists(PulseExe) then
     begin
+      if not Exec(PulseExe, '--restore-file-manager --interactive-user', '', SW_HIDE,
+        ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+        RaiseException(FmtMessage(CustomMessage('DefaultFileManagerUninstallError'), [IntToStr(ResultCode)]));
       if not Exec(PulseExe, '--unregister-file-dialog-bridge', '', SW_HIDE,
-        ewWaitUntilTerminated, BridgeResult) or (BridgeResult <> 0) then
-        RaiseException(FmtMessage(CustomMessage('FileDialogBridgeUninstallError'), [IntToStr(BridgeResult)]));
+        ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+        RaiseException(FmtMessage(CustomMessage('FileDialogBridgeUninstallError'), [IntToStr(ResultCode)]));
     end;
   end;
   if CurUninstallStep = usPostUninstall then
@@ -476,8 +450,6 @@ begin
     { Silent removal must clean up too. The upgrading installer saves and
       restores preferences only after the replacement files are installed. }
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Pulse');
-    DeleteFolderOpenOverride('Directory');
-    DeleteFolderOpenOverride('Drive');
     if CleanupUserData then
       CleanupPulseData;
   end;

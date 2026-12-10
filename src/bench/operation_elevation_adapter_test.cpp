@@ -7,14 +7,15 @@
 #include "../ops/operation_elevation_transport.h"
 #include "../ops/elevated_recycle_request.h"
 #include "../shell_host/file_operations.h"
+#include "../shell_host/operation_elevation_worker.h"
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <objbase.h>
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc > 1) return pulse::ops::OperationElevationAdapter::RunWorker(argc, argv);
-    const bool passed = pulse::ops::OperationElevationAdapter::CodecChecksForTest();
+    if (argc > 1) return pulse::shell::RunFileOperationElevationWorker(argc, argv);
+    const bool passed = pulse::ops::VolumeLabelCodecChecksForTest() && pulse::shell::VolumeLabelWorkerChecksForTest();
     std::printf("[%s] volume-label worker accepts only bounded labels at local drive roots, rejects ordinary operations and malformed payloads, and respects cancellation/API errors\n",
         passed ? "PASS" : "FAIL");
     if (!passed) return 1;

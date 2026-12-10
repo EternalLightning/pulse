@@ -4,7 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "search_kinds.h"
-#include "index_query.h"
+#include "search_expression.h"
 #include "../common/text_extensions.h"
 
 namespace pulse::index {

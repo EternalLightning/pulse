@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "../model/sort_types.h"
+#include "sort_types.h"
 #include <cstddef>
 #include <string>
 #include <vector>

@@ -10,6 +10,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+foreach ($file in @('7z.exe', '7z.dll', 'License.txt')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $repo "third_party/7zip/$file") -PathType Leaf)) {
+        throw "Missing archive dependency: $file"
+    }
+}
 $expectedVersion = [version](Get-Content -LiteralPath (Join-Path $repo 'version.txt') -Raw).Trim()
 foreach ($binary in @('Pulse.exe', 'Pulse.Index.exe', 'Pulse.Document.exe', 'Pulse.Preview.exe', 'Pulse.Shell.exe', 'Pulse.Integration.exe', 'Pulse.DialogBridge.dll')) {
     $binaryPath = Join-Path $BuildDir $binary

@@ -1143,6 +1143,7 @@ void Painter::DrawCheckBox(const D2D1_RECT_F& bounds, std::wstring_view text,
     D2D1_COLOR_F border;
     D2D1_COLOR_F fill;
     D2D1_COLOR_F foreground = state.enabled ? theme_->text : theme_->text_disabled;
+    const float hover = state.hover_progress >= 0.0f ? HoverProgress(bounds, state) : (state.hovered ? 1.0f : 0.0f);
     if (high_contrast_) {
         border = !state.enabled ? theme_->text_disabled
                  : state.checked ? theme_->accent : theme_->stroke_input_bottom;
@@ -1151,8 +1152,7 @@ void Painter::DrawCheckBox(const D2D1_RECT_F& bounds, std::wstring_view text,
     } else if (state.checked && state.enabled) {
         const AccentShades shades = DeriveAccentShades(theme_->accent);
         fill = state.pressed ? (dark_ ? shades.dark2 : shades.light2)
-               : state.hovered ? (dark_ ? shades.dark1 : shades.light1)
-                               : theme_->accent;
+               : InterpolateColor(theme_->accent, dark_ ? shades.dark1 : shades.light1, hover);
         border = fill;
     } else if (state.checked) {
         fill = dark_ ? Rgba(0xFFFFFF, 41) : Rgba(0x000000, 56);
@@ -1162,14 +1162,14 @@ void Painter::DrawCheckBox(const D2D1_RECT_F& bounds, std::wstring_view text,
                  : state.pressed ? Rgba(0xFFFFFF, 40) : Rgba(0xFFFFFF, 141);
         fill = !state.enabled ? Rgba(0x000000, 0)
                : state.pressed ? Rgba(0xFFFFFF, 18)
-               : state.hovered ? Rgba(0xFFFFFF, 11) : Rgba(0x000000, 26);
+               : InterpolateColor(Rgba(0x000000, 26), Rgba(0xFFFFFF, 11), hover);
     } else {
         border = !state.enabled ? Rgba(0x000000, 56)
                  : state.pressed ? Rgba(0x000000, 69)
-                 : state.hovered ? Rgba(0x000000, 143) : Rgba(0x000000, 122);
+                 : InterpolateColor(Rgba(0x000000, 122), Rgba(0x000000, 143), hover);
         fill = !state.enabled ? Rgba(0x000000, 0)
                : state.pressed ? Rgba(0x000000, 31)
-               : state.hovered ? Rgba(0x000000, 13) : Rgba(0x000000, 6);
+               : InterpolateColor(Rgba(0x000000, 6), Rgba(0x000000, 13), hover);
     }
     FillRoundedRect(box, radius, fill);
     StrokeRoundedRect(box, radius, border);

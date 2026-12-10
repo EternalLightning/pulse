@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "index_query.h"
+#include "../model/search_expression.h"
 
 namespace pulse::index {
 class ContentResultStore;

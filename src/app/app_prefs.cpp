@@ -152,6 +152,7 @@ void AppPrefs::ResetToDefaults() {
     terminal_shell = ops::TerminalShell::WindowsPowerShell;
     terminal_pwsh_path.clear();
     terminal_display = {};
+    terminal_panel_width = kDefaultTerminalPanelWidth;
     close_last_tab_window = false;
     keep_running_on_close = false;
     open_folders_in_pulse = false;
@@ -223,6 +224,7 @@ std::wstring AppPrefs::ToJson() const {
     out += L"\",\n  \"terminal_font_size\":" + std::to_wstring(terminal_display.font_size);
     out += L",\n  \"terminal_follow_directory\":";
     out += terminal_display.follow_directory ? L"true" : L"false";
+    out += L",\n  \"terminal_panel_width\":" + std::to_wstring(terminal_panel_width);
     out += L",\n  \"close_last_tab_window\":";
     out += close_last_tab_window ? L"true" : L"false";
     out += L",\n  \"keep_running_on_close\":";
@@ -367,7 +369,7 @@ std::wstring AppPrefs::ToJson() const {
     return out;
 }
 
-bool AppPrefs::FromJson(const std::wstring& json) {
+bool AppPrefs::FromJson(const std::wstring& json, int legacy_terminal_panel_width) {
     const pulse::json::Document doc(json);
     if (!doc.Is(pulse::json::Kind::Object)) return false;
     saves_enabled_ = true;
@@ -384,6 +386,9 @@ bool AppPrefs::FromJson(const std::wstring& json) {
     const int size = pulse::json::ExtractInt(doc, L"terminal_font_size", Display::kDefaultSize);
     terminal_display.font_size = size >= Display::kMinSize && size <= Display::kMaxSize ? size : Display::kDefaultSize;
     terminal_display.follow_directory = pulse::json::ExtractBool(doc, L"terminal_follow_directory", true);
+    const int width = pulse::json::ExtractInt(doc, L"terminal_panel_width", legacy_terminal_panel_width);
+    terminal_panel_width = width >= static_cast<int>(ui::kDetailsMinWidthDip) &&
+        width <= static_cast<int>(ui::kPanelWidthMaxDip) ? width : legacy_terminal_panel_width;
     close_last_tab_window = pulse::json::ExtractBool(doc, L"close_last_tab_window", false);
     keep_running_on_close = pulse::json::ExtractBool(doc, L"keep_running_on_close", false);
     open_folders_in_pulse = pulse::json::ExtractBool(doc, L"open_folders_in_pulse", false);
@@ -670,10 +675,11 @@ bool ParseWallpaperVisibility(std::wstring_view text, int& percent) noexcept {
     return true;
 }
 
-bool AppPrefs::Load() {
+bool AppPrefs::Load(int legacy_terminal_panel_width) {
     saves_enabled_ = false;
     save_due_ = 0;
     had_file = false;
+    terminal_panel_width = legacy_terminal_panel_width;
     const std::wstring dir = GetPulseDataDir();
     if (dir.empty()) {
         launch_on_startup = ReadLaunchOnStartup();
@@ -686,7 +692,7 @@ bool AppPrefs::Load() {
     const bool missing = attrs == INVALID_FILE_ATTRIBUTES &&
         (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
     had_file = attrs != INVALID_FILE_ATTRIBUTES;
-    const bool loaded = ReadUtf8File(path, json) && FromJson(json);
+    const bool loaded = ReadUtf8File(path, json) && FromJson(json, legacy_terminal_panel_width);
     saves_enabled_ = loaded || missing;
     const std::wstring startup_command = ReadStartupCommand();
     launch_on_startup = !startup_command.empty();

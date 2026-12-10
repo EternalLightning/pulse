@@ -8,7 +8,7 @@
 #include <string>
 #include <memory>
 #include <windows.h>
-#include "../common/image_open_context.h"
+#include "../model/image_open_context.h"
 
 namespace pulse::ops {
 

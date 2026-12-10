@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "app_ui_schedule.h"
 #include "details_columns_ui.h"
-#include "app_internal.h"
+#include "app_commands.h"
+#include "app_navigation.h"
+#include "app_runtime.h"
 #include "../ui/details_column_labels.h"
 
 namespace pulse {

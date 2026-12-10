@@ -25,7 +25,7 @@ void ClearDropFeedback(AppState& s);
 std::wstring BaseName(const std::wstring& path);
 bool PointOnPaneHeader(const AppState& s, const ui::WindowViewModel& vm,
                               int pane_index, float x, float y);
-std::wstring HeaderDropHint(const std::vector<std::wstring>& sources);
+void HandleHeaderDropResult(AppState& s);
 DWORD ResolveDropTarget(AppState& s, const std::vector<std::wstring>& sources,
                                POINT pt, DWORD key_state, DWORD allowed, DWORD preferred = 0);
 std::wstring ResolveVirtualDropTarget(AppState& s, POINT pt, DWORD key_state,

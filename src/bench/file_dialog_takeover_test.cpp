@@ -225,10 +225,17 @@ int NativeFixture(const std::wstring& directory, NativeCase test) {
 
 bool LocalPickerCase(const std::filesystem::path& folder) {
     pulse::storage::OverrideDefaultRootForTesting((folder / L"profile").wstring());
+    const auto opened = folder / L"Open tab";
+    if (!std::filesystem::create_directory(opened)) return false;
     auto state = std::make_unique<pulse::AppState>();
     const HWND owner = CreateFocusOwner();
     if (!owner) return false;
     SetWindowLongPtrW(owner, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state.get()));
+    state->core.windows.Add(owner, state.get());
+    state->window_tabs.NewTab(opened.wstring());
+    const auto cloud_count = pulse::app::LoadFilePickerPlaces([] { return false; }).onedrive.size();
+    // The sidebar starts at 100 DIP, with 30 DIP rows and a 12 DIP gap between groups.
+    const int tab_y = cloud_count ? 127 + 30 * static_cast<int>(cloud_count) : 115;
     constexpr wchar_t title[] = L"Pulse fixture - internal folder";
     bool observed = false;
     std::jthread driver([&] {
@@ -237,9 +244,19 @@ bool LocalPickerCase(const std::filesystem::path& folder) {
             picker = Find(L"PulseFilePicker", title, GetCurrentProcessId());
             return picker && GetWindow(picker, GW_OWNER) == owner && !IsWindowEnabled(owner);
         }, 4000);
+        if (observed) {
+            const auto dpi = pulse::compat::WindowDpi(picker);
+            const auto point = MAKELPARAM(MulDiv(75, dpi, 96), MulDiv(tab_y, dpi, 96));
+            observed = WaitFor([&] {
+                if (FindFilename(picker, opened.c_str())) return true;
+                PostMessageW(picker, WM_LBUTTONDOWN, MK_LBUTTON, point);
+                PostMessageW(picker, WM_LBUTTONUP, 0, point);
+                return false;
+            }, 4000);
+        }
         if (observed && WaitFor([&] {
                 if (!IsWindow(picker)) return true;
-                PostMessageW(picker, WM_KEYDOWN, VK_RETURN, 1);
+                ClickPickerButton(picker, 60, 30, true);
                 return false;
             }, 4000)) return;
         observed = false;
@@ -249,7 +266,7 @@ bool LocalPickerCase(const std::filesystem::path& folder) {
     auto selected = folder.wstring();
     const bool chosen = pulse::PickFolder(owner, selected, title);
     driver.join();
-    const bool passed = observed && chosen && selected == folder.wstring() &&
+    const bool passed = observed && chosen && selected == opened.wstring() &&
         IsWindowEnabled(owner) && !FindWindowW(L"PulseFilePicker", title);
     DestroyWindow(owner);
     return passed;
@@ -1339,7 +1356,8 @@ bool ShortcutLocationCase(const std::filesystem::path& target) {
     });
     if (worker) DispatchMenuCommand(*state, app::CmdOpenShortcutLocation);
     const bool passed = worker && tab.current_path == fs::NormalizePath(target.wstring()) &&
-        tab.pending_selected_name == L"sample.txt" && WaitFor([&] { return enumerated.load(); }, 4000);
+        tab.pending_launched_file.path == fs::NormalizePath((target / L"sample.txt").wstring()) &&
+        WaitFor([&] { return enumerated.load(); }, 4000);
     state->worker.Stop();
     DestroyWindow(state->hwnd);
     state->hwnd = nullptr;
@@ -1715,7 +1733,7 @@ int wmain(int argc, wchar_t** argv) {
         const bool passed = SUCCEEDED(ole) && LocalPickerCase(folder);
         const bool address = SUCCEEDED(ole) && PickerBreadcrumbCase(folder);
         if (SUCCEEDED(ole)) OleUninitialize();
-        std::printf("[%s] Internal picker runs in-process, accepts a folder and restores its modal owner\n",
+        std::printf("[%s] Internal picker navigates from the open-tabs sidebar, accepts the folder and restores its modal owner\n",
             passed ? "PASS" : "FAIL");
         return passed && address ? 0 : 1;
     }

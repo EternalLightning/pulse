@@ -155,7 +155,9 @@ void MainRenderer::DrawCommandBar(const WindowViewModel& vm, const D2D1_RECT_F& 
     auto* dc = compositor_->Dc();
     const float left = EffectiveSidebarWidth(rect.right);
     const bool compact = rect.right-left < 600*scale_;
-    const auto layout = MakeToolbarLayout(rect.right,scale_,title_bar_height_,margin_,NewButtonWidthPx(compact),left,vm.pane.filter_expand,vm.archive_view,vm.pane.is_recycle,vm.toolbar_order);
+    const float archive_opacity = archive_toolbar_motion_.value;
+    const auto layout = MakeToolbarLayout(rect.right,scale_,title_bar_height_,margin_,NewButtonWidthPx(compact),left,
+        vm.pane.filter_expand,vm.archive_view || archive_opacity > 0.0f,vm.pane.is_recycle,vm.toolbar_order);
     MakeBrush(dc,theme.stroke_divider,brStrokeDivider_);
     FillRect(dc,brStrokeDivider_.get(),left+margin_,title_bar_height_+44*scale_,rect.right-left-2*margin_,scale_);
     constexpr float icon_slot_dip = 18.0f;
@@ -251,9 +253,22 @@ void MainRenderer::DrawCommandBar(const WindowViewModel& vm, const D2D1_RECT_F& 
         button.state.enabled=enabled;
         painter_.DrawButton(button);
     };
-    if (vm.archive_view) {
-        contextual_button(layout.extract,HitTestResult::Extract,l10n::Get(l10n::StringId::ArchiveExtract).c_str(),vm.pane.selected_count>0);
-        contextual_button(layout.extract_all,HitTestResult::ExtractAll,l10n::Get(l10n::StringId::ArchiveExtractAll).c_str(),!vm.pane.loading);
+    if (archive_opacity > 0.0f && (layout.extract.right > 0.0f || layout.extract_all.right > 0.0f ||
+            layout.archive_add.right > 0.0f || layout.archive_delete.right > 0.0f)) {
+        if (archive_opacity < 1.0f) {
+            const auto bounds = D2D1::RectF(left + margin_, layout.overflow.top, layout.sort.left, layout.overflow.bottom);
+            dc->PushLayer(D2D1::LayerParameters(bounds, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                D2D1::Matrix3x2F::Identity(), archive_opacity), nullptr);
+        }
+        contextual_button(layout.extract, HitTestResult::Extract,
+            (l10n::Get(l10n::StringId::ArchiveExtract) + L"…").c_str(), vm.archive_view && vm.pane.selected_count > 0);
+        contextual_button(layout.extract_all, HitTestResult::ExtractAll,
+            (l10n::Get(l10n::StringId::ArchiveExtractAll) + L"…").c_str(), vm.archive_view && !vm.pane.loading);
+        contextual_button(layout.archive_add, HitTestResult::ArchiveAdd,
+            l10n::Pick(L"添加…", L"Add…"), vm.can_edit_archive);
+        contextual_button(layout.archive_delete, HitTestResult::ArchiveDelete,
+            l10n::Pick(L"删除…", L"Delete…"), vm.can_edit_archive && vm.pane.selected_count > 0);
+        if (archive_opacity < 1.0f) dc->PopLayer();
     }
     if (vm.pane.is_recycle) {
         contextual_button(layout.empty_recycle,HitTestResult::EmptyRecycle,

@@ -7,6 +7,8 @@
 #include "../app/shell_selection.h"
 #include "../app/archive_navigation.h"
 #include "../common/localization.h"
+#include "../ui/date_groups.h"
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <map>
@@ -123,12 +125,12 @@ int main() {
     StartLoadingPath(s, *tab, folder);
     tab->pending_generation = 40;
     SelectLaunchedFile(s, target);
-    Check(tab->pending_selected_names == std::vector<std::wstring>{L"launched.txt"} && tab->pending_ensure_selection_visible,
+    Check(tab->pending_launched_file.path == target.file_path,
         "cold file launch queues delayed selection while loading");
     app::WorkResult stale{};
     stale.path = folder; stale.generation = 39; stale.snapshot = Listing(folder);
     ApplyWorkerResult(s, stale);
-    Check(tab->pending_generation == 40 && !tab->snapshot && !tab->pending_selected_names.empty(),
+    Check(tab->pending_generation == 40 && !tab->snapshot && tab->pending_launched_file.path == target.file_path,
         "stale loading result cannot consume launch selection intent");
     app::WorkResult loaded{};
     loaded.path = folder; loaded.generation = 40; loaded.snapshot = Listing(folder);
@@ -160,12 +162,108 @@ int main() {
     StartLoadingPath(s, *tab, app::MakeHomePath());
     loaded.generation = 43;
     ApplyWorkerResult(s, loaded);
-    Check(tab->current_path == app::MakeHomePath() && tab->pending_selected_names.empty(),
+    Check(tab->current_path == app::MakeHomePath() && tab->pending_launched_file.path.empty(),
         "navigation cancels launch intent and late old-folder completion");
+
     const auto archive = directory / L"archive.zip";
     created = CreateFileW(archive.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (created != INVALID_HANDLE_VALUE) CloseHandle(created);
     Check(IsArchiveView(ResolveOpenTarget(archive.wstring()).folder), "archive file keeps special archive-view launch convention");
+
+    auto published = std::make_shared<std::vector<fs::DirEntry>>(*Listing(folder));
+    published->pop_back();
+    published->front().name = L"archive.zip";
+    published->front().full_path = archive.wstring();
+    tab->current_path = folder;
+    tab->SetSnapshot(published);
+    tab->SelectOnly(0);
+    Check(s.worker.Start([&](app::WorkResult result) { PostWorkerResult(s, std::move(result)); }),
+        "started worker for a reused folder with a stale listing");
+    SelectLaunchedFile(s, target);
+    Check(tab == ActiveTab(s) && tab->pending_generation && tab->IsSelected(0) &&
+        tab->pending_launched_file.path == target.file_path,
+        "opening a missing row in a reused tab schedules a refresh and retains its current selection");
+    RefreshPath(s, folder);
+    const auto wait_for_selection = [&] {
+        const ULONGLONG deadline = GetTickCount64() + 5000;
+        while (tab->pending_generation && GetTickCount64() < deadline) {
+            ProcessPendingResults(s);
+            if (tab->pending_generation) Sleep(1);
+        }
+        return !tab->pending_generation && tab->SelectedCount() == 1 && tab->selected_index >= 0 &&
+            tab->EntryAt(static_cast<size_t>(tab->selected_index)).name == L"launched.txt" &&
+            tab->pending_launched_file.path.empty();
+    };
+    Check(wait_for_selection(), "a replacement refresh still applies the launched-file selection");
+
+    tab->SetSnapshot(published);
+    tab->SelectOnly(0);
+    app::WorkResult before_launch;
+    before_launch.path = folder;
+    before_launch.snapshot = published;
+    before_launch.generation = tab->applied_generation;
+    tab->pending_generation = before_launch.generation;
+    SelectLaunchedFile(s, target);
+    ApplyWorkerResult(s, before_launch);
+    Check(tab->pending_generation > before_launch.generation && wait_for_selection(),
+        "an in-flight listing that missed the file is followed by a fresh enumeration");
+
+    tab->group_mode = ui::GroupMode::Type;
+    tab->view_mode = ui::ViewMode::Details;
+    auto grouped_rows = std::make_shared<std::vector<fs::DirEntry>>(*Listing(folder));
+    grouped_rows->front() = published->front();
+    const auto grouped = ui::BuildGroupedView(grouped_rows, nullptr,
+        ui::GroupMode::Type, ui::SortDirection::Asc, {});
+    const int zip_row = grouped.source_to_view.front();
+    const auto zip_group = std::ranges::find_if(grouped.groups, [&](const auto& group) {
+        return zip_row >= group.first && zip_row < group.first + group.count;
+    });
+    Check(grouped.groups.size() == 2 && zip_group != grouped.groups.end(), "prepare independent ZIP and text groups");
+    if (zip_group != grouped.groups.end()) {
+        tab->file_groups.Set(std::make_shared<const std::vector<ui::DateGroup>>(grouped.groups),
+            static_cast<int>(zip_group - grouped.groups.begin()), true, 0, false);
+        tab->SetSnapshot(nullptr);
+        tab->loading = true;
+        app::WorkResult first_grouped_listing;
+        first_grouped_listing.path = folder;
+        first_grouped_listing.snapshot = grouped_rows;
+        first_grouped_listing.generation = tab->applied_generation + 1;
+        first_grouped_listing.sort_column = tab->sort_column;
+        first_grouped_listing.sort_direction = tab->sort_direction;
+        tab->pending_generation = first_grouped_listing.generation;
+        SelectLaunchedFile(s, target);
+        ApplyWorkerResult(s, first_grouped_listing);
+        Check(tab->pending_launched_file.waiting_for_projection && !tab->IsSelected(1),
+            "fresh listing retains the external selection until groups are published");
+        PrepareViewState(s);
+        Check(tab->IsSelected(1) && !tab->EntryVisible(0) && tab->pending_launched_file.path.empty(),
+            "published groups select the external file in the expanded group");
+
+        tab->SetSnapshot(grouped_rows);
+        SelectLaunchedFile(s, {folder, archive.wstring(), L"archive.zip"});
+        PrepareViewState(s);
+        Check(!tab->IsSelected(0) && !tab->EntryVisible(0) && tab->pending_launched_file.path.empty(),
+            "a file in a collapsed group stays unselected");
+
+        auto large_rows = std::make_shared<std::vector<fs::DirEntry>>(*grouped_rows);
+        large_rows->resize(16'384, grouped_rows->front());
+        for (size_t i = grouped_rows->size(); i < large_rows->size(); ++i) {
+            auto& entry = (*large_rows)[i];
+            entry.name = L"group-" + std::to_wstring(i) + L".zip";
+            entry.full_path = folder + L"\\" + entry.name;
+        }
+        tab->SetSnapshot(std::move(large_rows));
+        SelectLaunchedFile(s, target);
+        PrepareViewState(s);
+        Check(tab->pending_launched_file.waiting_for_projection && tab->pending_view_projection,
+            "large grouped listing defers the external selection to the projection worker");
+        const ULONGLONG deadline = GetTickCount64() + 5000;
+        while (!app::PaneProjectionReady(*tab) && GetTickCount64() < deadline) Sleep(1);
+        PrepareViewState(s);
+        Check(tab->IsSelected(1) && !tab->EntryVisible(0) && tab->pending_launched_file.path.empty(),
+            "background projection selects the expanded-group file after publication");
+    }
+    s.worker.Stop();
 
     // This is the exact selection/guard implementation used before takeover ACK.
     app::Tab destination;
@@ -211,6 +309,14 @@ int main() {
     destination.net_readonly = false;
     Check(!app::ApplyShellSelection(destination, places, {L"C:\\fixture\\missing.txt"}, flags, rows),
         "missing target refuses takeover ACK");
+    auto distinct = std::make_shared<std::vector<fs::DirEntry>>(*destination.snapshot);
+    (*distinct)[0].name = L"Launched.txt";
+    (*distinct)[0].full_path = destination.current_path + L"\\Launched.txt";
+    destination.SetSnapshot(distinct);
+    Check(app::ApplyShellSelection(destination, places, selected, flags, rows) && destination.IsSelected(1),
+        "case-exact path takes precedence over an earlier case-only sibling");
+    Check(!app::ApplyShellSelection(destination, places, {L"C:\\fixture\\LAUNCHED.TXT"}, flags, rows),
+        "ambiguous case-insensitive path refuses takeover ACK");
     destination.snapshot_path = L"C:\\different";
     Check(!app::ApplyShellSelection(destination, places, selected, flags, rows), "wrong snapshot identity refuses takeover ACK");
     destination.current_path.clear(); destination.snapshot_path.clear();

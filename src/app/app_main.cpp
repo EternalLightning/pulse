@@ -4,6 +4,9 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "archive_navigation.h"
+#include "../ui/operation_center.h"
+#include "git_status_ui.h"
+#include "archive_commands.h"
 #include "context_menu_settings_drag.h"
 #include "command_catalog.h"
 #include "system_ctx_preview_drag.h"
@@ -11,6 +14,7 @@
 #include "app_terminal.h"
 #include "file_dialog_bridge_host.h"
 #include "file_picker_tabs.h"
+#include "link_creation_tool.h"
 #include "../common/file_dialog_registration.h"
 #include "../ops/operation_journal_paths.h"
 #include "drive_label_rename.h"
@@ -30,6 +34,7 @@
 #include "app_hover.h"
 #include "app_column_view.h"
 #include "app_pane_tools.h"
+#include "link_creation_tool.h"
 #include "../ui/animation_clock.h"
 #include "sidebar_resize.h"
 #include "../ui/device_crumbs.h"
@@ -247,6 +252,10 @@ bool Render(AppState& s, bool schedule_frame) {
     RefreshStationaryHover(s, vm);
 
     D2D1_RECT_F rect = D2D1::RectF(0, 0, (float)s.compositor.Width(), (float)s.compositor.Height());
+    if (vm.settings_open && vm.settings_page == 12 && vm.settings_scroll > 0.0f) {
+        s.settings.SetScroll(vm.settings_scroll, s.renderer.SettingsMaxScroll(vm, rect.right, rect.bottom));
+        vm.settings_scroll = s.settings.scroll();
+    }
     frame_profile.Mark(profile::FramePhase::Prepare);
     s.renderer.Render(vm, rect, theme);
     s.hitTestVm = std::move(vm);
@@ -286,6 +295,7 @@ bool Render(AppState& s, bool schedule_frame) {
     if (!s.tagRenameId.empty()) LayoutTagRenameOverlay(s);
     if (s.addressEditing) LayoutAddressEditor(s);
     if (s.filterEditing) LayoutFilterEditor(s);
+    LayoutLinkCreationEditor(s);
     CompleteFilterFocus(s);
 
     if (s.shot.active && !s.timing.first_frame_recorded) {
@@ -341,7 +351,7 @@ static void RestoreWindowPreferences(AppState& state, const app::WindowSessionSn
     state.detailsPreviewExpansion = session.details_preview_only ? 1.0f : 0.0f;
     state.detailsPanelWidth = static_cast<float>(session.details_panel_width);
     state.renderer.SetDetailsPanelWidth(state.detailsPanelWidth);
-    state.core.terminal_panel_width = static_cast<float>(session.terminal_panel_width);
+    state.appPrefs.terminal_panel_width = session.terminal_panel_width;
     if (state.darkMode) state.themeOverride = ui::ThemeMode::Dark;
 }
 
@@ -361,7 +371,7 @@ static app::WindowSessionSnapshot CaptureWindowPreferences(AppState& s, HWND hwn
     snap.details_preview_only = s.detailsPreviewOnly;
     snap.details_preview = s.detailsPreviewEnabled;
     snap.details_panel_width = static_cast<int>(std::lround(s.detailsPanelWidth));
-    snap.terminal_panel_width = static_cast<int>(std::lround(s.core.terminal_panel_width));
+    snap.terminal_panel_width = s.appPrefs.terminal_panel_width;
     return snap;
 }
 
@@ -372,6 +382,16 @@ static void SaveApplicationPreferences(AppState& s, HWND hwnd, bool save_window)
     s.places.Save();
     s.ctxMenuPrefs.Save();
     s.appPrefs.Save();
+}
+
+constexpr UINT kRunArchiveShellAction = WM_APP + 115;
+
+bool QueueArchiveShellAction(AppState& state, app::ArchiveShellRequest request) {
+    if (state.exit_requested || state.core.exiting) return false;
+    state.archive_shell_requests.push_back(std::move(request));
+    if (state.archive_shell_active || PostMessageW(state.hwnd, kRunArchiveShellAction, 0, 0)) return true;
+    state.archive_shell_requests.pop_back();
+    return false;
 }
 
 LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -508,7 +528,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             s->places.persist = false;
             s->appPrefs.persist = false;
         }
-        if (!s->core.shared_preferences_loaded) s->appPrefs.Load();
+        if (!s->core.shared_preferences_loaded) s->appPrefs.Load(s->appPrefs.terminal_panel_width);
         app::ConfigureCommandShortcuts(s->appPrefs.command_shortcuts);
         if (s->shot.active && l10n::IsLanguageId(s->shot.language) &&
             s->shot.language != L"system")
@@ -776,7 +796,6 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         s->renderer.SetDetailsPanelVisible(s->showDetailsPanel);
         s->renderer.SetDetailsPanelWidth(s->detailsPanelWidth);
-        s->renderer.SetTerminalPanelWidth(s->core.terminal_panel_width);
         SyncUiScheduling(*s);
         // WM_TIMER runs behind paint and input. Hidden tray starts still finish
         // their services without requiring a first paint.
@@ -1041,9 +1060,14 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         auto* cds = reinterpret_cast<COPYDATASTRUCT*>(lParam);
         if (cds && cds->dwData == app::kPickerTabsRequest)
             return s && !s->core.exiting && !s->isolatedTest && !cds->cbData && app::PublishPickerTabs(*s);
+        if (!s || s->core.exiting) return FALSE;
+        if (cds && cds->dwData == app::SingleInstanceCoordinator::ArchiveShellMessageId()) {
+            auto request = app::SingleInstanceCoordinator::DecodeArchiveShellAction(cds);
+            AppState* recent = s->core.windows.MostRecent();
+            return request && QueueArchiveShellAction(recent ? *recent : *s, std::move(*request));
+        }
         std::wstring path;
-        if (!s || !app::SingleInstanceCoordinator::DecodeOpenPath(cds, path)) return FALSE;
-        if (s->core.exiting) return FALSE;
+        if (!app::SingleInstanceCoordinator::DecodeOpenPath(cds, path)) return FALSE;
         if (path.empty()) {
             AppState* recent = s->core.windows.MostRecent();
             AppState& target = recent ? *recent : *s;
@@ -1052,6 +1076,19 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return TRUE;
         }
         return RouteExternalFolderOpen(*s, path) ? TRUE : FALSE;
+    }
+
+    case kRunArchiveShellAction: {
+        if (!s || s->archive_shell_active) return 0;
+        s->archive_shell_active = true;
+        while (!s->archive_shell_requests.empty() && !s->exit_requested && !s->core.exiting) {
+            auto request = std::move(s->archive_shell_requests.front());
+            s->archive_shell_requests.pop_front();
+            RestoreAppWindow(*s);
+            RunArchiveShellAction(*s, request.action, request.path);
+        }
+        s->archive_shell_active = false;
+        return 0;
     }
 
     case app::kSystemIntegrationMessage:
@@ -1088,6 +1125,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (s->hwndRenameEdit) SendMessageW(s->hwndRenameEdit, WM_SETFONT, (WPARAM)s->editFont, TRUE);
         if (s->hwndTagRenameEdit) SendMessageW(s->hwndTagRenameEdit, WM_SETFONT, (WPARAM)s->editFont, TRUE);
         if (s->hwndFilterEdit) SendMessageW(s->hwndFilterEdit, WM_SETFONT, (WPARAM)s->editFont, TRUE);
+        UpdateLinkCreationEditorFont(*s);
         if (s->addressEditing) LayoutAddressEditor(*s);
         if (!s->tagRenameId.empty()) LayoutTagRenameOverlay(*s);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1580,6 +1618,8 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return HandleKeyDown(s, hwnd, msg, wParam, lParam);
 
     case WM_COMMAND: {
+        if (s && lParam && HIWORD(wParam) == EN_CHANGE && SyncLinkCreationEdit(*s, reinterpret_cast<HWND>(lParam)))
+            return 0;
         if (s && reinterpret_cast<HWND>(lParam) == s->hwndFilterEdit &&
             HIWORD(wParam) == EN_CHANGE) {
             SyncFilterEditor(*s);
@@ -1623,159 +1663,9 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
 
-    case WM_OPS_NOTIFY: {
-        if (s) {
-            for (const auto& error : s->ops.DrainShellLaunchErrors())
-                s->notification_toast.ShowError(hwnd, l10n::Get(l10n::StringId::Open), error);
-            UpdateOperationWindow(*s, !s->exit_requested && !s->lockedOperationPromptActive &&
-                !s->permissionOperationPromptActive);
-            const ops::OpStatus st = s->ops.Status();
-            if (s->ops.TakeCtxInvokeDone()) {
-                if (app::Tab* tab = ActiveTab(*s)) s->store.MarkDirty(tab->current_path);
-                RefreshActiveTab(*s, RefreshReason::ShellNotification);
-                ScheduleRecycleRefresh(*s);
-                RefreshRecycleViews(*s, false);
-            }
-            if (st.completed_ops != s->opsCompleted) {
-                const uint64_t finished_count = st.completed_ops - s->opsCompleted;
-                s->opsCompleted = st.completed_ops;
-                const auto completions = s->ops.DrainCompletions();
-                const uint64_t refused = st.deletes_without_mutation - s->deletesWithoutMutation;
-                s->deletesWithoutMutation = st.deletes_without_mutation;
-                const bool refresh_view = !completions.empty() || finished_count > refused;
-                for (const auto& outcome : s->ops.DrainDeleteOutcomes()) {
-                    if (!s->previewDeleteIntent || s->previewDeleteIntent->task_id != outcome.task_id) continue;
-                    if (outcome.mutated) s->previewDeleteIntent->succeeded = true;
-                    else if (!outcome.uncertain) s->previewDeleteIntent.reset();
-                }
-                std::vector<std::wstring> tag_metadata_paths;
-                for (const auto& completed : completions) {
-                    if (completed.volume_label && !completed.sources.empty()) {
-                        continue;
-                    }
-                    // Ask for confirmed index changes on the next tick. Keep any
-                    // in-flight request and never invent a deletion before capture.
-                    s->changes.last_query = 0;
-                    s->changes.last_detail_refresh = 0;
-                    // Invalidate both sides of every successful mutation. The
-                    // focused tab refreshes below; background tabs must not
-                    // reuse a stale snapshot when they are shown later.
-                    for (const auto& source : completed.sources) {
-                        const std::wstring parent = fs::ParentPath(source);
-                        if (!parent.empty()) s->store.MarkDirty(parent);
-                    }
-                    for (const auto& destination : completed.destinations) {
-                        const std::wstring parent = fs::ParentPath(destination);
-                        if (!parent.empty()) s->store.MarkDirty(parent);
-                    }
-                    if (completed.type == ops::OpType::CreateFolder ||
-                        completed.type == ops::OpType::CreateTextFile) {
-                        for (const auto& source : completed.sources)
-                            QueueCreatedItemReveal(*s, source);
-                    } else if (completed.type == ops::OpType::Copy) {
-                        for (size_t i = 0; i < completed.sources.size() &&
-                                           i < completed.destinations.size(); ++i) {
-                            s->places.CloneAssignments(completed.sources[i],
-                                                       completed.destinations[i]);
-                            tag_metadata_paths.push_back(completed.destinations[i]);
-                        }
-                    } else if (completed.type == ops::OpType::Move ||
-                               completed.type == ops::OpType::Rename ||
-                               completed.type == ops::OpType::BatchRename) {
-                        for (size_t i = 0; i < completed.sources.size() &&
-                                           i < completed.destinations.size(); ++i) {
-                            if (completed.type == ops::OpType::Rename ||
-                                completed.type == ops::OpType::BatchRename) {
-                                const auto parent = fs::ParentPath(completed.sources[i]);
-                                if (_wcsicmp(parent.c_str(), fs::ParentPath(completed.destinations[i]).c_str()) == 0) {
-                                    ForEachPane(*s, [&](app::Pane& pane) {
-                                        auto* tab = pane.ActiveTab();
-                                        if (!tab) return;
-                                        if (tab->FlatView()) {
-                                            const auto source = fs::NormalizePath(completed.sources[i]);
-                                            if (!pulse::path::RelativeDescendantPath(tab->current_path, source).empty())
-                                                tab->HoldEntryRename(source, fs::NormalizePath(completed.destinations[i]));
-                                        } else if (_wcsicmp(tab->current_path.c_str(), parent.c_str()) == 0) {
-                                            tab->HoldEntryRename(PathFindFileNameW(completed.sources[i].c_str()),
-                                                                 PathFindFileNameW(completed.destinations[i].c_str()));
-                                        }
-                                    });
-                                }
-                            }
-                            s->places.RemapPaths(completed.sources[i],
-                                                 completed.destinations[i]);
-                            tag_metadata_paths.push_back(completed.destinations[i]);
-                        }
-                        if (completed.type == ops::OpType::Move &&
-                            s->pendingCutClipboardSequence != 0 &&
-                            completed.cut_clipboard_sequence == s->pendingCutClipboardSequence) {
-                            s->completedCutClipboardPaths.insert(
-                                s->completedCutClipboardPaths.end(), completed.sources.begin(),
-                                completed.sources.end());
-                            auto expected = s->pendingCutClipboardPaths;
-                            for (auto& path : expected) path = fs::NormalizePath(std::move(path));
-                            if (ops::CutPasteMovedAllPaths(expected, s->completedCutClipboardPaths)) {
-                                ops::CompleteCutClipboard(s->pendingCutClipboardSequence,
-                                                          s->pendingCutClipboardPaths);
-                                s->pendingCutClipboardSequence = 0;
-                                s->pendingCutClipboardPaths.clear();
-                                s->completedCutClipboardPaths.clear();
-                            }
-                        }
-                    } else if (completed.type == ops::OpType::RecycleDelete ||
-                               completed.type == ops::OpType::RealDelete) {
-                        for (const auto& source : completed.sources)
-                            s->places.RemoveAssignments(source, true);
-                        s->duplicateScan.RemoveDeleted(completed.sources);
-                        s->tray.RemoveDeleted(completed.sources);
-                    }
-                    if (completed.type == ops::OpType::RecycleDelete ||
-                        completed.type == ops::OpType::RealDelete ||
-                        completed.type == ops::OpType::RestoreRecycle ||
-                        completed.type == ops::OpType::EmptyRecycle) {
-                        bool recycle_visible = false;
-                        ForEachPane(*s, [&](app::Pane& pane) {
-                            if (IsRecycleTab(pane.ActiveTab())) recycle_visible = true;
-                        });
-                        const auto n = static_cast<int64_t>(completed.sources.size());
-                        ScheduleRecycleRefresh(*s);
-                        if (completed.type == ops::OpType::RecycleDelete)
-                            BumpRecycleOccupancy(*s, n);
-                        else if (completed.type == ops::OpType::EmptyRecycle)
-                            ClearRecycleOccupancy(*s);
-                        else if (completed.type == ops::OpType::RestoreRecycle ||
-                                 (completed.type == ops::OpType::RealDelete &&
-                                  recycle_visible))
-                            BumpRecycleOccupancy(*s, -n);
-                        RefreshRecycleViews(*s, false);
-                    }
-                    if (completed.type == ops::OpType::Copy || completed.type == ops::OpType::Move)
-                        QueueTransferredItemsReveal(*s, completed.destinations);
-                    RefreshStarredViews(*s);
-                    RefreshRecentViews(*s);
-                }
-                if (!tag_metadata_paths.empty())
-                    QueueTagAds(*s, BuildTagAdsUpdates(s->places, tag_metadata_paths, true));
-                // An op finished: refresh the view (watcher also fires, this is immediate).
-                app::Tab* tab = ActiveTab(*s);
-                if (tab && refresh_view) {
-                    s->store.MarkDirty(tab->current_path);
-                    RefreshActiveTab(*s, RefreshReason::OperationCompleted);
-                }
-                for (const auto& completed : completions) {
-                    if (completed.volume_label && !completed.sources.empty())
-                        ApplyDriveLabelRename(*s, completed.sources.front(), *completed.volume_label);
-                }
-                if (s->previewDeleteIntent && s->previewDeleteIntent->succeeded) SyncQuickPreview(*s);
-            }
-            PumpPermissionOperationPrompt(*s);
-            if (!s->permissionOperationPromptActive) PumpLockedOperationPrompt(*s);
-            SyncOperationCenters(*s);
-            RefreshOpenCtxMenu(*s);
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
+    case WM_OPS_NOTIFY:
+        if (s) HandleOperationNotification(*s, hwnd);
         return 0;
-    }
 
     case WM_SHELLCTX_ITEMS: {
         auto* payload = reinterpret_cast<ShellCtxItemsPayload*>(lParam);
@@ -1817,6 +1707,10 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_PANE_TOOLS_RESULT:
         if (s) ApplyPaneToolsResults(*s, wParam);
+        return 0;
+
+    case WM_LINK_CREATION_RESULT:
+        if (s) ApplyLinkCreationResults(*s, wParam);
         return 0;
 
     case WM_CLIPBOARD_PASTE_RESULT:
@@ -2054,6 +1948,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (s->shell_registry_mailbox) s->shell_registry_mailbox->Close();
             if (s->clipboard_paste_mailbox) s->clipboard_paste_mailbox->Close();
             if (s->details_attribute_mailbox) s->details_attribute_mailbox->Close();
+            CloseLinkCreation(*s);
             if (s->shortcut_drop_mailbox) s->shortcut_drop_mailbox->Close();
             if (s->external_open_mailbox) s->external_open_mailbox->Close();
             if (s->dup_volumes_mailbox) s->dup_volumes_mailbox->Close();
@@ -2092,6 +1987,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (s->shell_registry_mailbox) s->shell_registry_mailbox->Close();
             if (s->clipboard_paste_mailbox) s->clipboard_paste_mailbox->Close();
             if (s->details_attribute_mailbox) s->details_attribute_mailbox->Close();
+            CloseLinkCreation(*s);
             if (s->shortcut_drop_mailbox) s->shortcut_drop_mailbox->Close();
             if (s->external_open_mailbox) s->external_open_mailbox->Close();
             if (s->dup_volumes_mailbox) s->dup_volumes_mailbox->Close();
@@ -2421,6 +2317,12 @@ bool SkipSingletonFromArgv() {
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
+    std::optional<app::ArchiveShellRequest> archive_request;
+    if (__argc >= 2 && wcscmp(__wargv[1], app::kArchiveShellArgument) == 0) {
+        if (__argc != 4) return ERROR_INVALID_PARAMETER;
+        archive_request = app::ParseArchiveShellRequest(__wargv[2], __wargv[3]);
+        if (!archive_request) return ERROR_INVALID_PARAMETER;
+    }
     if (__argc >= 2 && wcscmp(__wargv[1], L"--picker-host") == 0) {
         pulse::compat::EnableDpiAwareness();
         return __argc >= 4 && __argc <= 6
@@ -2430,19 +2332,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     }
     if (__argc == 2 && wcscmp(__wargv[1], L"--unregister-file-dialog-bridge") == 0)
         return static_cast<int>(pulse::dialog_bridge::DisableFor(app::SystemFileDialogBridgePath(app::SystemExecutablePath())));
+    for (int i = 1; i < __argc; ++i) {
+        if (wcscmp(__wargv[i], L"--restore-file-manager") != 0) continue;
+        const auto exe = app::SystemExecutablePath();
+        const auto result = i + 1 < __argc && wcscmp(__wargv[i + 1], L"--interactive-user") == 0
+            ? app::RestoreInteractiveDefaultFileManager(exe) : app::RestoreDefaultFileManager(exe);
+        // A later third-party association is deliberately preserved on uninstall.
+        return static_cast<int>(result.error);
+    }
     pulse::crash::Initialize({pulse::crash::ProcessRole::App, false, {}});
     if (__argc > 1 && wcscmp(__wargv[1], L"--file-operation-worker") == 0)
         return ERROR_NOT_SUPPORTED;
     for (int i = 1; i + 1 < __argc; ++i) {
         if (wcscmp(__wargv[i], L"--restart-after") == 0 &&
             !WaitForSettingsRestart(wcstoul(__wargv[i + 1], nullptr, 10))) return 1;
-    }
-    for (int i = 1; i < __argc; ++i) {
-        if (wcscmp(__wargv[i], L"--restore-file-manager") == 0) {
-            const auto result = app::RestoreDefaultFileManager(app::SystemExecutablePath());
-            // A later third-party association is deliberately preserved on uninstall.
-            return result.error == ERROR_SUCCESS ? 0 : 1;
-        }
     }
     pulse::compat::EnableDpiAwareness();
     // OLE init (drag & drop + clipboard); implies STA COM init.
@@ -2519,7 +2422,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
 
     bool startup_launch = false;
     // Parse command line.
-    for (int i = 1; i < __argc; ++i) {
+    for (int i = 1; !archive_request && i < __argc; ++i) {
         if (wcscmp(__wargv[i], L"--startup") == 0) {
             startup_launch = true;
         } else if (wcscmp(__wargv[i], L"--shot") == 0 && i + 1 < __argc) {
@@ -2607,7 +2510,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     if (state.shot.active && state.shot.path.empty()) {
         state.shot.path = pulse::path::DefaultNavigationRoot();
     }
-    if (!state.shot.active && !state.menushot && !state.colorpickshot &&
+    if (archive_request) {
+        state.open_path = fs::ParentPath(archive_request->path);
+    } else if (!state.shot.active && !state.menushot && !state.colorpickshot &&
         !state.colorpickdialog) {
         state.open_path = state.shot.path;
         state.shot.path.clear();
@@ -2615,8 +2520,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     state.shot.start = std::chrono::steady_clock::now();
 
     if (!skip_singleton && singleton_result == app::SingleInstanceCoordinator::AcquireResult::Existing) {
-        const bool forwarded = (startup_launch && state.open_path.empty()) ||
-            state.single_instance.ForwardOpenPath(state.open_path);
+        const bool forwarded = archive_request ? state.single_instance.ForwardArchiveShellAction(*archive_request) :
+            (startup_launch && state.open_path.empty()) || state.single_instance.ForwardOpenPath(state.open_path);
         if (!forwarded) {
             l10n::Initialize(hInstance, L"system");
             MessageBoxW(nullptr, l10n::Get(l10n::StringId::InstanceRequestFailed).c_str(),
@@ -2692,6 +2597,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     if (show_before_activate) ProcessPendingResults(state);
     UpdateWindow(hwnd);
     if (show_before_activate) SetForegroundWindow(hwnd);
+
+    if (archive_request && !QueueArchiveShellAction(state, std::move(*archive_request))) return 1;
 
     if (state.menushot) {
         // Render the built-in item menu to a PNG (GUI verification for 1B-2).

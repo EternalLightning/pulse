@@ -13,8 +13,6 @@
 #include "../ui/ui_renderer.h"
 #include "../ui/fluent_menu.h"
 #include "../ui/drag_drop.h"
-#include "../ui/file_operation_dialog.h"
-#include "../ui/operation_center.h"
 #include "../ui/quick_preview_window.h"
 #include "../fs/fs_enum.h"
 #include "../fs/fs_recycle.h"
@@ -36,11 +34,12 @@
 #include "tray_metadata.h"
 #include "../common/window_result_mailbox.h"
 #include "cloud_commands.h"
-#include "git_status_ui.h"
 #include "cloud_download.h"
 #include "app_drop_shortcuts.h"
+#include "app_drag_hint.h"
 #include "window_size_lock.h"
 #include "external_open.h"
+#include "startup_launch.h"
 #include "clipboard_availability.h"
 #include "clipboard_paste_choice.h"
 #include "tag_discovery_cache.h"
@@ -53,7 +52,6 @@
 #include "shell_verbs.h"
 #include "app_prefs.h"
 #include "text_compare_selection.h"
-#include "../ui/text_diff_window.h"
 #include "system_integration.h"
 #include "saved_search.h"
 #include "search_history.h"
@@ -88,7 +86,15 @@
 #include <vector>
 
 namespace pulse {
+namespace app { struct GitStatusWatch; }
+namespace ui {
+class FileOperationWindow;
+class OperationCenter;
+class TextDiffWindow;
+}
+
 struct FolderSizesUiCache;
+struct LinkCreationForm;
 struct PaneToolsState;
 
 constexpr UINT WM_WORKER_RESULT = WM_APP + 1;
@@ -117,7 +123,6 @@ constexpr UINT WM_DUP_VOLUMES = WM_APP + 59;     // WindowResultMailbox notifica
 constexpr UINT WM_SEARCH_HISTORY = WM_APP + 62;
 constexpr UINT WM_CHANGE_TRACKING = WM_APP + 63;
 constexpr UINT WM_EXIT_READY = WM_APP + 67;
-constexpr UINT WM_HEADER_DROP_RESULT = WM_APP + 71;
 constexpr UINT WM_CLIPBOARD_PASTE_RESULT = WM_APP + 72;
 constexpr UINT WM_EXTERNAL_OPEN_READY = WM_APP + 73;
 constexpr UINT WM_NEW_WINDOW = WM_APP + 76; // heap resolved target for the new window
@@ -173,46 +178,15 @@ struct Timing {
     bool first_frame_recorded = false;
 };
 
-struct HeaderDropResult {
-    app::Pane* pane = nullptr;
-    int pane_slot = -1;
-    std::weak_ptr<void> pane_lifetime;
-    uint64_t view_generation = 0;
-    std::wstring pane_path;
-    std::wstring folder;
-    std::vector<std::wstring> sources;
-    DWORD accepted_effect = DROPEFFECT_NONE;
-    DWORD fallback_effect = DROPEFFECT_NONE;
-};
-
-struct HeaderDropQueryState {
-    std::mutex mutex;
-    uint64_t generation = 0;
-    std::optional<HeaderDropResult> result;
-    uint64_t hint_generation = 0;
-    std::vector<std::wstring> hint_sources;
-    std::wstring folder_hint;
-    bool hint_ready = false;
-};
-
 struct ShellVerbsResult {
     std::wstring ext;
     std::vector<app::StaticVerb> verbs;
 };
 
 struct AppState : AppCoreOwner {
-    AppState()
-        : AppCoreOwner(std::make_unique<AppCore>()), core(*owned_core),
-          renderer(core.render_caches), tray(core.tray), places(core.places),
-          ctxMenuPrefs(core.context_menu_prefs), appPrefs(core.app_prefs),
-          searchHistory(core.search_history), searchHistoryWriter(core.search_history_writer),
-          single_instance(core.single_instance), savedSearches(core.saved_searches) {}
-    explicit AppState(AppCore& shared)
-        : AppCoreOwner(), core(shared), renderer(core.render_caches),
-          tray(core.tray), places(core.places), ctxMenuPrefs(core.context_menu_prefs),
-          appPrefs(core.app_prefs), searchHistory(core.search_history),
-          searchHistoryWriter(core.search_history_writer), single_instance(core.single_instance),
-          savedSearches(core.saved_searches) {}
+    AppState();
+    explicit AppState(AppCore& shared);
+    ~AppState();
     AppState(const AppState&) = delete;
     AppState& operator=(const AppState&) = delete;
 
@@ -244,6 +218,7 @@ struct AppState : AppCoreOwner {
     std::shared_ptr<WindowResultMailbox<app::ShortcutDropResult>> shortcut_drop_mailbox;
     std::shared_ptr<WindowResultMailbox<app::ExternalOpenResult>> external_open_mailbox;
     std::shared_ptr<WindowResultMailbox<app::DetailsAttributeResult>> details_attribute_mailbox;
+    std::shared_ptr<LinkCreationForm> link_creation;
     std::unordered_map<std::wstring, size_t> details_attribute_pending;
     uint64_t external_open_issued_sequence = 0;
     std::shared_ptr<WindowResultMailbox<std::vector<index::VolumeInfo>>> dup_volumes_mailbox;
@@ -529,6 +504,8 @@ struct AppState : AppCoreOwner {
 
     ShotRequest shot;
     std::wstring open_path;   // explicit launch target; an empty launch opens Home
+    std::deque<app::ArchiveShellRequest> archive_shell_requests;
+    bool archive_shell_active = false;
     std::optional<ResolvedOpenTarget> initial_external_open_target;
     Timing timing;
     std::unordered_map<std::wstring, std::wstring> gitRoots;
@@ -840,6 +817,7 @@ struct AppState : AppCoreOwner {
     WPARAM terminalSuppressedChar = 0;
     float detailsPanelWidth = 340.0f;
     bool detailsPanelResizing = false;
+    bool terminalPanelResizing = false;
     float detailsScroll = 0.0f;
     bool detailsPreviewOnly = false;
     // Preview generation on/off: off skips the preview child process entirely,

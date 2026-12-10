@@ -4,7 +4,14 @@
 // Existing third-party notices and license terms remain applicable.
 
 // app_ops_ui.cpp — extracted from app_main.cpp.
-#include "app_internal.h"
+#include "app_ops_ui.h"
+#include "app_commands.h"
+#include "app_hosted_edit.h"
+#include "app_input.h"
+#include "app_navigation.h"
+#include "drive_label_rename.h"
+#include "locked_operation_prompt.h"
+#include "permission_operation_prompt.h"
 #include "../ui/lumatext_renderer.h"
 #include "../ui/fluent_menu.h"
 #include "../ui/drag_drop.h"
@@ -46,6 +53,162 @@
 using namespace pulse;
 
 namespace pulse {
+void HandleOperationNotification(AppState& s, HWND hwnd) {
+    for (const auto& error : s.ops.DrainShellLaunchErrors())
+        s.notification_toast.ShowError(hwnd, l10n::Get(l10n::StringId::Open), error);
+    UpdateOperationWindow(s, !s.exit_requested && !s.lockedOperationPromptActive &&
+        !s.permissionOperationPromptActive);
+    const ops::OpStatus st = s.ops.Status();
+    auto menu_invokes = s.ops.TakeCtxInvokeDone();
+    if (menu_invokes.finished) {
+        if (!menu_invokes.errors.empty()) {
+            s.notification_toast.ShowError(hwnd, l10n::Get(l10n::StringId::ShellContextInvokeFailed),
+                std::move(menu_invokes.errors));
+        }
+        if (app::Tab* tab = ActiveTab(s)) s.store.MarkDirty(tab->current_path);
+        RefreshActiveTab(s, RefreshReason::ShellNotification);
+        ScheduleRecycleRefresh(s);
+        RefreshRecycleViews(s, false);
+    }
+    if (st.completed_ops != s.opsCompleted) {
+        const uint64_t finished_count = st.completed_ops - s.opsCompleted;
+        s.opsCompleted = st.completed_ops;
+        const auto completions = s.ops.DrainCompletions();
+        const uint64_t refused = st.deletes_without_mutation - s.deletesWithoutMutation;
+        s.deletesWithoutMutation = st.deletes_without_mutation;
+        const bool refresh_view = !completions.empty() || finished_count > refused;
+        for (const auto& outcome : s.ops.DrainDeleteOutcomes()) {
+            if (!s.previewDeleteIntent || s.previewDeleteIntent->task_id != outcome.task_id) continue;
+            if (outcome.mutated) s.previewDeleteIntent->succeeded = true;
+            else if (!outcome.uncertain) s.previewDeleteIntent.reset();
+        }
+        std::vector<std::wstring> tag_metadata_paths;
+        for (const auto& completed : completions) {
+            if (completed.volume_label && !completed.sources.empty()) {
+                continue;
+            }
+            // Ask for confirmed index changes on the next tick. Keep any
+            // in-flight request and never invent a deletion before capture.
+            s.changes.last_query = 0;
+            s.changes.last_detail_refresh = 0;
+            // Invalidate both sides of every successful mutation. The
+            // focused tab refreshes below; background tabs must not
+            // reuse a stale snapshot when they are shown later.
+            for (const auto& source : completed.sources) {
+                const std::wstring parent = fs::ParentPath(source);
+                if (!parent.empty()) s.store.MarkDirty(parent);
+            }
+            for (const auto& destination : completed.destinations) {
+                const std::wstring parent = fs::ParentPath(destination);
+                if (!parent.empty()) s.store.MarkDirty(parent);
+            }
+            if (completed.type == ops::OpType::CreateFolder ||
+                completed.type == ops::OpType::CreateTextFile) {
+                for (const auto& source : completed.sources)
+                    QueueCreatedItemReveal(s, source);
+            } else if (completed.type == ops::OpType::Copy) {
+                for (size_t i = 0; i < completed.sources.size() &&
+                                   i < completed.destinations.size(); ++i) {
+                    s.places.CloneAssignments(completed.sources[i],
+                                               completed.destinations[i]);
+                    tag_metadata_paths.push_back(completed.destinations[i]);
+                }
+            } else if (completed.type == ops::OpType::Move ||
+                       completed.type == ops::OpType::Rename ||
+                       completed.type == ops::OpType::BatchRename) {
+                for (size_t i = 0; i < completed.sources.size() &&
+                                   i < completed.destinations.size(); ++i) {
+                    if (completed.type == ops::OpType::Rename ||
+                        completed.type == ops::OpType::BatchRename) {
+                        const auto parent = fs::ParentPath(completed.sources[i]);
+                        if (_wcsicmp(parent.c_str(), fs::ParentPath(completed.destinations[i]).c_str()) == 0) {
+                            ForEachPane(s, [&](app::Pane& pane) {
+                                auto* tab = pane.ActiveTab();
+                                if (!tab) return;
+                                if (tab->FlatView()) {
+                                    const auto source = fs::NormalizePath(completed.sources[i]);
+                                    if (!pulse::path::RelativeDescendantPath(tab->current_path, source).empty())
+                                        tab->HoldEntryRename(source, fs::NormalizePath(completed.destinations[i]));
+                                } else if (_wcsicmp(tab->current_path.c_str(), parent.c_str()) == 0) {
+                                    tab->HoldEntryRename(PathFindFileNameW(completed.sources[i].c_str()),
+                                                         PathFindFileNameW(completed.destinations[i].c_str()));
+                                }
+                            });
+                        }
+                    }
+                    s.places.RemapPaths(completed.sources[i],
+                                         completed.destinations[i]);
+                    tag_metadata_paths.push_back(completed.destinations[i]);
+                }
+                if (completed.type == ops::OpType::Move &&
+                    s.pendingCutClipboardSequence != 0 &&
+                    completed.cut_clipboard_sequence == s.pendingCutClipboardSequence) {
+                    s.completedCutClipboardPaths.insert(
+                        s.completedCutClipboardPaths.end(), completed.sources.begin(),
+                        completed.sources.end());
+                    auto expected = s.pendingCutClipboardPaths;
+                    for (auto& path : expected) path = fs::NormalizePath(std::move(path));
+                    if (ops::CutPasteMovedAllPaths(expected, s.completedCutClipboardPaths)) {
+                        ops::CompleteCutClipboard(s.pendingCutClipboardSequence,
+                                                  s.pendingCutClipboardPaths);
+                        s.pendingCutClipboardSequence = 0;
+                        s.pendingCutClipboardPaths.clear();
+                        s.completedCutClipboardPaths.clear();
+                    }
+                }
+            } else if (completed.type == ops::OpType::RecycleDelete ||
+                       completed.type == ops::OpType::RealDelete) {
+                for (const auto& source : completed.sources)
+                    s.places.RemoveAssignments(source, true);
+                s.duplicateScan.RemoveDeleted(completed.sources);
+                s.tray.RemoveDeleted(completed.sources);
+            }
+            if (completed.type == ops::OpType::RecycleDelete ||
+                completed.type == ops::OpType::RealDelete ||
+                completed.type == ops::OpType::RestoreRecycle ||
+                completed.type == ops::OpType::EmptyRecycle) {
+                bool recycle_visible = false;
+                ForEachPane(s, [&](app::Pane& pane) {
+                    if (IsRecycleTab(pane.ActiveTab())) recycle_visible = true;
+                });
+                const auto n = static_cast<int64_t>(completed.sources.size());
+                ScheduleRecycleRefresh(s);
+                if (completed.type == ops::OpType::RecycleDelete)
+                    BumpRecycleOccupancy(s, n);
+                else if (completed.type == ops::OpType::EmptyRecycle)
+                    ClearRecycleOccupancy(s);
+                else if (completed.type == ops::OpType::RestoreRecycle ||
+                         (completed.type == ops::OpType::RealDelete &&
+                          recycle_visible))
+                    BumpRecycleOccupancy(s, -n);
+                RefreshRecycleViews(s, false);
+            }
+            if (completed.type == ops::OpType::Copy || completed.type == ops::OpType::Move)
+                QueueTransferredItemsReveal(s, completed.destinations);
+            RefreshStarredViews(s);
+            RefreshRecentViews(s);
+        }
+        if (!tag_metadata_paths.empty())
+            QueueTagAds(s, BuildTagAdsUpdates(s.places, tag_metadata_paths, true));
+        // An op finished: refresh the view (watcher also fires, this is immediate).
+        app::Tab* tab = ActiveTab(s);
+        if (tab && refresh_view) {
+            s.store.MarkDirty(tab->current_path);
+            RefreshActiveTab(s, RefreshReason::OperationCompleted);
+        }
+        for (const auto& completed : completions) {
+            if (completed.volume_label && !completed.sources.empty())
+                ApplyDriveLabelRename(s, completed.sources.front(), *completed.volume_label);
+        }
+        if (s.previewDeleteIntent && s.previewDeleteIntent->succeeded) SyncQuickPreview(s);
+    }
+    PumpPermissionOperationPrompt(s);
+    if (!s.permissionOperationPromptActive) PumpLockedOperationPrompt(s);
+    SyncOperationCenters(s);
+    RefreshOpenCtxMenu(s);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 void RevealPendingCreatedItem(AppState& s, app::Tab& tab) {
     if (tab.pending_created_name.empty() || tab.pending_generation != 0 || !tab.snapshot ||
         tab.snapshot_path != tab.current_path) return;
@@ -437,7 +600,11 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
                         }) && tab->pending_selected_name == target) CaptureListingSelection(*tab);
                 });
             }
-            ui::ResolveFileConflict(s.hwnd, s.ops, *conflict, s.darkMode, s.accentColor);
+            const auto decision = ui::PromptFileConflict(s.hwnd, *conflict, s.darkMode, s.accentColor);
+            if (const auto* single = std::get_if<ui::ConflictDialogResult>(&decision))
+                s.ops.ResolveConflict(conflict->token, single->choice, single->apply_to_all);
+            else
+                s.ops.ResolveConflicts(conflict->token, std::get<std::vector<ops::ConflictResolution>>(decision));
         }
     }
 

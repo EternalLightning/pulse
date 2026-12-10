@@ -21,6 +21,8 @@ bool UsableFolder(const Tab* tab) {
         tab->archive_file.empty() && !tab->listing_failed;
 }
 
+} // namespace
+
 std::vector<ui::PickerPlace> CollectPickerTabs(const AppState& state) {
     std::vector<ui::PickerPlace> places;
     state.core.windows.ForEach([&](HWND, const AppState& window) {
@@ -43,8 +45,6 @@ std::vector<ui::PickerPlace> CollectPickerTabs(const AppState& state) {
     });
     return places;
 }
-
-} // namespace
 
 bool PublishPickerTabs(const AppState& state) {
     const auto places = CollectPickerTabs(state);

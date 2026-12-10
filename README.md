@@ -97,65 +97,22 @@ Pulse 将多窗口、多标签、多窗格、文件与正文搜索、预览和�
 
 ## 从源码构建
 
-使用 Windows 10 / 11 x64、Visual Studio 2022 v143 C++ 工具、Windows SDK 和 Python 3.10+。构建入口会下载并校验 `scripts/build-tools.lock.json` 固定的 CMake 和 Ninja，缓存于 `.build-tools`。便携包、产物校验与 CI 脚本另需 PowerShell 7.2+（`pwsh`）。安装包需要 Inno Setup 6。
-
-在仓库根目录运行；脚本会自动查找并初始化 x64 Visual Studio 工具环境：
+在 Windows 10 或 11 x64 上安装 Visual Studio 2022 的 x64 C++ 工具、Windows SDK 和 Python 3.10+，在仓库根目录运行。
 
 ```powershell
 .\build_release.bat
 .\build-release\Pulse.exe
 ```
 
-默认使用 Ninja 目录 `build-release`，构建六个交付程序：`Pulse.exe`、`Pulse.Index.exe`、`Pulse.Document.exe`、`Pulse.Preview.exe`、`Pulse.Shell.exe` 和 `Pulse.Integration.exe`。发布构建选择静态 MSVC 运行库（`/MT`）、关闭内嵌自测（`PULSE_WITH_SELFTEST=OFF`），仅构建交付目标及其依赖，不运行测试。
-
-日常修改后，使用 `.\scripts\build.ps1 -BuildDir build-release -Targets pulse` 只构建受影响目标；脚本负责初始化工具链并持有构建目录锁。`pulse` 会带上索引、Shell、预览、文档提取和集成程序；仅修改某个辅助模块时也可单独构建对应目标。
-
-删除并重新配置构建目录可用 `.\build_release.bat /clean`，执行前请保存仍需保留的构建产物。普通构建不会自动转换已有的其他生成器缓存。自定义目录、LumaText SDK 和定向测试见[构建与打包指南](docs/build-and-package.md)。
+开发环境、定向验证和提交约定见[贡献指南](CONTRIBUTING.md)。 [架构说明](docs/architecture.md) · [项目文档](docs/README.md)
 
 ## 打包安装包与免安装包
 
-在仓库根目录运行以下流程；每一步成功后再执行下一步：
-
-```powershell
-.\build_installer.bat
-pwsh -NoProfile -File .\scripts\package_portable.ps1 -BuildDir build-release
-```
-
-两个产物的版本号均读取自 `version.txt`：
-
-- 安装包：`dist\PulseSetup-<version>.exe`。
-- 便携包：`dist\Pulse-<version>-portable-win-x64.zip`。
-
-安装脚本先构建 Release，再检查六个程序的版本和原始文件名、内嵌自测标记及运行库依赖，最后编译安装包。便携包脚本直接使用现有构建文件，不负责构建。两个包均包含辅助程序、LumaText、PDFium、7-Zip 与第三方许可证；重复打包会覆盖同版本同名文件，需要保留旧包时先自行备份。
-
-若刚完成同一份源码的 Release 构建，可以用 `.\build_installer.bat /skipbuild build-release` 跳过重复构建。`/skipbuild` 和便携包脚本都不检查源码是否已变更，也不运行功能测试。
-
-生成后可核对便携包全部文件，并记录安装包的大小和 SHA-256：
-
-```powershell
-$version = (Get-Content .\version.txt -Raw).Trim()
-pwsh -NoProfile -File .\scripts\verify_release_artifacts.ps1 `
-    -BuildDir build-release `
-    -ZipPath "dist/Pulse-$version-portable-win-x64.zip" `
-    -InstallerPath "dist/PulseSetup-$version.exe" `
-    -OutputJson "docs/validation/packaging-$(Get-Date -Format yyyyMMdd-HHmmss)/artifacts.json"
-```
-
-此校验不会解包核对安装器载荷或执行安装，也不会自动生成 `.sha256` 文件。安装包运行时需要管理员权限，可选择安装 PulseIndex 后台索引服务；便携包解压完整目录后运行 `Pulse.exe`，不会注册服务，配置、缓存和日志仍保存在用户应用数据目录。
-
-完整命令、运行库检查、备份和校验文件生成见[构建与打包指南](docs/build-and-package.md)。生成包、替换现有安装和发布 GitHub Release 分别执行；当前打包命令不会更新已安装程序或上传产物。
+本地打包需要 Inno Setup 6 与 PowerShell 7.2+。按[构建与打包指南](docs/build-and-package.md)从同一次生产构建生成两个包，再核对每个交付文件的版本和哈希。
 
 ## CI 与正式发布
 
-推送与 `version.txt` 匹配的标签即可触发 GitHub Actions 发布，例如 `v1.5.5.1`。工作流运行回归测试，从同一次生产构建生成安装包和便携 ZIP，校验后发布。签名通过独立的 `scripts/package_release.ps1` 执行，默认使用 `build-release`。[发布工作流](.github/workflows/release.yml) · [发布与签名步骤](scripts/RELEASE.md)
-
-源码构建和发行包使用固定的 LumaText SDK。运行库与 SDK 版本的维护方法见[运行库与 SDK 文档](docs/static-runtime-packaging.md)。
-
-技术栈为 C++20、Win32、Direct2D 和 DirectComposition。文件系统、索引、预览与 Shell 任务分别放在对应模块，避免阻塞界面。
-
-更多说明：[索引存储与迁移](docs/index-migration.md)
-
-界面开发：[UI 与文字渲染规范](docs/ui-style-guide.md) · [LumaText 覆盖与迁移建议](docs/lumatext-coverage.md)
+推送与 `version.txt` 匹配的标签可触发 GitHub Actions 构建、测试和发布。签名、发布说明和附件核验见[发布流程](scripts/RELEASE.md)。 [发布工作流](.github/workflows/release.yml)
 
 ## 来源与许可证
 

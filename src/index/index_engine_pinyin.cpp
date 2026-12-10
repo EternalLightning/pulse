@@ -4,7 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "index_engine.h"
-#include "filename_pinyin.h"
+#include "../model/filename_pinyin.h"
 #include <array>
 #include <filesystem>
 #include <fstream>

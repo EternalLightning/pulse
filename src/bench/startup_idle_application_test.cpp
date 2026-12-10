@@ -4,6 +4,8 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../app/app_internal.h"
+#include "../ui/file_operation_dialog.h"
+#include "../ui/operation_center.h"
 #include "../app/app_ui_schedule.h"
 #include "../app/ui_change_signal.h"
 #include "../common/user_storage.h"

@@ -5,7 +5,7 @@
 
 #pragma once
 #include "../fs/fs_enum.h"
-#include "../index/index_query.h"
+#include "search_expression.h"
 #include <functional>
 #include <string>
 #include <string_view>

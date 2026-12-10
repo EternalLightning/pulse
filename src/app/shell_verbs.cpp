@@ -74,6 +74,7 @@ std::wstring ResolveIndirect(const std::wstring& s) {
 // Verbs that duplicate Pulse built-ins or are not user-facing.
 bool IsSkippedStaticVerb(const std::wstring& lower, bool background) {
     if (lower == L"opennew" || lower == L"printto" || lower == L"find") return true;
+    if (lower == L"pulse.archive" || lower.starts_with(L"pulse.archive.")) return true;
     return ipc::IsBuiltinContextVerb(lower, background);
 }
 

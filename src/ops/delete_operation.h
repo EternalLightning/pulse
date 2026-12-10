@@ -7,10 +7,7 @@
 #include "ops_manager.h"
 
 namespace pulse::ops {
-inline bool IsDeleteOperation(OpType type) noexcept {
-    return type == OpType::RecycleDelete || type == OpType::RealDelete || type == OpType::EmptyRecycle;
-}
-
+bool NeedsPermanentDeleteConfirmation(HRESULT error) noexcept;
 bool IsDeleteBackendLost(HRESULT error) noexcept;
 
 // Worker-only read-only preparation. No capability execution probes.

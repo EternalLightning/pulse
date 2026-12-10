@@ -216,6 +216,17 @@ int wmain(int argc, wchar_t** argv) {
         index::ContentHit a{L"C:\\fixture\\z.txt",L"z.txt",L"body",1,0,1}; a.file_id=11;
         index::ContentHit b{L"C:\\fixture\\a.md",L"a.md",L"body",2,0,1}; b.file_id=12;
         Check(store->Append({a,b}),"append stable identities");
+        const model::ContentResultRows& display = *store;
+        fs::DirEntry display_entry;
+        std::wstring display_snippet;
+        Check(display.Count() == 2 && !display.Ready(1) &&
+                  !display.GetForDisplay(1, display_entry, display_snippet),
+              "display read on a cold page returns pending");
+        const auto display_deadline = GetTickCount64() + 5000;
+        while (!display.Ready(1) && GetTickCount64() < display_deadline) Sleep(2);
+        Check(display.Ready(1) && display.GetForDisplay(1, display_entry, display_snippet) &&
+                  display_entry.full_path == b.path && display_entry.size == b.size && display_snippet == L"L1  body",
+              "pending display read loads the requested row and snippet");
         index::ContentResultStore::Row row;
         Check(WaitRow(store,0,row) && row.file_id==11,"page reads stable identity");
         auto old=a; old.removed=true; a.path=b.path; a.name=b.name;

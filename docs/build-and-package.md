@@ -106,7 +106,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Portable packaging failed' }
 
 暂存目录会保留。便携包及安装包包括六个程序、`lumatext.dll`、`pdfium.dll`、`7zip`、LICENSE、NOTICE、THIRD_PARTY_NOTICES.md 和第三方许可证；ZIP 另生成 README.txt。包内文件数以实际许可证树为准，不固定为某个历史验证记录的数量。
 
-许可打包修改（EternalLightning，2026-10-30）：两种打包路径均从仓库直接补齐 7-Zip 的完整许可文本及 `7zip/7z2603-src.7z` 对应源码，避免复用旧构建目录时漏带新增许可材料。工具栏图标、d2d-mica 适配代码、SQLite 和拼音数据的许可或来源说明也随包分发，清单见[第三方声明](../THIRD_PARTY_NOTICES.md)。更新 7-Zip 二进制时，必须同时更新源码归档、校验值和脚本中的固定版本文件名。
+两种打包路径都从仓库的 `third_party/7zip` 一并取用运行时、许可文本和对应源码归档。更新 7-Zip 时，同步更新此目录的二进制、对应源码、许可文本和 README 校验值，并更新[第三方声明](../THIRD_PARTY_NOTICES.md)。工具栏图标、d2d-mica 适配代码、SQLite 和拼音数据的许可或来源说明也随包分发。
 
 ## 产物校验与 SHA-256
 
@@ -158,4 +158,4 @@ if ($LASTEXITCODE -ne 0) { throw 'Runtime dependency check failed' }
 
 打包不会执行安装或替换已安装文件。维护现有安装的载荷替换由 `scripts/replace_installed.ps1` 单独完成，默认只规划，`-Apply` 才执行；它不负责停启进程和服务，也不替代安装向导验证。具体边界见[安装更新说明](../scripts/skills/pulse-installed-update/SKILL.md)。
 
-CI、签名、符号归档与 GitHub Release 上传见[发布流程](../scripts/RELEASE.md)。最新实际验证结果见[验证索引](validation/README.md)，历史记录中的构建目录、文件数和已通过检查不作为当前默认值或验收结论。
+CI、签名、符号归档与 GitHub Release 上传见[发布流程](../scripts/RELEASE.md)。过去的测试结果按日期收录在[验证索引](validation/README.md)。

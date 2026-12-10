@@ -16,6 +16,23 @@ inline std::wstring ShellEntryPath(const Tab& tab, int index) {
     if (tab.current_path.empty() || fs::IsVirtualPath(tab.current_path)) return {};
     return tab.current_path + (tab.current_path.ends_with(L"\\") ? L"" : L"\\") + entry.name;
 }
+
+inline int FindShellSelectionRow(const Tab& tab, std::wstring_view wanted) {
+    if (wanted.empty()) return -1;
+    const auto identity = ShellPathIdentity(wanted);
+    int insensitive = -1;
+    bool ambiguous = false;
+    for (int row = 0; row < static_cast<int>(tab.EntryCount()); ++row) {
+        const auto candidate = ShellPathIdentity(ShellEntryPath(tab, row));
+        if (candidate == identity) return row;
+        if (path::EqualInsensitive(candidate, identity)) {
+            ambiguous |= insensitive >= 0;
+            insensitive = row;
+        }
+    }
+    return ambiguous ? -1 : insensitive;
+}
+
 // Resolve *all* items before changing selection; hidden/filtered items must not
 // acknowledge a takeover and cause Explorer to close without a visible result.
 inline bool ApplyShellSelection(Tab& tab, const PlacesCatalog& places,
@@ -27,11 +44,12 @@ inline bool ApplyShellSelection(Tab& tab, const PlacesCatalog& places,
     std::vector<int> visible;
     CollectFilterMatches(tab, &places, visible);
     for (const auto& wanted : paths) {
-        const auto found = std::find_if(visible.begin(), visible.end(), [&](int row) {
-            return tab.EntryVisible(row) && SameShellPath(ShellEntryPath(tab, row), wanted);
-        });
-        if (wanted.empty() || found == visible.end()) { rows.clear(); return false; }
-        rows.push_back(*found);
+        const int row = FindShellSelectionRow(tab, wanted);
+        if (!tab.EntryVisible(row) || !std::binary_search(visible.begin(), visible.end(), row)) {
+            rows.clear();
+            return false;
+        }
+        rows.push_back(row);
     }
     if (flags & SVSI_DESELECTOTHERS) tab.ClearSelection();
     const bool select = (flags & SVSI_SELECT) != 0;

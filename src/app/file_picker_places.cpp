@@ -9,6 +9,7 @@
 #include "../common/display_path.h"
 #include "../common/localization.h"
 #include "../common/path_utils.h"
+#include "../ui/ui_renderer.h"
 
 #include <shlobj.h>
 #include <algorithm>

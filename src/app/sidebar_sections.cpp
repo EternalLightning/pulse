@@ -29,6 +29,7 @@ constexpr int kBuiltinBase = 32200; // + BuiltinQuickAccess
 constexpr int kCollapseSection = 32300;
 constexpr int kExpandSection = 32301;
 constexpr int kHideSection = 32302;
+constexpr int kRestoreNetworkLocations = 32303;
 
 constexpr int kSectionCount = app::kSidebarSectionCount;
 
@@ -140,6 +141,13 @@ void ShowSidebarSectionMenu(AppState& s, int section, POINT screen_pt) {
             items.push_back(std::move(item));
         }
         if (!items.empty()) items.back().separator_after = true;
+    } else if (section == static_cast<int>(app::SidebarSectionId::Networks) &&
+               !s.places.HiddenSidebarNetworks().empty()) {
+        ui::FluentMenuItem restore;
+        restore.command = kRestoreNetworkLocations;
+        restore.text = l10n::Get(I::SidebarRestoreNetworkLocations);
+        restore.separator_after = true;
+        items.push_back(std::move(restore));
     }
     // A header-less section has nothing to fold: its rows are the section.
     if (!app::IsHeaderlessSection(static_cast<app::SidebarSectionId>(section))) {
@@ -164,6 +172,9 @@ void ShowSidebarSectionMenu(AppState& s, int section, POINT screen_pt) {
         s.sidebarCollapsedMask &= ~(1u << section);
     } else if (command == kHideSection) {
         s.sidebarHiddenMask |= 1u << section;
+    } else if (command == kRestoreNetworkLocations) {
+        s.places.RestoreSidebarNetworks();
+        s.core.windows.ForEach([](HWND hwnd, AppState&) { InvalidateRect(hwnd, nullptr, FALSE); });
     } else {
         return;
     }

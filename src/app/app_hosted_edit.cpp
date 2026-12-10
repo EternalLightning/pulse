@@ -5,6 +5,7 @@
 
 #include "pane_animations.h"
 #include "../ui/edit_host.h"
+#include "../ui/file_name_edit_paste.h"
 // app_hosted_edit.cpp — extracted from app_main.cpp.
 #include "app_internal.h"
 #include "path_aliases_ui.h"
@@ -715,6 +716,7 @@ LRESULT CALLBACK FilterEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 LRESULT CALLBACK RenameEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                        UINT_PTR /*uIdSubclass*/, DWORD_PTR dwRefData) {
     AppState* s = reinterpret_cast<AppState*>(dwRefData);
+    if (ui::HandleFileNamePaste(hwnd, msg, wParam)) return 0;
     LRESULT handled = 0;
     if (s && HandleHostedEditMessage(*s, hwnd, msg, wParam, lParam, handled)) return handled;
     switch (msg) {

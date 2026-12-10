@@ -16,7 +16,7 @@ Pulse 自身的代码、脚本和文档采用根目录的 [Apache-2.0](LICENSE)�
 | Microsoft OneDrive 产品图标 | Microsoft Fabric Assets License Agreement；不属于 Fluent System Icons 的 MIT 授权范围 | [协议原文](assets/microsoft_brand/LICENSE.pdf)、[使用范围及来源](assets/microsoft_brand/README.md) | `licenses/MicrosoftBrand/` |
 | d2d-mica 材质图适配 | MIT；`src/ui/window_material.cpp` 中的自定义背景材质图；Copyright (C) 2022 by wangwenx190 (Yuhang Zhao) | [许可证](third_party/d2d-mica/LICENSE)、[来源及修改](third_party/d2d-mica/README.pulse.md) | `licenses/d2d-mica/` |
 
-7-Zip 是单独调用的程序，不能将其二进制按 Apache-2.0 再许可。发行包在 `7zip/7z2603-src.7z` 中附带官方 26.03 对应源码，并包含 LGPL 2.1、GPL 2 全文及 BSD、unRAR 声明；unRAR 限制禁止将相关代码用于开发 RAR 压缩器。版本、校验值及源码获取信息见其 README。更新任何依赖时，应同步更新对应源码、许可证和本索引。
+7-Zip 是单独调用的程序，不能将其二进制按 Apache-2.0 再许可。发行包在 `7zip/7z2606-src.7z` 中附带官方 26.06 对应源码，并包含 LGPL 2.1、GPL 2 全文及 BSD、unRAR 声明；unRAR 限制禁止将相关代码用于开发 RAR 压缩器。版本、校验值及源码获取信息见其 README。更新任何依赖时，应同步更新对应源码、许可证和本索引。
 
 商标和产品名称属于各自权利人；此处列明来源不表示其对 Pulse 的认可或关联关系。本清单覆盖已识别的随程序分发的组件；构建工具和测试夹具若另行分发，也应保留其原有声明。
 

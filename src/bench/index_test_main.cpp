@@ -4,7 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../index/index_config.h"
-#include "../index/index_query.h"
+#include "../model/search_expression.h"
 #include "../index/live_filename_search.h"
 #include "../index/network_index.h"
 #include "../index/search_result_merge.h"

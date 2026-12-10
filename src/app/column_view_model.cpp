@@ -5,6 +5,7 @@
 
 #include "column_view_model.h"
 #include "app_model.h"
+#include "../ui/ui_renderer.h"
 
 namespace pulse::app {
 

@@ -242,6 +242,71 @@ int RunGroupToolbarUiTest(std::string_view test_mode) {
     s.pane = s.window_tabs.Active()->FocusedPane();
     auto* tab = ActiveTab(s);
     tab->SetSnapshot(std::make_shared<std::vector<fs::DirEntry>>());
+    if (test_mode == "--archive-toolbar-only") {
+        constexpr float width = 1600;
+        s.renderer.SetScale(1.0f);
+        s.compositor.RecreateTextFormats(1.0f);
+        s.compositor.Resize(static_cast<UINT>(width), 720);
+        auto vm = BuildVm(s, false);
+        vm.dark = true;
+        vm.toolbar_order.assign(ui::kDefaultToolbarOrder.begin(), ui::kDefaultToolbarOrder.end());
+        const auto theme = ui::MakeTheme(vm.dark, s.accentColor);
+        const auto rect = D2D1::RectF(0, 0, width, 720);
+        const auto layout = [&](float window_width, bool archive) {
+            const float left = s.renderer.EffectiveSidebarWidth(window_width);
+            return ui::MakeToolbarLayout(window_width, 1.0f, s.renderer.TitleBarHeight(), s.renderer.Margin(),
+                s.renderer.NewButtonWidthPx(window_width - left < 600), left, 0, archive, false, vm.toolbar_order);
+        };
+        const auto ordinary = layout(width, false);
+        const auto archive = layout(width, true);
+        const auto narrow = layout(710, true);
+        check(ordinary.placed_commands.size() == archive.placed_commands.size() &&
+            std::equal(ordinary.placed_commands.begin(), ordinary.placed_commands.end(), archive.placed_commands.begin(),
+                [](const auto& a, const auto& b) { return a.command == b.command && a.bounds.left == b.bounds.left; }),
+            "ordinary toolbar buttons keep the same positions");
+        check(archive.extract.left > archive.placed_commands.back().bounds.right &&
+            archive.extract_all.left > archive.extract.right && archive.archive_add.left > archive.extract_all.right &&
+            archive.archive_delete.left > archive.archive_add.right && archive.sort.left > archive.archive_delete.right,
+            "archive actions follow the existing toolbar commands");
+        check(narrow.has_overflow && narrow.archive_delete.right == 0.0f &&
+            narrow.placed_commands.size() == layout(710, false).placed_commands.size(),
+            "narrow layout preserves existing commands and uses More for archive actions");
+        const auto draw = [&](const wchar_t* name = nullptr) {
+            auto* dc = s.compositor.Dc();
+            dc->BeginDraw();
+            s.renderer.Render(vm, rect, theme);
+            return SUCCEEDED(dc->EndDraw()) && (!name || s.compositor.SaveSnapshot((output / name).c_str()));
+        };
+        const auto hit = [&] {
+            return s.renderer.HitTest(vm, rect, (archive.extract_all.left + archive.extract_all.right) / 2,
+                (archive.extract_all.top + archive.extract_all.bottom) / 2).region;
+        };
+        check(draw(L"archive-toolbar-hidden.png"), "render toolbar with archive actions hidden");
+        vm.archive_view = true;
+        vm.pane.loading = false;
+        vm.pane.selected_count = 1;
+        vm.can_edit_archive = true;
+        check(draw() && hit() == ui::HitTestResult::ExtractAll, "extract actions are available as soon as the archive opens");
+        if (s.renderer.MotionEnabled() && !ui::IsHighContrast()) {
+            Sleep(35);
+            check(draw(L"archive-toolbar-entering.png") && s.renderer.SurfaceAnimating(), "render an intermediate enter frame");
+            vm.archive_view = vm.can_edit_archive = false;
+            check(draw() && hit() != ui::HitTestResult::ExtractAll, "leaving removes archive hit targets immediately");
+            Sleep(24);
+            check(draw(L"archive-toolbar-exiting.png") && s.renderer.SurfaceAnimating(), "reverse from a partially visible toolbar");
+            vm.archive_view = vm.can_edit_archive = true;
+            check(draw() && s.renderer.SurfaceAnimating(), "rapidly reversing again continues the transition");
+            Sleep(210);
+        }
+        check(draw(L"archive-toolbar-shown.png") && hit() == ui::HitTestResult::ExtractAll,
+            "archive action remains available after the transition");
+        vm.archive_view = vm.can_edit_archive = false;
+        check(draw() && hit() != ui::HitTestResult::ExtractAll, "exit leaves the normal toolbar interactive");
+        Sleep(220);
+        check(draw() && !s.renderer.SurfaceAnimating(), "settled toolbar stops scheduling animation frames");
+        DestroyWindow(s.hwnd);
+        return failures ? 1 : 0;
+    }
     if (icons_only) {
         s.scale = 1.0f;
         s.renderer.SetScale(s.scale);

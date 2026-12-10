@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "file_operations.h"
 #include "recycle_item.h"
+#include "../common/file_operation_error.h"
 #include "../common/path_utils.h"
 #include "../common/shell_id.h"
 #include "../common/progress_percent.h"
@@ -495,9 +496,13 @@ ipc::ShellOperationResult ExecuteFileOperation(const ipc::ShellOperationRequest&
         for (auto& completed : sink.nested) result.items.push_back(std::move(completed));
         result.cancelled = Cancelled(hr) && ((callbacks.cancelled && callbacks.cancelled()) || aborted || hr == COPYENGINE_E_USER_CANCELLED);
         if (FAILED(hr)) {
-            result.hr = hr;
-            result.failed_path = sink.failed_path.empty() ? (item.source.empty() ? item.destination : item.source) : sink.failed_path;
-            break;
+            const bool defer = deleting && !result.cancelled && format::IsDeleteItemFailure(hr);
+            if (!defer || SUCCEEDED(result.hr) || (format::IsSharingFailure(hr) && !format::IsSharingFailure(result.hr))) {
+                result.hr = hr;
+                result.failed_path = sink.failed_path.empty() ? (item.source.empty() ? item.destination : item.source) : sink.failed_path;
+            }
+            if (!defer) break;
+            continue;
         }
         if (callbacks.progress) callbacks.progress(100.0f, item.source.empty() ? item.destination : item.source, index + 1, request.items.size());
     }

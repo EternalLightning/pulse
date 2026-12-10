@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "permission_operation_prompt.h"
+#include "../ui/file_operation_dialog.h"
 #include "app_state.h"
 #include "../common/display_path.h"
 #include "../common/localization.h"

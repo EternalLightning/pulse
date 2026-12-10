@@ -60,6 +60,10 @@ inline size_t DrainMessages(AppState& s, bool deliver = false) {
 inline int RunDragHintApplicationCases(pulse::AppState& s) {
     using namespace pulse;
     using namespace pulse::bench::drag_hint;
+    const auto get_hint = [&](const std::vector<std::wstring>& sources) {
+        return HeaderDropHint(s.header_drop_query, s.worker, s.hwnd, sources);
+    };
+    const auto clear_hint = [&] { ClearHeaderDropHint(*s.header_drop_query); };
     int failures = 0;
     const auto check = [&](bool ok, const char* label) {
         std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", label);
@@ -84,12 +88,12 @@ inline int RunDragHintApplicationCases(pulse::AppState& s) {
     {
         ProviderGate gate;
         check(gate.Block(s.worker), "all metadata provider owners pause before header hover");
-        check(HeaderDropHint(s, sources) == file && !ready(),
+        check(get_hint(sources) == file && !ready(),
               "pending folder metadata immediately yields the cheap first-source hint");
         uint64_t generation = 0;
         { std::lock_guard lock(s.header_drop_query->mutex); generation = s.header_drop_query->hint_generation; }
         bool stable = true;
-        for (int i = 0; i < 8; ++i) stable &= HeaderDropHint(s, sources) == file;
+        for (int i = 0; i < 8; ++i) stable &= get_hint(sources) == file;
         {
             std::lock_guard lock(s.header_drop_query->mutex);
             stable &= !s.header_drop_query->hint_ready && s.header_drop_query->hint_generation == generation;
@@ -101,7 +105,7 @@ inline int RunDragHintApplicationCases(pulse::AppState& s) {
         DWORD observed_keys = 0, observed_allowed = 0;
         ui::DropTargetCallbacks callbacks;
         callbacks.drag_over = [&](const auto& paths, POINT point, DWORD keys, DWORD allowed, DWORD) {
-            ++overs; observed_hint = HeaderDropHint(s, paths); observed_point = point;
+            ++overs; observed_hint = get_hint(paths); observed_point = point;
             observed_keys = keys; observed_allowed = allowed; return DROPEFFECT_COPY;
         };
         callbacks.drag_leave = [&] { ClearDropFeedback(s); };
@@ -116,7 +120,7 @@ inline int RunDragHintApplicationCases(pulse::AppState& s) {
         target->DragOver(MK_CONTROL, {latest.x, latest.y}, &effect);
         const auto before_completion = overs;
         gate.Release();
-        check(Wait(ready) && HeaderDropHint(s, sources) == folder,
+        check(Wait(ready) && get_hint(sources) == folder,
               "background metadata replaces the cheap file hint with the actual folder");
         check(DrainMessages(s, true) == 1 && overs == before_completion + 1 && observed_hint == folder &&
               observed_point.x == 23 && observed_point.y == 31 && observed_keys == MK_CONTROL &&
@@ -127,20 +131,20 @@ inline int RunDragHintApplicationCases(pulse::AppState& s) {
         target->Release(); data->Release();
     }
     for (int scenario = 0; scenario < 3; ++scenario) {
-        ClearHeaderDropHint(s); DrainMessages(s);
+        clear_hint(); DrainMessages(s);
         ProviderGate gate;
         check(gate.Block(s.worker), "provider owners pause before obsolete hint scenarios");
-        HeaderDropHint(s, sources);
+        get_hint(sources);
         uint64_t old_generation = 0;
         { std::lock_guard lock(s.header_drop_query->mutex); old_generation = s.header_drop_query->hint_generation; }
         const std::vector<std::wstring> next{file, replacement};
         if (scenario == 0) ClearDropFeedback(s);
         else {
-            if (scenario == 2) ClearHeaderDropHint(s);
-            HeaderDropHint(s, next);
+            if (scenario == 2) clear_hint();
+            get_hint(next);
         }
         gate.Release();
-        if (scenario != 0) check(Wait(ready) && HeaderDropHint(s, next) == replacement,
+        if (scenario != 0) check(Wait(ready) && get_hint(next) == replacement,
                                "new sources obtain their own completed metadata hint");
         if (scenario == 0) {
             ProviderGate drained;
@@ -162,19 +166,19 @@ inline int RunDragHintApplicationCases(pulse::AppState& s) {
               "obsolete hint jobs never emit feedback completion messages");
         check(s.worker.Start([](app::WorkResult) {}), "header hint worker restarts between isolated races");
     }
-    ClearHeaderDropHint(s);
-    HeaderDropHint(s, {file});
-    check(Wait(ready) && HeaderDropHint(s, {file}).empty(),
+    clear_hint();
+    get_hint({file});
+    check(Wait(ready) && get_hint({file}).empty(),
           "completed ordinary-file metadata clears the navigation hint");
     DrainMessages(s);
-    ClearHeaderDropHint(s);
-    HeaderDropHint(s, {file, link});
-    check(Wait(ready) && HeaderDropHint(s, {file, link}) == link,
+    clear_hint();
+    get_hint({file, link});
+    check(Wait(ready) && get_hint({file, link}) == link,
           "no-directory metadata retains the cheap shortcut candidate for final validation");
     DrainMessages(s);
-    ClearHeaderDropHint(s);
-    HeaderDropHint(s, {folder});
-    check(Wait(ready) && HeaderDropHint(s, {folder}) == folder, "header folder hint is ready before the final drop");
+    clear_hint();
+    get_hint({folder});
+    check(Wait(ready) && get_hint({folder}) == folder, "header folder hint is ready before the final drop");
     DrainMessages(s);
     {
         ProviderGate gate;
@@ -212,9 +216,9 @@ inline int RunDragHintApplicationCases(pulse::AppState& s) {
               "deleted header target produces the failure UI without navigation or a claimed copy fallback");
     }
     s.worker.Stop();
-    ClearHeaderDropHint(s);
+    clear_hint();
     const std::vector<std::wstring> retry_sources{file, replacement};
-    const auto refused_hint = HeaderDropHint(s, retry_sources);
+    const auto refused_hint = get_hint(retry_sources);
     {
         std::lock_guard lock(s.header_drop_query->mutex);
         check(refused_hint == file && s.header_drop_query->hint_sources.empty() &&
@@ -222,8 +226,8 @@ inline int RunDragHintApplicationCases(pulse::AppState& s) {
               "rejected metadata admission releases source ownership and retains only the cheap navigation candidate");
     }
     check(s.worker.Start([](app::WorkResult) {}), "metadata worker restarts after refused hint admission");
-    HeaderDropHint(s, retry_sources);
-    check(Wait(ready) && HeaderDropHint(s, retry_sources) == replacement,
+    get_hint(retry_sources);
+    check(Wait(ready) && get_hint(retry_sources) == replacement,
           "a later hover retries refused metadata and obtains a real folder hint");
     s.worker.Stop();
     ClearDropFeedback(s); DrainMessages(s);

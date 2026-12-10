@@ -9,6 +9,7 @@
 #include "network_sidebar.h"
 #include "search_query.h"
 #include "../ui/date_groups.h"
+#include "../ui/ui_renderer.h"
 #include "shell_path.h"
 #include "../common/json_utils.h"
 #include "../common/localization.h"
@@ -233,12 +234,18 @@ void Tab::SetSnapshot(fs::SnapshotPtr value) {
     }
 }
 
+bool Tab::WaitingForFileGroupProjection() const {
+    return snapshot && !content_results && file_groups.HasCollapsedGroups() &&
+        EffectiveViewMode() == ui::ViewMode::Details &&
+        (!view_projection || view_projection->key.snapshot != snapshot ||
+            view_projection->key.path != current_path || view_projection->key.filter != filter_text);
+}
+
 bool Tab::EntryVisible(int index) const {
     if(index < 0 || static_cast<size_t>(index) >= EntryCount()) return false;
     if(content_results) return true;
     if (file_groups.HasCollapsedGroups() && EffectiveViewMode() == ui::ViewMode::Details) {
-        if (!view_projection || view_projection->key.snapshot != snapshot ||
-            view_projection->key.path != current_path || view_projection->key.filter != filter_text) return false;
+        if (WaitingForFileGroupProjection()) return false;
         const auto& rows = view_projection->rows;
         const auto layout = file_groups.Positions(rows.groups);
         if (layout && (!rows.reverse || layout->ToVisibleRow(*rows.groups, (*rows.reverse)[index]) < 0))
@@ -1898,7 +1905,7 @@ void FillPaneViewModel(ui::PaneViewModel& out, const Pane& pane, const PlacesCat
         tab->view_cache_places_revision != places_revision ||
         tab->view_cache_display_aliases != out.display_aliases;
     if (source_changed || !tab->view_tag_dots) {
-        auto dots_by_row = std::make_shared<ui::PaneViewModel::TagDots>();
+        auto dots_by_row = std::make_shared<ui::RowTagDots>();
         tab->view_cache_snapshot = tab->snapshot;
         tab->view_cache_places = places;
         tab->view_cache_places_revision = places_revision;
@@ -2167,7 +2174,8 @@ ui::WindowViewModel BuildWindowViewModel(const Pane& pane,
             nets.items.push_back(std::move(it));
         }
     }
-    AppendSystemNetworkLocations(nets, sidebar.system_networks);
+    AppendSystemNetworkLocations(nets, sidebar.system_networks,
+        places ? std::span<const std::wstring>(places->HiddenSidebarNetworks()) : std::span<const std::wstring>{});
     // Emit the sections in the user's order. Ids and the collapse/hide bits are
     // re-applied here because ConvertGroup builds fresh groups.
     vm.sidebar.reserve(sections.size());

@@ -4,7 +4,8 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "app_drop_shortcuts.h"
-#include "app_internal.h"
+#include "app_navigation.h"
+#include "app_state.h"
 #include "../common/localization.h"
 #include "../ops/clipboard.h"
 

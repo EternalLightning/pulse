@@ -3,8 +3,8 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
-#include "../index/filename_pinyin.h"
-#include "../index/index_query.h"
+#include "../model/filename_pinyin.h"
+#include "../model/search_expression.h"
 #include <iostream>
 #include <string>
 using namespace pulse::index;

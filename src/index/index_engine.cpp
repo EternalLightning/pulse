@@ -4,7 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../common/localization.h"
-#include "filename_pinyin.h"
+#include "../model/filename_pinyin.h"
 // index_engine.cpp — mmap v6 base + heap delta (优化.md).
 #include "index_engine.h"
 #include "search_result_order.h"
@@ -14,7 +14,7 @@
 #include "index_postings.h"
 #include "index_config.h"
 #include "persistent_index_policy.h"
-#include "index_query.h"
+#include "../model/search_expression.h"
 #include "index_mft.h"
 #include "index_fallback_metadata.h"
 #include "usn_catch_up.h"

@@ -4,6 +4,8 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "app_internal.h"
+#include "../ui/file_operation_dialog.h"
+#include "../ui/operation_center.h"
 #include "../ui/toolbar_layout.h"
 #include "../common/path_utils.h"
 #include "../common/localization.h"

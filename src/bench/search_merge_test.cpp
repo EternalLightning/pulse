@@ -4,7 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../index/search_result_merge.h"
-#include "../index/index_query.h"
+#include "../model/search_expression.h"
 #include <windows.h>
 #include <shlwapi.h>
 #include <algorithm>

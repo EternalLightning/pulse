@@ -4,9 +4,11 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "default_file_manager.h"
+#include "../common/current_user_security.h"
 #include <shlobj.h>
 #include <cstring>
 #include <cwctype>
+#include <memory>
 
 namespace pulse::app {
 namespace {
@@ -18,6 +20,10 @@ struct Key {
 using Value = DefaultManagerRegistryValue;
 struct Change { std::wstring path; std::wstring name; Value wanted; };
 struct Group { const wchar_t* id; std::wstring verb; std::vector<Change> changes; };
+bool Equal(std::wstring_view a, std::wstring_view b) {
+    return a.size() == b.size() && CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
+        b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
 Value Text(std::wstring_view text) {
     Value v{true, REG_SZ, std::vector<BYTE>((text.size() + 1) * sizeof(wchar_t), 0)};
     if (!text.empty()) memcpy(v.data.data(), text.data(), text.size() * sizeof(wchar_t));
@@ -118,7 +124,8 @@ DefaultManagerResult ApplyGroup(const std::wstring& exe, const Group& g, bool en
     Value owner;
     LSTATUS e = Read(root, backup, L"Owner", owner);
     if (e != ERROR_SUCCESS) return {e};
-    if (owner.exists && AsText(owner) != exe) return {ERROR_SUCCESS, true};
+    const auto owner_exe = AsText(owner);
+    if (owner.exists && (enabled ? owner_exe != exe : !Equal(owner_exe, exe))) return {ERROR_SUCCESS, true};
     std::vector<Value> before(g.changes.size());
     for (size_t i = 0; i < before.size(); ++i) {
         e = Read(root, g.changes[i].path, g.changes[i].name, before[i]);
@@ -194,7 +201,8 @@ DefaultManagerResult ApplyGroup(const std::wstring& exe, const Group& g, bool en
         // a command that still points to this executable and its known values.
         if (!DefaultManagerCommandIsOurs(AsText(before[0]), exe)) return {};
         bool changed = false, external = false;
-        for (size_t i = 0; i < before.size(); ++i) {
+        // Leave the only ownership marker in place until the other values are cleared.
+        for (size_t i = before.size(); i-- > 0;) {
             if (!before[i].exists) continue;
             if (i != 0 && before[i] != g.changes[i].wanted) { external = true; continue; }
             e = Write(root, g.changes[i].path, g.changes[i].name, {});
@@ -214,11 +222,19 @@ DefaultManagerResult ApplyGroup(const std::wstring& exe, const Group& g, bool en
     // Also accept the original command after a partially completed restore.
     if (!DefaultManagerCommandIsOurs(AsText(before[0]), exe) && before[0] != originals[0])
         return {ERROR_SUCCESS, true};
+    Value wanted_command = g.changes[0].wanted;
+    if (owner_exe != exe) {
+        // Compare against the command spelling written by the backup owner.
+        auto command = AsText(wanted_command);
+        command.replace(1, exe.size(), owner_exe);
+        wanted_command = Text(command);
+    }
     bool external = false;
     bool changed = false;
     for (size_t i = 0; i < before.size(); ++i) {
         if (before[i] == originals[i]) continue;
-        if (before[i] != g.changes[i].wanted) { external = true; continue; }
+        const auto& wanted = i == 0 ? wanted_command : g.changes[i].wanted;
+        if (before[i] != wanted) { external = true; continue; }
         e = Write(root, g.changes[i].path, g.changes[i].name, originals[i]);
         if (e != ERROR_SUCCESS) return {e, external, changed};
         changed = true;
@@ -229,10 +245,6 @@ DefaultManagerResult ApplyGroup(const std::wstring& exe, const Group& g, bool en
     DeleteEmpty(root, g.verb);
     DeleteEmpty(root, g.verb.substr(0, g.verb.rfind(L'\\')));
     return {ERROR_SUCCESS, external, changed};
-}
-bool Equal(std::wstring_view a, std::wstring_view b) {
-    return a.size() == b.size() && CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
-        b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
 }
 }
 bool DefaultManagerCommandIsOurs(std::wstring_view line, std::wstring_view exe) {
@@ -283,5 +295,34 @@ DefaultManagerResult ApplyDefaultFileManager(const std::wstring& exe, DefaultMan
 }
 DefaultManagerResult RestoreDefaultFileManager(const std::wstring& exe, DefaultManagerRegistry registry) {
     return ApplyDefaultFileManager(exe, {}, registry);
+}
+DefaultManagerResult RestoreInteractiveDefaultFileManager(const std::wstring& exe) {
+    // Inno cannot run an uninstall command with the original user's credentials.
+    const HWND shell = GetShellWindow();
+    DWORD pid = 0;
+    if (!shell || !GetWindowThreadProcessId(shell, &pid)) return {ERROR_NO_SUCH_LOGON_SESSION};
+    const std::unique_ptr<void, decltype(&CloseHandle)> process(
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), &CloseHandle);
+    HANDLE raw_token = nullptr;
+    if (!process || !OpenProcessToken(process.get(), TOKEN_QUERY | TOKEN_DUPLICATE, &raw_token))
+        return {static_cast<LSTATUS>(GetLastError())};
+    const std::unique_ptr<void, decltype(&CloseHandle)> token(raw_token, &CloseHandle);
+    const auto sid = TokenUserSidString(token.get());
+    if (sid.empty()) return {ERROR_INVALID_SID};
+
+    DefaultManagerResult result;
+    {
+        // Over-the-shoulder UAC can give the uninstaller a different HKCU.
+        if (!ImpersonateLoggedOnUser(token.get())) return {static_cast<LSTATUS>(GetLastError())};
+        struct Impersonation {
+            ~Impersonation() { if (!RevertToSelf()) RaiseFailFastException(nullptr, nullptr, 0); }
+        } impersonation;
+        Key user;
+        const LSTATUS status = RegOpenKeyExW(HKEY_USERS, sid.c_str(), 0, KEY_READ | KEY_WRITE, &user.h);
+        if (status != ERROR_SUCCESS) return {status};
+        result = RestoreDefaultFileManager(exe, {user.h, false});
+    }
+    if (result.changed) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return result;
 }
 } // namespace pulse::app

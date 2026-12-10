@@ -9,6 +9,7 @@
 #include "command_shortcut.h"
 #include "toolbar_program.h"
 #include "../model/home_quick_access.h"
+#include "../ui/panel_metrics.h"
 #include "../ui/toolbar_layout.h"
 #include "../ops/terminal_shell.h"
 #include "../model/terminal_preferences.h"
@@ -22,11 +23,14 @@ namespace pulse::app {
 enum class ExternalOpenMode { ReuseOpenedLocation = 0, Tab = 1, NewWindow = 2 };
 
 struct AppPrefs {
+    static constexpr int kDefaultTerminalPanelWidth = static_cast<int>(ui::kTerminalWidthDip);
+
     bool persist = true;
     bool launch_on_startup = false;
     ops::TerminalShell terminal_shell = ops::TerminalShell::WindowsPowerShell;
     std::wstring terminal_pwsh_path;
     model::TerminalPreferences terminal_display;
+    int terminal_panel_width = kDefaultTerminalPanelWidth;
     bool close_last_tab_window = false;
     bool keep_running_on_close = false;
     bool open_folders_in_pulse = false;
@@ -92,13 +96,13 @@ struct AppPrefs {
     bool had_file = false; // runtime only: app.json existed when Load() ran
 
     void ResetToDefaults();
-    bool Load();
+    bool Load(int legacy_terminal_panel_width = kDefaultTerminalPanelWidth);
     bool Save() const;
     void ScheduleSave(uint64_t now);
     uint64_t SaveDeadline() const { return save_due_; }
     void SaveIfDue(uint64_t now);
     std::wstring ToJson() const;
-    bool FromJson(const std::wstring& json);
+    bool FromJson(const std::wstring& json, int legacy_terminal_panel_width = kDefaultTerminalPanelWidth);
 
     // HKCU Run key is the source of truth; call after Load() and on toggle.
     bool ReadLaunchOnStartup() const;

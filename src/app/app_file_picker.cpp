@@ -2,6 +2,7 @@
 #include "app_file_picker.h"
 #include "app_state.h"
 #include "file_picker_places.h"
+#include "file_picker_tabs.h"
 #include "link_resolve.h"
 #include "../common/display_path.h"
 #include "../common/known_folder_labels.h"
@@ -28,16 +29,39 @@ void app::SetFilePickerFolderViews(ui::FilePickerSpec& spec, const AppPrefs& pre
     };
 }
 
-bool PickPulsePath(AppState& state, HWND owner, ui::FilePickerSpec spec, std::wstring& path,
-                   const std::function<bool(const std::wstring&)>& validate, bool resolve_shortcut) {
-    if (spec.mode == ui::PickerMode::Save) return false;
+namespace {
+void ConfigureAppPicker(AppState& state, HWND owner, ui::FilePickerSpec& spec) {
     spec.modal_owner = true;
     spec.visibility = {state.appPrefs.show_hidden_files, state.appPrefs.show_protected_os_files};
     spec.verify_copies = state.appPrefs.verify_copies;
     spec.zebra_rows = state.appPrefs.list_zebra_rows;
     app::SetFilePickerFolderViews(spec, state.appPrefs);
-    spec.load_places = app::LoadFilePickerPlaces;
+    spec.load_places = [tabs = app::CollectPickerTabs(state)](const auto& cancelled) mutable {
+        auto places = app::LoadFilePickerPlaces(cancelled);
+        places.open_tabs = std::move(tabs);
+        return places;
+    };
     spec.should_close = [owner] { return !IsWindow(owner); };
+}
+} // namespace
+
+std::vector<std::wstring> PickArchiveInputs(AppState& state, HWND owner, const std::wstring& initial_path) {
+    ui::FilePickerSpec spec;
+    spec.title = l10n::Pick(L"添加到压缩包", L"Add to archive");
+    spec.ok_button_label = l10n::Pick(L"添加", L"Add");
+    spec.initial_path = initial_path;
+    spec.allow_multiselect = true;
+    spec.select_files_and_folders = true;
+    ConfigureAppPicker(state, owner, spec);
+    ui::FilePickerResult result;
+    if (!ui::ShowFilePicker(owner, spec, state.darkMode, state.accentColor, result)) return {};
+    return result.paths;
+}
+
+bool PickPulsePath(AppState& state, HWND owner, ui::FilePickerSpec spec, std::wstring& path,
+                   const std::function<bool(const std::wstring&)>& validate, bool resolve_shortcut) {
+    if (spec.mode == ui::PickerMode::Save) return false;
+    ConfigureAppPicker(state, owner, spec);
 
     // Typed paths can reference another drive or network location.
     std::future<std::wstring> pending;

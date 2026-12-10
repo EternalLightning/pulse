@@ -12,7 +12,6 @@
 #include <shellapi.h>
 #ifdef PULSE_SHELL_ICONS_TESTING
 #include <wincodec.h>
-#include "../shell_host/shell_query_icons.h"
 #endif
 #include <cwctype>
 #include <algorithm>
@@ -390,19 +389,6 @@ DWORD WINAPI ShellIconCache::WorkerMain(void* parameter) {
     }
     return 0;
 }
-
-#ifdef PULSE_SHELL_ICONS_TESTING
-ComPtr<ID2D1Bitmap> ShellIconCache::BitmapFromIcon(HICON icon) {
-    ComPtr<ID2D1Bitmap> bitmap;
-    ipc::ShellIconPixels pixels;
-    if (!dc_ || !EnsureWic() || !shell::ConvertShellIconPixels(icon, 4, pixels)) return bitmap;
-    const auto properties = D2D1::BitmapProperties(
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    dc_->CreateBitmap(D2D1::SizeU(pixels.width, pixels.height), pixels.pixels.data(),
-                       pixels.stride, &properties, &bitmap);
-    return bitmap;
-}
-#endif
 
 bool ShellIconCache::PruneStaleBitmaps() {
     if (!worker_ || worker_->eviction_generation.load(std::memory_order_acquire) ==

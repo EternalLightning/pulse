@@ -77,13 +77,9 @@ try {
     $build = (Resolve-Path -LiteralPath $BuildDir).Path
     foreach ($file in ($executables + @('lumatext.dll', 'pdfium.dll'))) { Add-ExpectedFile $file (Join-Path $build $file) }
     foreach ($file in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')) { Add-ExpectedFile $file (Join-Path $repo $file) }
+    Add-ExpectedTree '7zip' (Join-Path $repo 'third_party/7zip')
     foreach ($file in @('7z.exe', '7z.dll', 'License.txt')) {
-        if (-not (Test-Path -LiteralPath (Join-Path $build "7zip/$file") -PathType Leaf)) { throw "Missing archive dependency: $file" }
-    }
-    Add-ExpectedTree '7zip' (Join-Path $build '7zip')
-    foreach ($file in @('License.txt', 'README.md', 'LGPL-2.1-or-later.txt', 'GPL-2.0-or-later.txt', '7z2603-src.7z')) {
-        [void]$expected.Remove("7zip/$file")
-        Add-ExpectedFile "7zip/$file" (Join-Path $repo "third_party/7zip/$file")
+        if (-not $expected.ContainsKey("7zip/$file")) { throw "Missing archive dependency: $file" }
     }
     foreach ($license in @('PDFium', 'LumaText')) { Add-ExpectedTree "licenses/$license" (Join-Path $build "licenses/$license") }
     foreach ($mapping in @(

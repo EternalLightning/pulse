@@ -95,6 +95,17 @@ int wmain() {
     Check(ShellSelectionFlagsNeedDelivery(0), "production Shell COM entrance forwards zero-valued deselect");
     takeover_worker.Acknowledge(100, true); takeover_worker.Stop(); registry_worker.Stop();
 
+    const auto original_desktop = GetThreadDesktop(GetCurrentThreadId());
+    const auto desktop_name = L"PulseNoShell-" + std::to_wstring(GetCurrentProcessId());
+    const auto desktop = CreateDesktopW(desktop_name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    const bool attached = desktop && SetThreadDesktop(desktop);
+    const auto fixture_exe = L"C:\\PulseTest-" + std::to_wstring(GetTickCount64()) + L"\\Unregistered.exe";
+    Check(attached && !GetShellWindow() &&
+        RestoreInteractiveDefaultFileManager(fixture_exe).error == ERROR_NO_SUCH_LOGON_SESSION,
+        "interactive restore fails when the Shell user cannot be identified");
+    if (attached && !SetThreadDesktop(original_desktop)) return 2;
+    if (desktop) CloseDesktop(desktop);
+
     // No user's registry key or real Shell window is accessed by this fixture.
     MemoryRegistry root;
     {
@@ -111,7 +122,8 @@ int wmain() {
         Check(state.folders && state.win_e && state.this_pc, "read complete association state");
         const auto repeated = ApplyDefaultFileManager(exe, {true, true, true}, fixture);
         Check(static_cast<bool>(repeated) && !repeated.changed, "repeated enable preserves backup without shell refresh");
-        Check(static_cast<bool>(RestoreDefaultFileManager(exe, fixture)), "disable restores backups");
+        Check(static_cast<bool>(RestoreDefaultFileManager(L"C:\\PROGRAM FILES\\PULSE\\Pulse.exe", fixture)),
+            "disable restores backups when launched with a differently cased executable path");
         Check(HasText(root, command, nullptr, L"\"%OTHER_FM%\\other.exe\" /open", REG_EXPAND_SZ) &&
             HasText(root, command, L"DelegateExecute", L"{01234567-89AB-CDEF-0123-456789ABCDEF}") &&
             HasText(root, this_pc, nullptr, L"customverb"), "restore This PC command type delegate and verb exactly");
@@ -177,13 +189,19 @@ int wmain() {
         const std::wstring shell = L"Software\\Classes\\Directory\\shell";
         const std::wstring verb = shell + L"\\open";
         const std::wstring command = verb + L"\\command";
-        Check(PutText(isolated, command, nullptr, (L"\"" + exe + L"\" \"%1\"").c_str()) &&
+        const std::wstring pulse_command = L"\"" + exe + L"\" \"%1\"";
+        Check(PutText(isolated, command, nullptr, pulse_command.c_str()) &&
             PutText(isolated, verb, L"DelegateExecute", L"") && PutText(isolated, shell, nullptr, L"open") &&
             PutText(isolated, verb, L"CustomValue", L"keep"), "seed legacy association without Pulse backup");
+        isolated.fail_path = verb; isolated.fail_name = L"DelegateExecute"; isolated.fail_writes = 1;
+        const auto interrupted = RestoreDefaultFileManager(exe, fixture);
+        Check(interrupted.error == ERROR_ACCESS_DENIED && HasText(isolated, command, nullptr, pulse_command.c_str()),
+            "legacy restore retains ownership for retry when clearing a delegate fails");
         const auto restored = RestoreDefaultFileManager(exe, fixture);
-        MemoryRegistry::Value value;
-        isolated.Read(command, L"", value);
-        Check(static_cast<bool>(restored) && restored.changed && !value.exists &&
+        MemoryRegistry::Value command_value, delegate;
+        isolated.Read(command, L"", command_value);
+        isolated.Read(verb, L"DelegateExecute", delegate);
+        Check(static_cast<bool>(restored) && restored.changed && !command_value.exists && !delegate.exists &&
             HasText(isolated, verb, L"CustomValue", L"keep"), "legacy restore removes only own override and retains unrelated verb value");
     }
     {

@@ -125,6 +125,9 @@ public:
     int FindNetwork(const std::wstring& unc) const;
     int PinNetwork(const std::wstring& unc, const std::wstring& name);
     void SetNetworkStatus(const std::wstring& unc, fs::NetStatus status, DWORD rtt_ms);
+    const std::vector<std::wstring>& HiddenSidebarNetworks() const noexcept { return hidden_sidebar_networks_; }
+    void HideSidebarNetwork(std::wstring path);
+    void RestoreSidebarNetworks();
 
     bool ToggleTag(int tag_index, const std::wstring& path);
     bool SetTagged(int tag_index, const std::wstring& path, bool tagged);
@@ -200,6 +203,7 @@ private:
         std::vector<Workspace> workspaces;
         std::vector<ColorTag> tags;
         std::vector<NetworkPlace> networks;
+        std::vector<std::wstring> hidden_sidebar_networks;
         std::vector<std::wstring> quick_access_paths;
         std::vector<std::wstring> quick_access_order;
         std::vector<StarredItem> starred_items;
@@ -223,6 +227,7 @@ private:
     void StopPlacesWriter();
     void MarkPlacesDirty() const;
 
+    std::vector<std::wstring> hidden_sidebar_networks_;
     std::shared_ptr<const TagIndex> tag_index_;
     std::unordered_set<std::wstring> starred_index_;
     mutable std::atomic<ULONGLONG> places_save_due_{0};

@@ -5,6 +5,7 @@
 
 #include "../app/app_model.h"
 #include "../ui/date_groups.h"
+#include "../ui/ui_renderer.h"
 #include "../app/entry_sort.h"
 #include "../app/folder_view_prefs.h"
 #include "../common/json_utils.h"

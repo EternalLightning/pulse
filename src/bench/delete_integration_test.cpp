@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../app/app_internal.h"
+#include "../ui/file_operation_dialog.h"
 #include "../ops/delete_operation.h"
 #include "../common/localization.h"
 #include "../common/windows_compat.h"

@@ -6,7 +6,7 @@
 #pragma once
 
 #include "protocol.h"
-#include "../common/image_open_context.h"
+#include "../model/image_open_context.h"
 
 namespace pulse::ipc {
 

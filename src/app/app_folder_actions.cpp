@@ -4,7 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "app_folder_actions.h"
-#include "app_internal.h"
+#include "app_runtime.h"
 #include "new_item_dialog.h"
 #include <algorithm>
 

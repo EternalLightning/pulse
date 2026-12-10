@@ -4,19 +4,20 @@
 # Existing third-party notices and license terms remain applicable.
 
 param(
-    [string]$Iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+    [string]$Iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+    [string]$WorkRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) 'bench_data')
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $source = Get-Content -LiteralPath (Join-Path $repo 'installer/PulseSetup.iss') -Raw
-$out = Join-Path $repo ("bench_data/installer-upgrade-prefs-$PID-" + [DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))
+$out = Join-Path $WorkRoot ("installer-upgrade-prefs-$PID-" + [DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-$prefs = [regex]::Match($source, '(?s)function FolderClass\(.*?(?=function IsChinese:)').Value
-$cleanup = [regex]::Match($source, '(?s)procedure DeleteFolderOpenOverride\(.*?(?=\r?\nconst\r?\n)').Value
+$prefs = [regex]::Match($source, '(?s)function FolderClass\(.*?(?=function ReadJsonString\()').Value
+$cleanup = [regex]::Match($source, '(?s)procedure CurUninstallStepChanged\(.*?(?=\r?\nconst\r?\n)').Value
 $upgrade = [regex]::Match($source, '(?s)function SplitCommandLine\(.*?(?=function PulseImageRunning\()').Value
 if (!$prefs -or !$cleanup -or !$upgrade) { throw 'Installer procedure boundaries changed; update the harness.' }
 $code = $prefs + $cleanup + $upgrade
-foreach ($name in @('RegQueryStringValue', 'RegWriteStringValue', 'RegDeleteValue', 'RegDeleteKeyIncludingSubkeys', 'ExpandConstant', 'CleanupPulseData', 'UninstallSilent', 'ReadPreviousUninstallCommand', 'FileExists', 'Exec', 'Log')) {
+foreach ($name in @('RegQueryStringValue', 'RegWriteStringValue', 'RegDeleteValue', 'ExpandConstant', 'CleanupPulseData', 'UninstallSilent', 'ReadPreviousUninstallCommand', 'FileExists', 'Exec', 'Log')) {
     $code = $code -replace "\b$name\b", "Mock$name"
 }
 if ($code -match '\b(Reg\w+|Exec|ShellExec|DeleteFile|DelTree|ExpandConstant|CleanupPulseData|ReadPreviousUninstallCommand|FileExists|Log)\s*\(') {
@@ -33,6 +34,9 @@ Uninstallable=no
 CreateAppDir=no
 OutputBaseFilename=installer-prefs-harness
 Compression=none
+[CustomMessages]
+DefaultFileManagerUninstallError=Explorer restore error %1
+FileDialogBridgeUninstallError=Bridge restore error %1
 [Code]
 var
   UpgradePrefsCaptured, UpgradeStartupPresent, CleanupUserData: Boolean;
@@ -40,8 +44,8 @@ var
   UpgradeFolderCommands: array[0..1] of String;
   Keys, Values: array[0..63] of String;
   Count, Failures, DataCleanups: Integer;
-  PreviousCommand, ExecutedFile, ExecutedParams: String;
-  UninstallerExists, IndexHelperExists, ExecSucceeds: Boolean;
+  PreviousCommand, ExecutedFile, ExecutedParams, FirstExecutedParams: String;
+  UninstallerExists, IndexHelperExists, PulseExeExists, ExecSucceeds: Boolean;
   ExecCount, ExecExitCode: Integer;
 
 function FindKey(const Key, Name: String): Integer;
@@ -70,14 +74,6 @@ begin
   I := FindKey(Key, Name); Result := I >= 0;
   if Result then Keys[I] := '';
 end;
-function MockRegDeleteKeyIncludingSubkeys(Root: Integer; const Key: String): Boolean;
-var I: Integer;
-begin
-  for I := 0 to Count - 1 do
-    if (Pos(Lowercase(Key) + '\', Lowercase(Keys[I])) = 1) or
-       (Pos(Lowercase(Key) + '|', Lowercase(Keys[I])) = 1) then Keys[I] := '';
-  Result := True;
-end;
 function MockExpandConstant(const Value: String): String;
 begin
   Result := Value; StringChangeEx(Result, '{app}', AppPath, True);
@@ -98,12 +94,15 @@ function MockFileExists(const FileName: String): Boolean;
 begin
   if CompareText(ExtractFileName(FileName), 'Pulse.Index.exe') = 0 then
     Result := IndexHelperExists
+  else if CompareText(ExtractFileName(FileName), 'Pulse.exe') = 0 then
+    Result := PulseExeExists
   else Result := UninstallerExists;
 end;
 function MockExec(const FileName, Params, WorkingDir: String; ShowCmd: Integer;
   Wait: TExecWait; var ResultCode: Integer): Boolean;
 begin
   ExecCount := ExecCount + 1; ExecutedFile := FileName; ExecutedParams := Params;
+  if ExecCount = 1 then FirstExecutedParams := Params;
   ResultCode := ExecExitCode; Result := ExecSucceeds;
 end;
 procedure MockLog(const MessageText: String);
@@ -124,8 +123,8 @@ begin
   UpgradeStartupCommand := ''; UpgradePreviousExe := '';
   UpgradeFolderCommands[0] := ''; UpgradeFolderCommands[1] := '';
   AppPath := 'C:\New Pulse'; CleanupUserData := False; DataCleanups := 0;
-  PreviousCommand := ''; ExecutedFile := ''; ExecutedParams := '';
-  UninstallerExists := True; IndexHelperExists := True; ExecSucceeds := True;
+  PreviousCommand := ''; ExecutedFile := ''; ExecutedParams := ''; FirstExecutedParams := '';
+  UninstallerExists := True; IndexHelperExists := True; PulseExeExists := True; ExecSucceeds := True;
   ExecCount := 0; ExecExitCode := 0;
 end;
 '@
@@ -164,15 +163,35 @@ begin
   Check(ValueAt(RunKey, 'Pulse') = '<missing>', 'absent startup value remains disabled despite installer task');
   Reset;
   MockRegWriteStringValue(HKCU, RunKey, 'Pulse', '"C:\New Pulse\Pulse.exe"');
-  MockRegWriteStringValue(HKCU, DirKey + '\open\command', '', '"C:\New Pulse\Pulse.exe" "%1"');
+  MockRegWriteStringValue(HKCU, DirKey + '\open\command', '', '"C:\ThirdParty\manager.exe" "%1"');
   MockRegWriteStringValue(HKCU, DirKey, '', 'open');
+  CurUninstallStepChanged(usUninstall);
+  Check((ExecCount = 2) and (ExecutedFile = 'C:\New Pulse\Pulse.exe') and
+    (FirstExecutedParams = '--restore-file-manager --interactive-user') and
+    (ExecutedParams = '--unregister-file-dialog-bridge'),
+    'silent uninstall restores the interactive user associations before deleting files');
   CurUninstallStepChanged(usPostUninstall);
   Check((ValueAt(RunKey, 'Pulse') = '<missing>') and
-    (ValueAt(DirKey + '\open\command', '') = '<missing>') and (ValueAt(DirKey, '') = '<missing>'),
-    'silent standalone uninstall still removes startup and folder overrides');
+    (ValueAt(DirKey + '\open\command', '') = '"C:\ThirdParty\manager.exe" "%1"') and
+    (ValueAt(DirKey, '') = 'open') and (ExecCount = 2),
+    'post-uninstall removes startup and preserves the restored third-party folder association');
   Check(DataCleanups = 0, 'silent uninstall keeps user data when cleanup is disabled');
   CleanupUserData := True; CurUninstallStepChanged(usPostUninstall);
   Check(DataCleanups = 1, 'explicit data cleanup reaches mock only');
+  Reset;
+  ExecExitCode := 5; ErrorText := '';
+  try CurUninstallStepChanged(usUninstall); except ErrorText := GetExceptionMessage; end;
+  Check((ErrorText = 'Explorer restore error 5') and (ExecCount = 1),
+    'restore failure stops uninstall before bridge cleanup or removing Pulse');
+  Reset;
+  ExecSucceeds := False; ExecExitCode := 2; ErrorText := '';
+  try CurUninstallStepChanged(usUninstall); except ErrorText := GetExceptionMessage; end;
+  Check((ErrorText = 'Explorer restore error 2') and (ExecCount = 1),
+    'restore launch failure also stops uninstall');
+  Reset;
+  PulseExeExists := False;
+  CurUninstallStepChanged(usUninstall);
+  Check(ExecCount = 0, 'partially installed payload without Pulse.exe does not launch a helper');
   Reset;
   Check((PreparePreviousVersion = '') and (ExecCount = 0) and not UpgradePrefsCaptured,
     'fresh installation does not invoke any old program');
@@ -238,4 +257,4 @@ if (!(Test-Path -LiteralPath (Join-Path $out 'result.txt'))) { throw "Harness pr
 $result = Get-Content -LiteralPath (Join-Path $out 'result.txt') -Raw
 Write-Output $result
 if ($result -match '\[FAIL\]') { throw 'Installer preference regression failed.' }
-if (($result -split '\[PASS\]').Count -ne 23) { throw 'Unexpected number of completed assertions.' }
+if (($result -split '\[PASS\]').Count -ne 27) { throw 'Unexpected number of completed assertions.' }

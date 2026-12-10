@@ -6,6 +6,7 @@
 #include "dialog_keyboard.h"
 #include "dialog_style.h"
 #include "edit_host.h"
+#include "file_name_edit_paste.h"
 #include "empty_state_layout.h"
 #include "file_conflict_prompt.h"
 #include "file_operation_dialog.h"
@@ -744,7 +745,7 @@ private:
                 manager.ResolveDeleteConfirmation(token, accept);
                 return;
             }
-            if (auto conflict = operations_->Manager().PendingConflict(); conflict && conflict->token != conflict_token_) {
+            if (auto conflict = manager.PendingConflict(); conflict && conflict->token != conflict_token_) {
                 conflict_token_ = conflict->token;
                 const auto still_valid = std::move(conflict->still_valid);
                 conflict->still_valid = [this, still_valid] {
@@ -752,7 +753,11 @@ private:
                         (!spec_.should_close || !spec_.should_close()) && (!still_valid || still_valid());
                 };
                 file_prompt_open_ = true;
-                ResolveFileConflict(window_, operations_->Manager(), *conflict, dark_, accent_);
+                const auto decision = PromptFileConflict(window_, *conflict, dark_, accent_);
+                if (const auto* single = std::get_if<ConflictDialogResult>(&decision))
+                    manager.ResolveConflict(conflict->token, single->choice, single->apply_to_all);
+                else
+                    manager.ResolveConflicts(conflict->token, std::get<std::vector<ops::ConflictResolution>>(decision));
                 file_prompt_open_ = false;
                 return;
             }
@@ -1036,13 +1041,13 @@ private:
             } else if (file_view_.is_file_system) {
                 candidate.paths.push_back(directory_);
             }
-        } else if (!context_selection_ && selection_.size() == 1 && SourceEntry(*selection_.begin()).is_dir &&
+        } else if (!spec_.select_files_and_folders && !context_selection_ && selection_.size() == 1 && SourceEntry(*selection_.begin()).is_dir &&
                    (!basket_enabled_ || (basket_.Paths().empty() && Trim(draft).empty()))) {
             StartLoad(EntryPath(file_view_.ViewIndex(*selection_.begin())), PickerNavigation::IntoFolder);
             return;
         } else if (filename_from_selection_) {
             for (const int row : SelectedRows()) {
-                if (!EntryAt(row).is_dir) candidate.paths.push_back(EntryPath(row));
+                if (spec_.select_files_and_folders || !EntryAt(row).is_dir) candidate.paths.push_back(EntryPath(row));
             }
         } else {
             std::vector<std::wstring> names;
@@ -1247,7 +1252,7 @@ private:
 
     void UpdateFilenameFromSelection() {
         if (!has_name_) return;
-        if (selection_.empty() || SourceEntry(*selection_.begin()).is_dir) {
+        if (selection_.empty() || (!spec_.select_files_and_folders && SourceEntry(*selection_.begin()).is_dir)) {
             if (spec_.mode == PickerMode::Open && filename_from_selection_) SetFilename({}, false);
             return;
         }
@@ -2366,6 +2371,7 @@ private:
         if (message == WM_NCHITTEST && edit == self.query_edit_ &&
             (!self.query_open_ || self.query_opacity_ <= 0.0f)) return HTTRANSPARENT;
         TrackDialogEditComposition(edit, message);
+        if (edit == self.rename_edit_ && HandleFileNamePaste(edit, message, wparam)) return 0;
         if (!DialogEditComposing(edit)) {
             if (message == WM_SYSKEYDOWN && self.Shortcut(wparam, true)) return 0;
             if (message == WM_KEYDOWN) {
@@ -2717,7 +2723,7 @@ private:
     }
 
     bool IsMultiSelectEntry(const fs::DirEntry& entry) const {
-        return entry.is_dir == (spec_.mode == PickerMode::Folder);
+        return spec_.select_files_and_folders || entry.is_dir == (spec_.mode == PickerMode::Folder);
     }
 
     bool CanSelectMultiple() const {

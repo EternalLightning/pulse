@@ -8,4 +8,4 @@ Pulse 仅支持 Windows 10 / Windows 11 x64，安装器最低系统版本为 Win
 
 当前本地安装包入口为 `build_installer.bat`，便携包由 PowerShell 7.2+ 运行 `scripts/package_portable.ps1 -BuildDir build-release` 单独生成。安装器使用 Inno Setup 6，运行时需要管理员权限，并可选择注册 PulseIndex 服务。便携包解压不注册服务，配置和缓存仍在用户应用数据目录。
 
-命令和产物校验见[构建与打包指南](build-and-package.md)，运行库扫描和 SDK 固定见[静态运行库说明](static-runtime-packaging.md)。CI 的验证范围及发布前置条件见[发布流程](../scripts/RELEASE.md)，工作流中的便携 ZIP 需要单独准备并上传到对应草稿。
+命令和产物校验见[构建与打包指南](build-and-package.md)，运行库扫描和 SDK 固定见[静态运行库说明](static-runtime-packaging.md)。发布工作流生成并校验安装包和便携 ZIP，将两个包交给发布任务。 [发布流程](../scripts/RELEASE.md) · [工作流定义](../.github/workflows/release.yml)

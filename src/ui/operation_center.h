@@ -10,7 +10,7 @@
 #include "menu_backdrop.h"
 #include "edit_frame_scheduler.h"
 #include "smooth_scroll.h"
-#include "../ops/ops_manager.h"
+#include "../ops/operation_status.h"
 #include <array>
 #include <functional>
 #include <vector>

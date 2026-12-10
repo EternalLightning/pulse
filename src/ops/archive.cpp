@@ -9,6 +9,7 @@
 #include "../common/file_name.h"
 #include "destination_guard.h"
 #include "archive_retry.h"
+#include "archive_tool.h"
 #include <windows.h>
 #include <algorithm>
 #include <filesystem>
@@ -57,14 +58,11 @@ struct ProcessAttributes {
         }
     }
 };
-struct ProcessResult {
-    ArchiveOutcome outcome = ArchiveOutcome::Failed;
-    std::optional<DWORD> exit_code;
-    std::wstring output;
-};
+using ProcessResult = ArchiveToolResult;
 ProcessResult Run(const std::vector<std::wstring>& args, const std::atomic_bool* cancel,
     const fs::path& exe = Runtime(), size_t max_output_bytes = 64 * 1024 * 1024,
-    const std::function<void(std::string_view)>& progress = {}) {
+    const std::function<void(std::string_view)>& progress = {},
+    const std::wstring& directory = {}, const std::wstring& password = {}) {
     ProcessResult result;
     if (cancel && cancel->load()) { result.outcome = ArchiveOutcome::Cancelled; result.output = l10n::Get(l10n::StringId::ArchiveExtractCancelled).c_str(); return result; }
     if (!fs::exists(exe)) { result.output = l10n::Get(l10n::StringId::ArchiveRuntimeMissing).c_str(); return result; }
@@ -79,7 +77,30 @@ ProcessResult Run(const std::vector<std::wstring>& args, const std::atomic_bool*
         !SetHandleInformation(progress_read.value, HANDLE_FLAG_INHERIT, 0))) {
         result.output = l10n::Get(l10n::StringId::ArchiveProgressPipeFailed).c_str(); return result;
     }
-    input.value = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr);
+    if (password.empty()) {
+        input.value = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &security, OPEN_EXISTING, 0, nullptr);
+    } else {
+        Handle input_write;
+        constexpr DWORD password_pipe_size = 32768;
+        if (password.find_first_of(L"\r\n") != password.npos || password.find(L'\0') != password.npos ||
+            !CreatePipe(&input.value, &input_write.value, &security, password_pipe_size)) {
+            result.output = l10n::Get(l10n::StringId::ArchiveInputFailed);
+            return result;
+        }
+        // The prompt reads one line from the inherited pipe. Close the write
+        // side before starting the child, so a second prompt receives EOF.
+        auto bytes = Encode(password + L'\n');
+        DWORD written = 0;
+        const bool input_ready = !bytes.empty() && bytes.size() < password_pipe_size &&
+            WriteFile(input_write.value, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+            written == bytes.size();
+        SecureZeroMemory(bytes.data(), bytes.size());
+        if (!input_ready) {
+            result.output = l10n::Get(l10n::StringId::ArchiveInputFailed);
+            return result;
+        }
+    }
     if (input.value == INVALID_HANDLE_VALUE) { result.output = l10n::Get(l10n::StringId::ArchiveInputFailed).c_str(); return result; }
     SIZE_T attribute_size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_size);
@@ -107,7 +128,9 @@ ProcessResult Run(const std::vector<std::wstring>& args, const std::atomic_bool*
     startup.StartupInfo.hStdOutput = progress ? progress_write.value : write.value;
     startup.lpAttributeList = attributes.value;
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &process)) {
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+        directory.empty() ? nullptr : directory.c_str(), &startup.StartupInfo, &process)) {
         result.output = l10n::Get(l10n::StringId::ArchiveRuntimeStartFailed).c_str(); return result;
     }
     Handle process_handle{process.hProcess}, thread{process.hThread};
@@ -192,14 +215,12 @@ bool RemoveStageTree(const fs::path& path, DestinationGuard& guard) {
     if ((attributes & FILE_ATTRIBUTE_DIRECTORY) && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         if (!guard.PinDirectories(path.wstring(), ignored) || !guard.Check(path.wstring(), ignored)) return false;
         std::error_code ec;
-        fs::directory_iterator children(path, ec);
+        std::vector<fs::path> children;
+        for (fs::directory_iterator child(path, ec); !ec && child != fs::directory_iterator{}; child.increment(ec))
+            children.push_back(child->path());
         if (ec) return false;
         bool removed = true;
-        for (; children != fs::directory_iterator{}; children.increment(ec)) {
-            if (ec) { removed = false; break; }
-            removed = RemoveStageTree(children->path(), guard) && removed;
-        }
-        if (ec) removed = false;
+        for (const auto& child : children) removed = RemoveStageTree(child, guard) && removed;
         guard.ReleaseDirectory(path.wstring());
         if (!removed) return false;
     }
@@ -211,6 +232,28 @@ void ExtractionPoint(ArchiveExtractionPoint point, const fs::path& destination, 
     if (extraction_hook && *extraction_hook) (*extraction_hook)(point, destination.wstring(), selection.wstring());
 }
 #endif
+bool CreateScratchDirectory(DestinationGuard& guard, const fs::path& root, const wchar_t* prefix,
+                            fs::path& directory, std::wstring& error) {
+    if (!CapturePlain(guard, root, error) || !guard.PinDirectories(root.wstring(), error)) return false;
+    for (unsigned attempt = 0; attempt < 100; ++attempt) {
+        const auto candidate = root / (prefix + std::to_wstring(GetCurrentProcessId()) + L"-" +
+            std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(attempt));
+        if (!CapturePlain(guard, candidate, error)) return false;
+        auto created = DestinationGuard::CreateDirectoryLeaf(candidate.wstring(), false, error);
+        if (created) {
+            error.clear();
+            if (!guard.AdoptCreatedLeaf(candidate.wstring(), created.get(), error) ||
+                !guard.PinDirectories(candidate.wstring(), error)) return false;
+            directory = candidate;
+            return true;
+        }
+        const DWORD code = GetLastError();
+        if (code != ERROR_ALREADY_EXISTS && code != ERROR_FILE_EXISTS) return false;
+    }
+    error = l10n::Get(l10n::StringId::ArchiveTempListDirectoryFailed);
+    return false;
+}
+
 struct SelectionFile {
     DestinationGuard guard;
     fs::path directory, path;
@@ -228,23 +271,7 @@ struct SelectionFile {
         const DWORD length = GetTempPathW(MAX_PATH, temp);
         if (!length || length >= MAX_PATH) { error = l10n::Get(l10n::StringId::ArchiveTempDirectoryUnavailable).c_str(); return false; }
         const fs::path root = fs::absolute(temp).lexically_normal();
-        if (!CapturePlain(guard, root, error) || !guard.PinDirectories(root.wstring(), error)) return false;
-        for (unsigned attempt = 0; attempt < 100; ++attempt) {
-            const auto candidate = root / (L"PulseArchiveList-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(attempt));
-            if (!CapturePlain(guard, candidate, error)) return false;
-            auto created = DestinationGuard::CreateDirectoryLeaf(candidate.wstring(), false, error);
-            if (created) {
-                error.clear();
-                if (!guard.AdoptCreatedLeaf(candidate.wstring(), created.get(), error) ||
-                    !guard.PinDirectories(candidate.wstring(), error)) return false;
-                directory = candidate;
-                break;
-            }
-            const DWORD code = GetLastError();
-            if (code != ERROR_ALREADY_EXISTS && code != ERROR_FILE_EXISTS) return false;
-        }
-        if (directory.empty()) { error = l10n::Get(l10n::StringId::ArchiveTempListDirectoryFailed).c_str(); return false; }
+        if (!CreateScratchDirectory(guard, root, L"PulseArchiveList-", directory, error)) return false;
         path = directory / L"selection.txt";
         lock.value = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (lock.value == INVALID_HANDLE_VALUE) { error = l10n::Get(l10n::StringId::ArchiveTempListCreateFailed).c_str(); return false; }
@@ -283,6 +310,106 @@ struct SelectionFile {
         return true;
     }
 };
+
+bool ExtractionArguments(std::vector<std::wstring>& args, SelectionFile& selection_file,
+                         const fs::path& target, const std::wstring& archive, bool has_password,
+                         const std::vector<ArchiveEntry>* entries, std::wstring& error) {
+    args = {L"x", L"-y", L"-aos", L"-spd", L"-bb1", L"-bsp1", L"-bso1", L"-bse2", L"-sccUTF-8",
+        L"-scsUTF-8", L"-o" + target.wstring()};
+    if (!has_password) args.push_back(L"-p");
+    if (entries) {
+        std::vector<std::wstring> members;
+        size_t command_size = QuoteWindowsArgument(Runtime().wstring()).size() + 1 +
+            QuoteWindowsArgument(archive).size() + QuoteWindowsArgument(L"--").size() + 2;
+        for (const auto& arg : args) command_size += QuoteWindowsArgument(arg).size() + 1;
+        for (const auto& entry : *entries) if (!entry.is_dir) {
+            members.push_back(entry.path);
+            command_size += QuoteWindowsArgument(L"-i!" + entry.path).size() + 1;
+        }
+        // CreateProcessW counts the complete command line, including the final null.
+        if (command_size <= 32767) {
+            for (const auto& member : members) args.push_back(L"-i!" + member);
+        } else {
+            if (!selection_file.Create(members, error)) return false;
+            args.push_back(L"-i@" + selection_file.path.wstring());
+        }
+    }
+    args.push_back(L"--");
+    args.push_back(archive);
+    return true;
+}
+
+struct ExtractionCollision {
+    ArchiveEntry entry;
+    fs::path output;
+    WIN32_FILE_ATTRIBUTE_DATA existing{};
+    ConflictChoice choice = ConflictChoice::Skip;
+};
+
+void DescribeExtractionCommitError(const fs::path& output, std::wstring& error) {
+    error = l10n::Format(l10n::StringId::OperationDestinationIdentityChangedFormat, output.c_str());
+}
+
+bool CommitExtractedCollision(const ExtractionCollision& collision, const fs::path& staged,
+                              const fs::path& backup, const DestinationGuard& stage_guard,
+                              DestinationGuard& destination_guard, bool& keep_scratch, std::wstring& error) {
+    const auto& output = collision.output;
+    auto source = stage_guard.PinLeaf(staged.wstring(), error);
+    BY_HANDLE_FILE_INFORMATION staged_info{};
+    if (!source || !GetFileInformationByHandle(source.get(), &staged_info) || staged_info.nNumberOfLinks != 1 ||
+        (staged_info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        ((static_cast<uint64_t>(staged_info.nFileSizeHigh) << 32) | staged_info.nFileSizeLow) != collision.entry.size) {
+        error = l10n::Get(l10n::StringId::ArchiveOutputTypeInvalid);
+        return false;
+    }
+    if (collision.choice == ConflictChoice::KeepBoth) {
+        for (unsigned i = 2; i < 10000; ++i) {
+            const auto name = output.stem().wstring() + L" (" + std::to_wstring(i) + L")" + output.extension().wstring();
+            const auto copy = output.parent_path() / name;
+            if (destination_guard.RenameLeaf(source.get(), copy.wstring())) return true;
+            const DWORD code = GetLastError();
+            if (code != ERROR_ALREADY_EXISTS && code != ERROR_FILE_EXISTS) break;
+        }
+        DescribeExtractionCommitError(output, error);
+        return false;
+    }
+    DWORD open_error = ERROR_SUCCESS;
+    auto existing = destination_guard.PinLeaf(output.wstring(), error, &open_error);
+    if (!existing && open_error != ERROR_INVALID_DATA) {
+        error = l10n::Format(l10n::StringId::ArchiveCheckDestinationFailedFormat, open_error) + L"\n" + output.wstring();
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION current{};
+    if (!existing || !GetFileInformationByHandle(existing.get(), &current) ||
+        current.nFileSizeHigh != collision.existing.nFileSizeHigh || current.nFileSizeLow != collision.existing.nFileSizeLow ||
+        CompareFileTime(&current.ftLastWriteTime, &collision.existing.ftLastWriteTime) != 0 ||
+        current.dwFileAttributes != collision.existing.dwFileAttributes) {
+        DescribeExtractionCommitError(output, error);
+        return false;
+    }
+    if (!destination_guard.Check(output.parent_path().wstring(), error)) return false;
+    if (!stage_guard.RenameLeaf(existing.get(), backup.wstring())) {
+        DescribeExtractionCommitError(output, error);
+        return false;
+    }
+    if (destination_guard.RenameLeaf(source.get(), output.wstring())) {
+        if (current.dwFileAttributes & FILE_ATTRIBUTE_READONLY) {
+            FILE_DISPOSITION_INFO_EX remove{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE};
+            SetFileInformationByHandle(existing.get(), FileDispositionInfoEx, &remove, sizeof(remove));
+        }
+        // The captured reference now refers to the backup. Release it before
+        // cleanup so Windows can remove the file and its parent directory.
+        destination_guard.ForgetLeaf(output.wstring());
+        return true;
+    }
+    DescribeExtractionCommitError(output, error);
+    if (!destination_guard.RenameLeaf(existing.get(), output.wstring())) {
+        keep_scratch = true;
+        error += l10n::Pick(L"\n原文件已保留在：\n", L"\nThe original file was kept at:\n") + backup.wstring();
+    }
+    return false;
+}
+
 ArchiveResult ParseListing(ProcessResult run);
 std::wstring ListingDiagnostic(const std::wstring& output) {
     // A failed ZIP scan can emit thousands of SLT records instead of a diagnostic.
@@ -304,6 +431,19 @@ ArchiveResult ParseArchiveListingForTest(const std::wstring& output, DWORD exit_
     return ParseListing({exit_code == 0u ? ArchiveOutcome::Success : ArchiveOutcome::Failed, exit_code, output});
 }
 #endif
+ArchiveToolResult RunArchiveTool(std::vector<std::wstring> args, const std::atomic_bool* cancel,
+    const ArchiveProgressCallback& progress, const std::wstring& directory, const std::wstring& password) {
+    if (args.empty()) return {};
+    args.insert(args.begin() + 1, L"-sccUTF-8");
+    if (!progress) return Run(args, cancel, Runtime(), 1024 * 1024, {}, directory, password);
+    args.insert(args.begin() + 1, {L"-bso2", L"-bse2", L"-bsp1"});
+    ArchiveProgressTracker tracker;
+    tracker.Begin(ArchivePhase::Extracting, 0, 0, GetTickCount64());
+    return Run(args, cancel, Runtime(), 1024 * 1024, [&](std::string_view chunk) {
+        tracker.Feed(chunk, GetTickCount64());
+        progress(tracker.Status());
+    }, directory, password);
+}
 bool IsArchivePath(const std::wstring& path) {
     std::wstring extension = fs::path(path).extension().wstring();
     std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
@@ -318,7 +458,22 @@ bool IsSafeArchiveMember(const std::wstring& path) {
     return SafeName(normalized);
 }
 ArchiveResult ListArchive(const std::wstring& path, const std::wstring& password, const std::atomic_bool* cancel) {
-    auto result = ParseListing(Run({L"l", L"-slt", L"-ba", L"-sccUTF-8", L"-bd", L"-p" + password, L"--", path}, cancel));
+    Handle lease;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (IsWritableArchivePath(path)) {
+        lease.value = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    }
+    const bool version_known = lease.value != INVALID_HANDLE_VALUE &&
+        GetFileInformationByHandle(lease.value, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        info.nNumberOfLinks == 1;
+    std::vector<std::wstring> args{L"l", L"-slt", L"-ba", L"-sccUTF-8", L"-bd"};
+    if (password.empty()) args.push_back(L"-p");
+    args.insert(args.end(), {L"--", path});
+    auto run = Run(args, cancel, Runtime(), 64 * 1024 * 1024, {}, {}, password);
+    auto result = ParseListing(std::move(run));
+    if (version_known && result.outcome == ArchiveOutcome::Success) result.version = ArchiveVersion(info);
     if (cancel && cancel->load()) {
         result.outcome = ArchiveOutcome::Cancelled;
         result.password_state = ArchivePasswordState::Unknown;
@@ -426,7 +581,8 @@ ArchiveResult ParseListing(ProcessResult run) {
 }
 ArchiveOperationResult ExtractArchive(const std::wstring& path, const std::wstring& destination,
     const std::vector<std::wstring>& selected_paths, const std::wstring& password,
-    const std::atomic_bool* cancel, const ArchiveProgressCallback& progress) {
+    const std::atomic_bool* cancel, const ArchiveProgressCallback& progress,
+    const ArchiveConflictResolver& resolve_conflict) {
     ArchiveOperationResult result;
     ArchiveProgressTracker tracker;
     ULONGLONG last_progress = 0;
@@ -483,6 +639,7 @@ ArchiveOperationResult ExtractArchive(const std::wstring& path, const std::wstri
         ArchiveRetry retry;
         if (!retry.Open(target, path, error) || !retry.Recover(selected, destination_guard, error)) return result;
         std::vector<ArchiveEntry> pending;
+        std::vector<ExtractionCollision> collisions;
         uint64_t total_bytes = 0;
         // Check every selected endpoint before creating directories or launching 7-Zip.
         for (const auto& entry : selected) {
@@ -494,7 +651,21 @@ ArchiveOperationResult ExtractArchive(const std::wstring& path, const std::wstri
                 if (entry.is_dir && !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
                     error = l10n::Get(l10n::StringId::ArchiveDirectoryFileConflict).c_str(); return result;
                 }
-                if (!entry.is_dir) continue;
+                if (!entry.is_dir) {
+                    if (!resolve_conflict) continue;
+                    if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+                        error = l10n::Get(l10n::StringId::ArchiveOutputTypeInvalid);
+                        return result;
+                    }
+                    auto& collision = collisions.emplace_back(ExtractionCollision{entry, output});
+                    if (!destination_guard.PinDirectories(output.parent_path().wstring(), error)) return result;
+                    if (!GetFileAttributesExW(output.c_str(), GetFileExInfoStandard, &collision.existing) ||
+                        !destination_guard.Check(output.wstring(), error)) {
+                        DescribeExtractionCommitError(output, error);
+                        return result;
+                    }
+                    continue;
+                }
             } else {
                 const DWORD code = GetLastError();
                 if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
@@ -520,83 +691,143 @@ ArchiveOperationResult ExtractArchive(const std::wstring& path, const std::wstri
         tracker.Begin(ArchivePhase::Extracting, total_bytes, pending.size(), GetTickCount64());
         report(true);
         if (cancel && cancel->load()) { result.outcome = ArchiveOutcome::Cancelled; error = l10n::Get(l10n::StringId::ArchiveExtractCancelled).c_str(); return result; }
-        if (!files) {
-            if (!retry.Finish(true, error)) return result;
-            result.outcome = ArchiveOutcome::Success;
-            tracker.Begin(ArchivePhase::Completed, total_bytes, pending.size(), GetTickCount64());
-            tracker.Advance(total_bytes, pending.size(), {}, GetTickCount64());
-            report(true);
-            return result;
-        }
-        std::vector<std::wstring> args{L"x", L"-y", L"-aos", L"-spd", L"-bb1", L"-bsp1", L"-bso1", L"-bse2", L"-sccUTF-8", L"-scsUTF-8",
-            L"-p" + password, L"-o" + target.wstring()};
-        SelectionFile selection_file(destination_guard.SharedDirectoryLeases());
-        if (!selected_paths.empty()) {
-            std::vector<std::wstring> members;
-            size_t command_size = QuoteWindowsArgument(Runtime().wstring()).size() + 1 + QuoteWindowsArgument(path).size() + QuoteWindowsArgument(L"--").size() + 2;
-            for (const auto& arg : args) command_size += QuoteWindowsArgument(arg).size() + 1;
-            for (const auto& entry : pending) if (!entry.is_dir) {
-                members.push_back(entry.path);
-                command_size += QuoteWindowsArgument(L"-i!" + entry.path).size() + 1;
-            }
-            // CreateProcessW limits the complete command line, including its null,
-            // to 32767 UTF-16 code units. Most selections need no list file.
-            if (command_size <= 32767) {
-                for (const auto& member : members) args.push_back(L"-i!" + member);
-            } else {
-                if (!selection_file.Create(members, error)) return result;
-                args.push_back(L"-i@" + selection_file.path.wstring());
-            }
-        }
-        args.push_back(L"--");
-        args.push_back(path);
+        if (files) {
+            std::vector<std::wstring> args;
+            SelectionFile selection_file(destination_guard.SharedDirectoryLeases());
+            if (!ExtractionArguments(args, selection_file, target, path, !password.empty(),
+                selected_paths.empty() && collisions.empty() ? nullptr : &pending, error)) return result;
 #ifdef PULSE_ARCHIVE_PROCESS_TEST
-        ExtractionPoint(ArchiveExtractionPoint::BeforeExtract, target, selection_file.path);
+            ExtractionPoint(ArchiveExtractionPoint::BeforeExtract, target, selection_file.path);
 #endif
-        // Keep directory leases throughout the child process. -aos skips existing
-        // files for extract-all and collisions observed after our preflight.
-        for (const auto& entry : pending) {
-            const auto output = target / fs::path(entry.path);
-            const auto directory = entry.is_dir ? output : output.parent_path();
-            if (!destination_guard.Check(directory.wstring(), error)) return result;
-        }
-        if (!retry.Begin(pending, error)) return result;
-        auto run = Run(args, cancel, Runtime(), 64 * 1024 * 1024,
-            [&](std::string_view chunk) {
-                retry.Feed(chunk);
+            // Keep directory leases throughout the child process. -aos skips existing
+            // files for extract-all and collisions observed after our preflight.
+            for (const auto& entry : pending) {
+                const auto output = target / fs::path(entry.path);
+                const auto directory = entry.is_dir ? output : output.parent_path();
+                if (!destination_guard.Check(directory.wstring(), error)) return result;
+            }
+            if (!retry.Begin(pending, error)) return result;
+            auto run = Run(args, cancel, Runtime(), 64 * 1024 * 1024,
+                [&](std::string_view chunk) {
+                    retry.Feed(chunk);
 #ifdef PULSE_ARCHIVE_PROCESS_TEST
-                ExtractionPoint(ArchiveExtractionPoint::ProcessProgress, target, selection_file.path);
+                    ExtractionPoint(ArchiveExtractionPoint::ProcessProgress, target, selection_file.path);
 #endif
-                tracker.Feed(chunk, GetTickCount64());
-                report();
-            });
-        result.exit_code = run.exit_code;
-        if (run.outcome != ArchiveOutcome::Success) {
-            result.outcome = run.outcome; error = std::move(run.output);
-            std::wstring journal_error;
-            if (!retry.Finish(false, journal_error)) error += L"\n" + journal_error;
-            return result;
-        }
-        if (cancel && cancel->load()) {
-            result.outcome = ArchiveOutcome::Cancelled; error = l10n::Get(l10n::StringId::ArchiveExtractCancelled).c_str();
-            std::wstring journal_error;
-            if (!retry.Finish(false, journal_error)) error += L"\n" + journal_error;
-            return result;
-        }
-        for (const auto& entry : pending) {
-            const auto output = target / fs::path(entry.path);
-            const auto directory = entry.is_dir ? output : output.parent_path();
-            if (!destination_guard.Check(directory.wstring(), error)) return result;
-            const DWORD attributes = GetFileAttributesW(output.c_str());
-            if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-                (entry.is_dir != ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0))) {
-                error = l10n::Get(l10n::StringId::ArchiveOutputTypeInvalid).c_str(); return result;
+                    tracker.Feed(chunk, GetTickCount64());
+                    report();
+                }, {}, password);
+            result.exit_code = run.exit_code;
+            if (run.outcome != ArchiveOutcome::Success) {
+                result.outcome = run.outcome; error = std::move(run.output);
+                std::wstring journal_error;
+                if (!retry.Finish(false, journal_error)) error += L"\n" + journal_error;
+                return result;
+            }
+            if (cancel && cancel->load()) {
+                result.outcome = ArchiveOutcome::Cancelled; error = l10n::Get(l10n::StringId::ArchiveExtractCancelled).c_str();
+                std::wstring journal_error;
+                if (!retry.Finish(false, journal_error)) error += L"\n" + journal_error;
+                return result;
+            }
+            for (const auto& entry : pending) {
+                const auto output = target / fs::path(entry.path);
+                const auto directory = entry.is_dir ? output : output.parent_path();
+                if (!destination_guard.Check(directory.wstring(), error)) return result;
+                const DWORD attributes = GetFileAttributesW(output.c_str());
+                if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                    (entry.is_dir != ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0))) {
+                    error = l10n::Get(l10n::StringId::ArchiveOutputTypeInvalid).c_str(); return result;
+                }
             }
         }
         if (!retry.Finish(true, error)) return result;
+        std::optional<ConflictChoice> apply_all;
+        std::vector<ArchiveEntry> staged_entries;
+        uint64_t staged_bytes = 0;
+        for (size_t index = 0; index < collisions.size(); ++index) {
+            auto& collision = collisions[index];
+            if (!apply_all && !(cancel && cancel->load())) {
+                ConflictItemInfo conflict;
+                conflict.source = (fs::path(path) / fs::path(collision.entry.path)).wstring();
+                conflict.destination = collision.output.wstring();
+                conflict.source_size = collision.entry.size;
+                conflict.source_modified = collision.entry.mtime;
+                conflict.destination_size = (static_cast<uint64_t>(collision.existing.nFileSizeHigh) << 32) |
+                    collision.existing.nFileSizeLow;
+                conflict.destination_modified = collision.existing.ftLastWriteTime;
+                conflict.remaining = collisions.size() - index;
+                const auto decision = resolve_conflict(conflict);
+                collision.choice = decision.choice;
+                if (decision.apply_to_all) apply_all = decision.choice;
+            } else if (apply_all) {
+                collision.choice = *apply_all;
+            }
+            if ((cancel && cancel->load()) || collision.choice == ConflictChoice::Cancel) {
+                result.outcome = ArchiveOutcome::Cancelled;
+                error = l10n::Get(l10n::StringId::ArchiveExtractCancelled);
+                return result;
+            }
+            if (collision.choice == ConflictChoice::Replace || collision.choice == ConflictChoice::KeepBoth) {
+                if (collision.entry.size > (std::numeric_limits<uint64_t>::max)() - total_bytes - staged_bytes) {
+                    error = l10n::Get(l10n::StringId::ArchiveSizeUnsupported);
+                    return result;
+                }
+                staged_bytes += collision.entry.size;
+                staged_entries.push_back(collision.entry);
+            }
+        }
+        if (!staged_entries.empty()) {
+            // Decode replacements before touching the user's originals. The
+            // stage shares the destination volume so publication uses renames.
+            struct ConflictStage {
+                DestinationGuard guard;
+                fs::path root;
+                bool keep = false;
+                ~ConflictStage() { if (!root.empty() && !keep) RemoveStageTree(root, guard); }
+            } stage{DestinationGuard(GetFileInformationByHandleEx, destination_guard.SharedDirectoryLeases()), {}};
+            if (!CreateScratchDirectory(stage.guard, target, L".pulse-extract-", stage.root, error)) return result;
+            const auto payload = stage.root / L"payload";
+            const auto backups = stage.root / L"original";
+            for (const auto& directory : {payload, backups}) {
+                if (!CapturePlain(stage.guard, directory, error) ||
+                    !stage.guard.EnsureDirectories(directory.wstring(), error)) return result;
+            }
+            SelectionFile selection_file(destination_guard.SharedDirectoryLeases());
+            std::vector<std::wstring> args;
+            if (!ExtractionArguments(args, selection_file, payload, path, !password.empty(), &staged_entries, error))
+                return result;
+            tracker.Begin(ArchivePhase::Extracting, staged_bytes, staged_entries.size(), GetTickCount64());
+            report(true);
+            const auto run = Run(args, cancel, Runtime(), 64 * 1024 * 1024,
+                [&](std::string_view chunk) {
+                    tracker.Feed(chunk, GetTickCount64());
+                    report();
+                }, {}, password);
+            result.exit_code = run.exit_code;
+            if (run.outcome != ArchiveOutcome::Success) {
+                result.outcome = run.outcome;
+                error = run.output;
+                return result;
+            }
+            for (size_t index = 0; index < collisions.size(); ++index) {
+                const auto& collision = collisions[index];
+                if (collision.choice != ConflictChoice::Replace && collision.choice != ConflictChoice::KeepBoth) continue;
+                if (cancel && cancel->load()) {
+                    result.outcome = ArchiveOutcome::Cancelled;
+                    error = l10n::Get(l10n::StringId::ArchiveExtractCancelled);
+                    return result;
+                }
+                const auto staged = payload / fs::path(collision.entry.path);
+                if (!CapturePlain(stage.guard, staged, error) ||
+                    !stage.guard.PinDirectories(staged.parent_path().wstring(), error) ||
+                    !CommitExtractedCollision(collision, staged, backups / std::to_wstring(index),
+                        stage.guard, destination_guard, stage.keep, error)) return result;
+            }
+        }
         result.outcome = ArchiveOutcome::Success;
-        tracker.Begin(ArchivePhase::Completed, total_bytes, pending.size(), GetTickCount64());
-        tracker.Advance(total_bytes, pending.size(), {}, GetTickCount64());
+        tracker.Begin(ArchivePhase::Completed, total_bytes + staged_bytes,
+            pending.size() + staged_entries.size(), GetTickCount64());
+        tracker.Advance(total_bytes + staged_bytes, pending.size() + staged_entries.size(), {}, GetTickCount64());
         report(true);
         return result;
     } catch (const fs::filesystem_error& exception) { error = l10n::Format(l10n::StringId::ArchiveFilesystemErrorFormat, Decode(exception.what()).c_str()); return result; }

@@ -125,6 +125,7 @@ bool TickTrayDeck(AppState& s, double now = TrayAnimationNow());
 void PrepareViewState(AppState& s);
 // Reads prepared business state; false skips the more expensive status text.
 // Presentation caches and visible-item registration may still be populated.
+// Refreshes the layout inputs shared by rendering and on-demand hit testing.
 ui::WindowViewModel BuildVm(AppState& s, bool include_status = true);
 // Displayed layout for pointer hit tests. Rebuilt on demand after a resize or
 // before the first frame; never used for state-changing clicks.

@@ -4,7 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "name_highlight.h"
-#include "../index/filename_pinyin.h"
+#include "../model/filename_pinyin.h"
 #include "../model/item_filter.h"
 #include <algorithm>
 #include <cwctype>

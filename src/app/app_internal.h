@@ -14,9 +14,3 @@
 #include "app_hosted_edit.h"
 #include "app_input.h"
 #include "app_change_tracking.h"
-namespace pulse {
-void SuspendContentSearches(AppState& s);
-void HandleHeaderDropResult(AppState& s);
-std::wstring HeaderDropHint(AppState& s, const std::vector<std::wstring>& sources);
-void ClearHeaderDropHint(AppState& s);
-}

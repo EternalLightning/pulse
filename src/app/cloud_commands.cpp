@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "cloud_commands.h"
+#include "app_runtime.h"
 #include "cloud_refresh_paths.h"
 #include "cloud_root_catalog.h"
 #include "../fs/cloud_sync_probe.h"

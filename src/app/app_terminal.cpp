@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "app_terminal.h"
+#include "app_runtime.h"
 #include "app_commands.h"
 #include "app_navigation.h"
 #include "app_state.h"
@@ -126,6 +127,8 @@ void SyncEmbeddedTerminal(AppState& state, bool layout_changed) {
     state.terminalSelecting = state.terminalClosePressed = false;
     state.terminalPressedLink.clear();
     if (layout_changed) state.renderer.ClearSidePanelSnapshot();
+    state.renderer.SetTerminalPanelWidth(static_cast<float>(
+        state.core.terminal_panel_resize_width.value_or(state.appPrefs.terminal_panel_width)));
     state.renderer.SetTerminalPanelVisible(show);
     state.renderer.SetDetailsPanelVisible(state.showDetailsPanel && !show);
     state.hitTestVmValid = false;

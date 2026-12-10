@@ -9,7 +9,7 @@ $fixture = Join-Path $project 'bench_data/background-window-fit'
 New-Item -ItemType Directory -Path $fixture -Force | Out-Null
 $build = Join-Path $project 'build'
 $ninja = Get-Content (Join-Path $build 'build.ninja') -Raw
-$compile = [regex]::Match($ninja, '(?m)^build CMakeFiles\\pulse.dir\\src\\app\\settings_ui.cpp.obj:.*\r?\n  DEFINES = ([^\r\n]+)\r?\n  FLAGS = ([^\r\n]+)\r?\n  INCLUDES = ([^\r\n]+)')
+$compile = [regex]::Match($ninja, '(?m)^build CMakeFiles\\pulse(?:_application_objects)?\.dir\\src\\app\\settings_ui.cpp.obj:.*\r?\n  DEFINES = ([^\r\n]+)\r?\n  FLAGS = ([^\r\n]+)\r?\n  INCLUDES = ([^\r\n]+)')
 if (-not $compile.Success) { throw 'Pulse compile flags not found' }
 $link = [regex]::Match($ninja, '(?m)^build Pulse.exe: [^ ]+ ([^\r\n|]+).*\r?\n  FLAGS = [^\r\n]+\r?\n  LINK_FLAGS = ([^\r\n]+)\r?\n  LINK_LIBRARIES = ([^\r\n]+)')
 if (-not $link.Success) { throw 'Pulse link inputs not found' }

@@ -88,6 +88,11 @@ struct ContentResultStore::Impl {
         if (db) sqlite3_close(db);
         if (!path.empty()) DeleteFileW(path.c_str());
     }
+    const Row* FindCachedRowLocked(size_t index) const {
+        const auto found = pages.find(index / kPageSize);
+        const size_t row = index % kPageSize;
+        return found != pages.end() && row < found->second.size() ? &found->second[row] : nullptr;
+    }
     void Notify() { ++revision; if(notify && message) PostMessageW(notify,message,0,0); }
     void FinishSort(uint64_t epoch) {
         std::lock_guard lock(mu);
@@ -494,20 +499,32 @@ uint64_t ContentResultStore::Revision() const { return impl_->revision; }
 DWORD ContentResultStore::Error() const { return impl_->error; }
 bool ContentResultStore::Filtering() const { return impl_->filtering; }
 bool ContentResultStore::Sorting() const { return impl_->sorting; }
-bool ContentResultStore::Get(size_t index,Row& row) const {
+bool ContentResultStore::Get(size_t index, Row& row) const {
     {
         std::lock_guard lock(impl_->mu);
-        const auto found=impl_->pages.find(index/kPageSize);
-        if(found!=impl_->pages.end() && index%kPageSize<found->second.size()) {
-            row=found->second[index%kPageSize]; return true;
+        if (const Row* cached = impl_->FindCachedRowLocked(index)) {
+            row = *cached;
+            return true;
         }
     }
-    Prefetch(index); return false;
+    Prefetch(index);
+    return false;
+}
+bool ContentResultStore::GetForDisplay(size_t index, fs::DirEntry& entry, std::wstring& snippet) const {
+    {
+        std::lock_guard lock(impl_->mu);
+        if (const Row* cached = impl_->FindCachedRowLocked(index)) {
+            entry = cached->entry;
+            snippet = cached->snippet;
+            return true;
+        }
+    }
+    Prefetch(index);
+    return false;
 }
 bool ContentResultStore::Ready(size_t index) const {
     std::lock_guard lock(impl_->mu);
-    const auto found=impl_->pages.find(index/kPageSize);
-    return found!=impl_->pages.end() && index%kPageSize<found->second.size();
+    return impl_->FindCachedRowLocked(index) != nullptr;
 }
 void ContentResultStore::Prefetch(size_t index) const {
     if(index>=Count() || Filtering()) return;

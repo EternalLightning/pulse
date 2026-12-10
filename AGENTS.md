@@ -19,6 +19,8 @@ Pulse is a Windows C++20 file manager using Win32, Direct2D, and DirectCompositi
 
 Keep implementation inside the owning module. Do not move blocking filesystem, preview-provider, or Shell work onto the UI thread.
 
+See [architecture](docs/architecture.md) for process boundaries and ownership, [coding standards](docs/coding-standards.md) for C++ conventions, and [contributing](CONTRIBUTING.md) for the development workflow.
+
 Split features into focused `.h/.cpp` files instead of growing unrelated logic in `app_main.cpp` or another catch-all. Reuse existing models, helpers, controls, layout primitives, and tokens. Keep interaction, spacing, colors, states, and naming consistent.
 
 ## Build, Test, and Development Commands

@@ -7,6 +7,7 @@
 #include "../app/app_model.h"
 #include "../app/places.h"
 #include "../common/utf8_file.h"
+#include "../ui/ui_renderer.h"
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>

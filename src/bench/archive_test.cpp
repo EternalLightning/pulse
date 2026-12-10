@@ -32,6 +32,107 @@ std::string DiagnosticUtf8(const std::wstring& text) {
     if (size) WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), size, nullptr, nullptr);
     return result;
 }
+int ArchiveWriteTests(const fs::path& root) {
+    fs::create_directories(root / L"source/包内/子目录");
+    fs::create_directories(root / L"addition");
+    std::ofstream(root / L"source/包内/旧.txt") << "old";
+    std::ofstream(root / L"source/包内/子目录/old.txt") << "delete this";
+    std::ofstream(root / L"source/abc.txt") << "abc";
+    std::ofstream(root / L"addition/旧.txt") << "new";
+    std::ofstream(root / L"addition/新.txt") << "new item";
+    const auto contains = [](const ArchiveResult& result, const wchar_t* name) {
+        return std::ranges::any_of(result.entries, [=](const auto& entry) { return entry.path == name; });
+    };
+    const auto show_error = [](const ArchiveOperationResult& result) {
+        if (result.outcome != ArchiveOutcome::Success)
+            std::cerr << "[DIAG] " << DiagnosticUtf8(result.error) << '\n';
+    };
+    const std::vector sources{(root / L"source/包内").wstring(), (root / L"source/abc.txt").wstring()};
+    std::atomic_bool cancel{false};
+    for (const auto format : {ArchiveFormat::Zip, ArchiveFormat::SevenZip}) {
+        ArchiveCompressionOptions options;
+        options.format = format;
+        const auto path = (root / (format == ArchiveFormat::Zip ? L"中文.zip" : L"中文.7z")).wstring();
+        const auto created = CreateArchive(path, sources, options, false, &cancel);
+        show_error(created);
+        auto list = ListArchive(path);
+        Check(created.outcome == ArchiveOutcome::Success && contains(list, L"包内/旧.txt") &&
+            contains(list, L"abc.txt"), "create ZIP or 7z with nested Unicode names");
+        if (created.outcome != ArchiveOutcome::Success) continue;
+        const auto duplicate = CreateArchive(path, sources, options, true, &cancel);
+        Check(duplicate.outcome == ArchiveOutcome::Success && duplicate.path != path && fs::exists(path),
+            "quick compression finds a new name without overwriting");
+        const auto changed = EditArchive(path, L"包内/",
+            {{(root / L"addition/新.txt").wstring(), {}},
+             {(root / L"addition/旧.txt").wstring(), ArchiveCollision::KeepBoth}},
+            {L"包内/子目录/"}, &cancel);
+        show_error(changed);
+        list = ListArchive(path);
+        Check(changed.outcome == ArchiveOutcome::Success && contains(list, L"包内/新.txt") &&
+            contains(list, L"包内/旧.txt") && contains(list, L"包内/旧 (2).txt") &&
+            !contains(list, L"包内/子目录/old.txt") && contains(list, L"abc.txt"),
+            "nested add, keep both and recursive delete preserve other archive entries");
+        const auto read = [](const fs::path& file) {
+            std::ifstream stream(file, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(stream), {});
+        };
+        const auto bytes = read(path);
+        auto stale = list.version;
+        if (stale) stale->modified ^= 1;
+        const auto outdated = EditArchive(path, L"包内/", {}, {L"包内/新.txt"}, &cancel, {}, stale);
+        Check(stale && outdated.outcome == ArchiveOutcome::Failed && read(path) == bytes,
+            "an archive changed since the displayed listing is preserved");
+        const auto refused = EditArchive(path, L"包内/", {{(root / L"addition/旧.txt").wstring(), {}}}, {}, &cancel);
+        Check(refused.outcome == ArchiveOutcome::Failed && read(path) == bytes,
+            "a conflict missed by the UI leaves the archive byte-identical");
+        const auto interrupted = EditArchive(path, L"包内/", {}, {L"包内/新.txt"}, &cancel,
+            [&](const ArchiveProgress&) { cancel = true; });
+        Check(interrupted.outcome == ArchiveOutcome::Cancelled && read(path) == bytes,
+            "cancellation during edit leaves the archive byte-identical");
+        cancel = false;
+        const HANDLE reader = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const auto busy = EditArchive(path, L"包内/", {}, {L"包内/新.txt"}, &cancel);
+        if (reader != INVALID_HANDLE_VALUE) CloseHandle(reader);
+        Check(reader != INVALID_HANDLE_VALUE && busy.outcome == ArchiveOutcome::Failed && read(path) == bytes,
+            "a reader that denies rename leaves the original archive byte-identical");
+        Check(TestArchive(path, {}, &cancel).outcome == ArchiveOutcome::Success, "test edited archive integrity");
+    }
+    for (const auto format : {ArchiveFormat::Zip, ArchiveFormat::SevenZip}) {
+        ArchiveCompressionOptions options;
+        options.format = format;
+        options.password = format == ArchiveFormat::SevenZip ? L"中文口令" : L"archive fixture";
+        options.encrypt_names = format == ArchiveFormat::SevenZip;
+        options.volume_bytes = 100;
+        const auto destination = (root / (format == ArchiveFormat::Zip ? L"locked.zip" : L"locked.7z")).wstring();
+        const auto split = CreateArchive(destination, sources, options, false, &cancel);
+        show_error(split);
+        Check(split.outcome == ArchiveOutcome::Success && fs::exists(destination + L".002") &&
+            TestArchive(split.path, options.password, &cancel).outcome == ArchiveOutcome::Success &&
+            TestArchive(split.path, L"incorrect", &cancel).outcome == ArchiveOutcome::Failed,
+            "test encrypted ZIP/7z volumes and reject a wrong password");
+    }
+    ArchiveCompressionOptions legacy;
+    legacy.password.assign(110, L'x');
+    legacy.zip_legacy_encryption = true;
+    const auto compatible = CreateArchive((root / L"legacy.zip").wstring(), sources, legacy, false, &cancel);
+    show_error(compatible);
+    Check(compatible.outcome == ArchiveOutcome::Success &&
+        TestArchive(compatible.path, legacy.password, &cancel).outcome == ArchiveOutcome::Success,
+        "ZIP legacy encryption accepts a password beyond the ZIP AES limit");
+    const auto file = (root / L"source/abc.txt").wstring();
+    const auto sha = CalculateFileChecksums({file}, FileChecksum::Sha256, &cancel);
+    const auto crc = CalculateFileChecksums({file}, FileChecksum::Crc32, &cancel);
+    Check(sha.values == std::vector<std::wstring>{L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"} &&
+        crc.values == std::vector<std::wstring>{L"352441C2"}, "compute known SHA-256 and CRC-32 checksums");
+    std::ofstream(root / L"broken.zip") << "broken";
+    Check(TestArchive((root / L"broken.zip").wstring(), {}, &cancel).outcome == ArchiveOutcome::Failed,
+        "integrity test rejects a damaged archive");
+    Check(std::ranges::none_of(fs::directory_iterator(root),
+        [](const auto& entry) { return entry.path().filename().wstring().starts_with(L".pulse-archive-"); }),
+        "temporary compression and edit files are removed");
+    return failures ? 1 : 0;
+}
 bool Pack(const fs::path& archive, const fs::path& source, const std::wstring& options) {
     fs::path exe;
 #ifdef PULSE_ARCHIVE_RUNTIME_DIR
@@ -921,6 +1022,75 @@ void RecoveryTests() {
 }
 #endif
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--extract-conflicts-only") {
+        const auto root = fs::absolute(fs::path(L"bench_data") / (L"archive-conflicts-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
+        const auto source = root / L"source";
+        const auto archive = root / L"fixture.7z";
+        fs::create_directories(source / L"subdir");
+        std::ofstream(source / L"subdir/file.exe") << "new content";
+        std::ofstream(source / L"other.txt") << "new second";
+        std::ofstream(source / L"fresh.txt") << "new file";
+        Check(Pack(archive, source, L""), "create collision fixture");
+        const auto read = [](const fs::path& path) {
+            std::ifstream input(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(input), {});
+        };
+        for (const auto choice : {ConflictChoice::Replace, ConflictChoice::Skip, ConflictChoice::KeepBoth,
+                                  ConflictChoice::Cancel}) {
+            const auto dest = root / std::to_wstring(static_cast<int>(choice));
+            fs::create_directories(dest / L"subdir");
+            std::ofstream(dest / L"subdir/file.exe") << "old content";
+            std::ofstream(dest / L"other.txt") << "old second";
+            std::ofstream(dest / L"subdir/file (2).exe") << "other copy";
+            if (choice == ConflictChoice::Replace)
+                Check(SetFileAttributesW((dest / L"other.txt").c_str(), FILE_ATTRIBUTE_READONLY) != FALSE,
+                    "mark an existing destination read-only");
+            int prompt_count = 0;
+            const auto result = ExtractArchive(archive.wstring(), dest.wstring(), {}, L"", nullptr, {},
+                [&](const ConflictItemInfo& conflict) {
+                    ++prompt_count;
+                    Check(conflict.remaining == 2 && read(conflict.destination).starts_with("old "),
+                        "prompt receives existing content before any replacement");
+                    Check(read(dest / L"fresh.txt") == "new file", "conflict-free files are extracted before the prompt");
+                    return ArchiveConflictDecision{choice, true};
+                });
+            if (!result.error.empty() && result.outcome != ArchiveOutcome::Cancelled)
+                std::wcerr << result.error << L'\n';
+            Check(prompt_count == 1 && result.outcome == (choice == ConflictChoice::Cancel
+                ? ArchiveOutcome::Cancelled : ArchiveOutcome::Success), "apply the requested conflict choice once");
+            Check(read(dest / L"subdir/file.exe") == (choice == ConflictChoice::Replace ? "new content" : "old content") &&
+                read(dest / L"other.txt") == (choice == ConflictChoice::Replace ? "new second" : "old second"),
+                "replace existing files only with approval");
+            Check(read(dest / L"subdir/file (2).exe") == "other copy" &&
+                (choice != ConflictChoice::KeepBoth || read(dest / L"subdir/file (3).exe") == "new content"),
+                "keep both retains existing files and picks an unused name");
+            Check(read(dest / L"fresh.txt") == "new file", "cancellation keeps already extracted files");
+            Check(std::ranges::none_of(fs::directory_iterator(dest), [](const auto& entry) {
+                return entry.path().filename().wstring().starts_with(L".pulse-extract-");
+            }), "temporary replacement directory is cleaned up");
+        }
+        const auto changed = root / L"changed";
+        fs::create_directories(changed / L"subdir");
+        std::ofstream(changed / L"subdir/file.exe") << "old";
+        const auto refused = ExtractArchive(archive.wstring(), changed.wstring(), {L"subdir/file.exe"}, L"", nullptr, {},
+            [&](const ConflictItemInfo&) {
+                std::ofstream(changed / L"subdir/file.exe") << "edited after detection";
+                return ArchiveConflictDecision{ConflictChoice::Replace};
+            });
+        Check(refused.outcome == ArchiveOutcome::Failed && read(changed / L"subdir/file.exe") == "edited after detection",
+            "consent cannot overwrite a destination edited after detection");
+        const auto encrypted = root / L"encrypted.7z";
+        Check(Pack(encrypted, source, L"-psecret"), "prepare a fixture with encrypted file contents");
+        const auto wrong_password = ExtractArchive(encrypted.wstring(), changed.wstring(), {L"subdir/file.exe"},
+            L"wrong-password", nullptr, {}, [](const ConflictItemInfo&) {
+                return ArchiveConflictDecision{ConflictChoice::Replace};
+            });
+        Check(wrong_password.outcome == ArchiveOutcome::Failed &&
+            read(changed / L"subdir/file.exe") == "edited after detection", "decode failure leaves the original file intact");
+        if (!failures) fs::remove_all(root);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--split-only") {
         const auto root = fs::absolute(fs::path(L"bench_data") / (L"archive-split-" +
             std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
@@ -976,6 +1146,19 @@ int wmain(int argc, wchar_t** argv) {
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--password-only") return PasswordTests();
+    if (argc == 2 && std::wstring(argv[1]) == L"--writes-only") {
+        try {
+            const auto root = fs::absolute(fs::path(L"bench_data") / (L"archive-writes-" +
+                std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
+            const int result = ArchiveWriteTests(root);
+            if (result) std::cerr << "Fixtures retained at " << DiagnosticUtf8(root.wstring()) << '\n';
+            else fs::remove_all(root);
+            return result;
+        } catch (const fs::filesystem_error& error) {
+            std::cerr << "[FAIL] archive write fixture: " << error.what() << '\n';
+            return 1;
+        }
+    }
 #ifdef PULSE_ARCHIVE_PROCESS_TEST
     if (argc == 2 && std::wstring(argv[1]) == L"--retry-integrity-only") {
         RetryIntegrityAudit();
