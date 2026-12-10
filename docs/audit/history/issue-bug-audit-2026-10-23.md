@@ -153,8 +153,8 @@
 - 原失败日志（历史本地附件：`bench_data/quality-release-1.2.0.1/drag-viewport-scrolled-before.log`）、修正后日志（历史本地附件：`bench_data/drag-viewport-1.2.0.2/hosted-edit.log`）、[退出记录](https://github.com/EternalLightning/pulse/blob/aad8a3bc9a7f0fcfeff34a98bf3b154f9af8d18d/docs/validation/drag-viewport-1.2.0.2/hosted-edit-exit.json)。这些是直接调用生产编辑控件与绘制路径的自动测试，未宣称完成真实鼠标手动验收或所有动画检查。
 - 从已有完整 Ninja Release 目录仅构建受影响编辑目标；版本资源统一后构建五个生产交付目标。未运行所有历史回归或完整自测。构建依赖与本地化编译修正沿用上一轮，未复用有空依赖的旧 NMake 对象。
 
-- [1.2.0.2 便携包](../../../dist/Pulse-1.2.0.2-portable-win-x64.zip)：12,405,203 B；SHA256 `BE451CCF29708C9681F43731D0FA5C87D55435C6B264924B479D7ACAB65F6C61`。
-- [1.2.0.2 安装包](../../../dist/PulseSetup-1.2.0.2.exe)：10,076,101 B；SHA256 `BDD609D0BC8F66496A6F8EEAC4D244BED2A1143F3E8E121B64C908D5506D3FFA`。
+- 历史便携包 `Pulse-1.2.0.2-portable-win-x64.zip`：12,405,203 B；SHA256 `BE451CCF29708C9681F43731D0FA5C87D55435C6B264924B479D7ACAB65F6C61`。
+- 历史安装包 `PulseSetup-1.2.0.2.exe`：10,076,101 B；SHA256 `BDD609D0BC8F66496A6F8EEAC4D244BED2A1143F3E8E121B64C908D5506D3FFA`。
 - [发布核验](https://github.com/EternalLightning/pulse/blob/aad8a3bc9a7f0fcfeff34a98bf3b154f9af8d18d/docs/validation/drag-viewport-1.2.0.2/artifacts.json)：40 项便携载荷逐项匹配，五个 EXE 版本与原始文件名一致，无测试和调试文件混入，运行库与许可证检查通过。安装包已编译并记录文件身份，未运行安装向导或单独解包核对。
 - [安装前生产启动](https://github.com/EternalLightning/pulse/blob/aad8a3bc9a7f0fcfeff34a98bf3b154f9af8d18d/docs/validation/drag-viewport-1.2.0.2/preinstall-smoke-result.json)：使用与构建文件哈希一致的普通 Medium 副本，实际启动、截图并正常退出 0；截图已查看。截图检查只证明启动和静态布局，不代替拖选动态测试。
 - 安装目录 `D:\Applications\Pulse` 已更新为 **1.2.0.2**，只替换 5 项变化文件。完整 70 文件回退备份逐项哈希验证，保存在 `E:\Projects\pulse\dist\drag-viewport-1.2.0.2-rollback-20261024-121648`。
@@ -208,8 +208,8 @@
 
 ### 发布包
 
-- [便携包](../../../dist/Pulse-1.2.0.1-portable-win-x64.zip)：12,405,127 B；SHA256 `A121ECF14E2FFA7DEA7A68A27E76C200CB40064AC33A0E24E87888F5A4E16A3D`。
-- [安装包](../../../dist/PulseSetup-1.2.0.1.exe)：10,073,545 B；SHA256 `5632538DEE84F40F5FDE84C2706DFF37F5CE8C4379CA323B259B2B94D75F7EBD`。
+- 历史便携包 `Pulse-1.2.0.1-portable-win-x64.zip`：12,405,127 B；SHA256 `A121ECF14E2FFA7DEA7A68A27E76C200CB40064AC33A0E24E87888F5A4E16A3D`。
+- 历史安装包 `PulseSetup-1.2.0.1.exe`：10,073,545 B；SHA256 `5632538DEE84F40F5FDE84C2706DFF37F5CE8C4379CA323B259B2B94D75F7EBD`。
 - [逐项核验](https://github.com/EternalLightning/pulse/blob/aad8a3bc9a7f0fcfeff34a98bf3b154f9af8d18d/docs/validation/quality-release-1.2.0.1/artifacts.json)：40 项便携载荷与 build/仓库资源大小和 SHA256 全匹配，五个 EXE FileVersion/ProductVersion/OriginalFilename 正确，无测试或调试文件混入，无内置自测，路径与许可证检查通过。安装包编译成功并记录身份，未单独解包比对或运行安装向导。
 
 ### 安装与验证边界
