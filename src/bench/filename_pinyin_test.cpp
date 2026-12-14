@@ -30,6 +30,16 @@ int main() {
     match(L"中国报告.txt", L"中国baogao", PinyinMatchKind::Full, 0, 4);
     match(L"拼音搜索.txt", L"pysousuo", PinyinMatchKind::Initials, 0, 4);
     match(L"中国.txt", L"zhongg", PinyinMatchKind::Full, 0, 2);
+    match(L"\U0001f4c1重重", L"cc", PinyinMatchKind::Initials, 2, 2);
+    check(!FindPinyinMatch(L"重", L"cc"), "one character cannot supply two initials");
+    check(PinyinCandidatePairs(L"A重") == PinyinCandidatePairs(L"a重") &&
+          PinyinCandidatePairs(L"A重") != PinyinCandidatePairs(L"A.重"),
+          "adjacent ASCII and pinyin form case-insensitive candidate pairs");
+    check(PinyinCandidatePairs(L"A0z_B") == PinyinPairMask{}, "digits and separators break candidate pairs");
+    for (uint32_t length : {63u, 64u, 65u}) {
+        match(std::wstring(length, L'重'), std::wstring(length, L'C'),
+              PinyinMatchKind::Initials, 0, length);
+    }
     check(!FindPinyinMatch(L"中国.txt", L"z"), "one-letter query stays literal");
     check(!FindPinyinMatch(L"plain.txt", L"plain"), "non-Chinese has no pinyin candidate");
     check(!FindPinyinMatch(L"中国.txt", L"zx"), "nonmatching syllables rejected");
@@ -50,6 +60,9 @@ int main() {
     int c = RankName(L"xxzg.txt", 8, false, rank_query);
     int d = RankName(L"中国.txt", 6, true, rank_query);
     check(a > b && b > c && c > d, "literal exact/prefix/substring outrank initials plus folder bonus");
+    check(RankName(L"xzg-zg", 6, false, rank_query) == 418 &&
+          RankName(L"xzg中zg", 6, false, rank_query) == 318,
+          "a later word start outranks an embedded hit, but a non-ASCII character is not a break");
     std::wstring ambiguous(80, L'重');
     check(!FindPinyinMatch(ambiguous, std::wstring(79, L'c') + L'x'), "polyphonic adversarial query remains bounded");
     return failed ? 1 : 0;

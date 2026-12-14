@@ -25,6 +25,52 @@ inline int pulse::ui::ItemReflowUiTest::RunDenseViewModes() {
         renderer.SetDetailsPanelVisible(false);
         const auto theme = MakeTheme(false, HexColor(0x0078D4));
         {
+            auto* dc = compositor.Dc();
+            std::array<uint32_t, 16 * 16> pixels{};
+            for (size_t i = 0; i < pixels.size(); ++i)
+                pixels[i] = ((i / 16 + i % 16) % 3) ? 0x80804000u : 0xff15346au;
+            ComPtr<ID2D1Bitmap1> bitmap;
+            const auto properties = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            check(SUCCEEDED(dc->CreateBitmap({16, 16}, pixels.data(), 16 * sizeof(uint32_t), properties, &bitmap)),
+                "create an icon with translucent edges");
+            if (bitmap.get()) {
+                const auto frames = [&](bool direct) {
+                    ViewModeTransition transition;
+                    std::vector<std::vector<uint32_t>> result;
+                    int recordings = 0;
+                    const auto frame = [&](ViewMode mode, uint64_t now) {
+                        const auto icon = mode == ViewMode::Details ? D2D1::RectF(4, 6, 20, 22) :
+                            D2D1::RectF(36, 22, 68, 54);
+                        dc->BeginDraw();
+                        dc->Clear(theme.bg);
+                        transition.Paint(dc, L"icon", mode, {0, 0, 80, 64}, {}, 1, now, true, false, [&] {
+                            transition.Icon(dc, L"file", icon, 0, [&] {
+                                ++recordings;
+                                dc->DrawBitmap(bitmap.get(), &icon, 1.0f,
+                                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+                            }, direct ? bitmap.get() : nullptr);
+                        });
+                        check(SUCCEEDED(dc->EndDraw()), "draw Shell icon during view change and reversal");
+                        result.push_back(view_mode_title::Pixels(compositor, {0, 0, 80, 64}));
+                    };
+                    frame(ViewMode::Details, 1000);
+                    frame(ViewMode::MediumIcons, 1100);
+                    frame(ViewMode::MediumIcons, 1175);
+                    frame(ViewMode::Details, 1180);
+                    frame(ViewMode::Details, 1240);
+                    frame(ViewMode::Details, 1410);
+                    check(recordings == (direct ? 0 : 6) && !transition.Pending(),
+                        "simple bitmaps bypass recording and finish at the original view");
+                    return result;
+                };
+                const auto reference = frames(false);
+                const auto actual = frames(true);
+                check(!reference.front().empty() && reference.front() != reference[2] && actual == reference,
+                    "shared Shell bitmap matches the recorded image at rest, in motion and on reversal");
+            }
+        }
+        {
             ViewModeTransition transition;
             auto mode = ViewMode::Details;
             const auto bounds = D2D1::RectF(0, 0, 640, 320);
@@ -73,6 +119,62 @@ inline int pulse::ui::ItemReflowUiTest::RunDenseViewModes() {
             const auto settled = view_mode_title::Pixels(compositor, pixel_bounds);
             check(settled.size() == 1 && (settled[0] & 0x00FFFFFFu) == 0x0000FF00u,
                 "settled overflow icon has full opacity");
+        }
+        {
+            Reset(renderer);
+            WindowViewModel vm;
+            auto& pane = vm.pane;
+            pane.is_file_system = true;
+            pane.view_mode = ViewMode::Details;
+            pane.group_mode = GroupMode::None;
+            pane.navigation_owner = 1;
+            pane.path = L"C:\\Motion";
+            auto rows = std::make_shared<std::vector<fs::DirEntry>>(48);
+            for (size_t i = 0; i < rows->size(); ++i) {
+                auto& entry = rows->at(i);
+                entry.name = L"Item " + std::to_wstring(i);
+                entry.is_dir = true;
+                entry.attrs = FILE_ATTRIBUTE_DIRECTORY;
+            }
+            pane.snapshot = rows;
+            auto visible = std::make_shared<PaneViewModel::FilterMap>();
+            for (int i = 0; i < 48; ++i) visible->push_back(i);
+            pane.filter_map = visible;
+            const auto frame = [&](uint64_t now) {
+                auto* dc = compositor.Dc();
+                dc->BeginDraw();
+                dc->Clear(theme.bg);
+                renderer.PruneHoverTracks();
+                Draw(renderer, vm, {0, 0, 1100, 820}, theme, now);
+                check(SUCCEEDED(dc->EndDraw()), "render a directory navigation frame");
+                return ViewTransition(renderer).ReusedFrame();
+            };
+            frame(1000); frame(1300);
+            pane.path += L"\\Child";
+            ++pane.navigation_revision;
+            pane.navigation_motion = SurfaceMotion::Forward;
+            check(!frame(1400), "entering a different directory records its own rows");
+            bool reused = false;
+            for (uint64_t now = 1410; now <= 1450; now += 10) reused |= frame(now);
+            check(reused && renderer.pane_surfaces_[0].pending, "stable incoming rows replay during navigation");
+            auto reordered = std::make_shared<PaneViewModel::FilterMap>(*visible);
+            std::swap(reordered->front(), reordered->back());
+            pane.filter_map = reordered;
+            check(!frame(1455), "a replacement visibility map with the same row count invalidates navigation replay");
+            pane.details_column_dividers[0] = 180;
+            check(!frame(1460), "resizing a column invalidates incoming rows");
+            pane.cloud_status_column = true;
+            check(!frame(1470) && !frame(1480), "live status cells are repainted during navigation");
+            pane.cloud_status_column = false;
+            pane.selected_index = 1; pane.selected_count = 1; ++pane.selection_revision;
+            check(!frame(1490), "a selection change paints before the directory finishes entering");
+            pane.hover_index = 0;
+            check(!frame(1500), "row hover cannot reuse a stale incoming frame");
+            pane.scroll_y = 48;
+            check(!frame(1510) && !renderer.pane_surfaces_[0].pending,
+                "scroll immediately takes over from directory motion and invalidates the previous frame");
+            frame(1800);
+            check(!frame(2000) && !renderer.SurfaceAnimating(), "settled browsing releases the animation chain");
         }
         for (const int width : {1100, 3440}) {
             const int height = width == 1100 ? 820 : 1440;

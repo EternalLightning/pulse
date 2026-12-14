@@ -49,14 +49,32 @@ void UpdateOperationCenterTheme(AppState& s) {
     if (s.operationHistoryWindow) s.operationHistoryWindow->SetTheme(s.darkMode, s.accentColor);
 }
 
+static void ForEachOperationOwner(AppState& s, const auto& visit) {
+    s.core.windows.ForEach([&](HWND, AppState& window) { visit(window); });
+    // Standalone fixtures and initialization can precede window registration.
+    if (s.core.windows.Lookup(s.hwnd) != &s) visit(s);
+}
+
+ops::OpsManager::TaskActivity OperationCenterActivity(AppState& s) {
+    ops::OpsManager::TaskActivity total;
+    ForEachOperationOwner(s, [&](AppState& window) {
+        const auto activity = window.ops.GetTaskActivity();
+        total.count += activity.count;
+        total.failed |= activity.failed;
+    });
+    return total;
+}
+
 std::vector<ops::OpStatus> CollectOperationCenterTasks(AppState& s) {
     std::vector<ops::OpStatus> tasks;
     std::vector<AppState::OperationCenterTaskSource> sources;
     std::unordered_map<HWND, std::unordered_map<uint64_t, const AppState::OperationCenterTaskSource*>> previous;
     for (const auto& source : s.operationCenterSources) previous[source.hwnd][source.task_id] = &source;
-    const auto append = [&](AppState& window) {
-        for (auto task : window.ops.TaskStatuses()) {
-            const auto& old_tasks = previous[window.hwnd];
+    ForEachOperationOwner(s, [&](AppState& window) {
+        auto snapshots = window.ops.TaskStatuses();
+        if (snapshots.empty()) return;
+        const auto& old_tasks = previous[window.hwnd];
+        for (auto& task : snapshots) {
             const auto found = old_tasks.find(task.task_id);
             const auto display_id = found != old_tasks.end() && found->second->window == &window
                 ? found->second->display_id : s.nextOperationCenterId++;
@@ -64,10 +82,7 @@ std::vector<ops::OpStatus> CollectOperationCenterTasks(AppState& s) {
             task.task_id = display_id;
             tasks.push_back(std::move(task));
         }
-    };
-    s.core.windows.ForEach([&](HWND, AppState& window) { append(window); });
-    // Standalone fixtures and initialization can precede window registration.
-    if (s.core.windows.Lookup(s.hwnd) != &s) append(s);
+    });
     s.operationCenterSources = std::move(sources);
     return tasks;
 }

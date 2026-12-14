@@ -9,4 +9,8 @@
 namespace pulse::ui {
 using model::SortColumn;
 using model::SortDirection;
+
+constexpr SortDirection HeaderSortDirection(SortColumn current, SortDirection direction, SortColumn clicked) {
+    return current == clicked && direction == SortDirection::Asc ? SortDirection::Desc : SortDirection::Asc;
+}
 } // namespace pulse::ui

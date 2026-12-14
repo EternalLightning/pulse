@@ -7,6 +7,8 @@
 #include "search_expression.h"
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -32,6 +34,7 @@ char32_t ReadCharacter(std::wstring_view text, size_t pos, size_t& width) {
     return c;
 }
 uint16_t PronunciationIndex(char32_t c) {
+    if (c < 128) return 65535;
     for (const auto& range : pinyin::pinyin_ranges)
         if (c >= range.begin && c <= range.end) return range.table[c - range.begin];
     return 65535;
@@ -50,40 +53,50 @@ template<class F> void Readings(char32_t c, F&& fn) {
 bool Latin(wchar_t c) { return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z'); }
 // Each character is one transition. Merge equal query offsets instead of expanding
 // polyphonic filenames into a Cartesian product. Space is O(query length).
-PinyinMatch Match(std::wstring_view name, std::wstring_view query, bool initials) {
+PinyinMatch Match(std::wstring_view name, std::wstring_view query, bool initials,
+                  std::span<size_t> starts) {
     const size_t absent = static_cast<size_t>(-1);
-    std::vector<size_t> current(query.size() + 1, absent), next(query.size() + 1, absent);
+    const auto* fold = FoldTable();
+    std::fill(starts.begin(), starts.end(), absent);
+    size_t furthest = 0;
     for (size_t pos = 0; pos < name.size();) {
         size_t width;
         const char32_t c = ReadCharacter(name, pos, width);
         const uint16_t pronunciation = PronunciationIndex(c);
-        current[0] = pos;
-        std::fill(next.begin(), next.end(), absent);
-        auto advance = [&](size_t offset, size_t count) {
-            next[offset + count] = (std::min)(next[offset + count], current[offset]);
-        };
-        for (size_t offset = 0; offset < query.size(); ++offset) {
-            if (current[offset] == absent) continue;
+        starts[0] = pos;
+        // Every transition advances the query. Visiting offsets backwards lets
+        // us reuse one row without consuming the same character twice.
+        size_t remaining = furthest + 1;
+        furthest = 0;
+        while (remaining) {
+            const size_t offset = --remaining;
+            const size_t start = starts[offset];
+            if (start == absent) continue;
+            starts[offset] = absent;
+            auto advance = [&](size_t count) {
+                const size_t dest = offset + count;
+                starts[dest] = (std::min)(starts[dest], start);
+                furthest = (std::max)(furthest, dest);
+            };
             if (width <= query.size() - offset) {
                 bool same = true;
                 for (size_t j = 0; j < width; ++j)
-                    if (FoldChar(name[pos + j]) != FoldChar(query[offset + j])) same = false;
-                if (same) advance(offset, width);
+                    if (fold[name[pos + j]] != fold[query[offset + j]]) same = false;
+                if (same) advance(width);
             }
             ReadingsByIndex(pronunciation, [&](std::string_view reading) {
-                if (initials && !reading.empty() && FoldChar(query[offset]) == static_cast<wchar_t>(reading[0])) advance(offset, 1);
+                if (reading.empty() || fold[query[offset]] != static_cast<wchar_t>(reading[0])) return;
                 const size_t count = (std::min)(reading.size(), query.size() - offset);
-                if (!count) return;
-                for (size_t j = 0; j < count; ++j)
-                    if (FoldChar(query[offset + j]) != static_cast<wchar_t>(reading[j])) return;
-                advance(offset, count);
+                if (initials && count > 1) advance(1);
+                for (size_t j = 1; j < count; ++j)
+                    if (fold[query[offset + j]] != static_cast<wchar_t>(reading[j])) return;
+                advance(count);
             });
         }
-        if (next[query.size()] != absent)
+        if (starts.back() != absent)
             return {initials ? PinyinMatchKind::Initials : PinyinMatchKind::Full,
-                    static_cast<uint32_t>(next[query.size()]),
-                    static_cast<uint32_t>(pos + width - next[query.size()])};
-        current.swap(next);
+                    static_cast<uint32_t>(starts.back()),
+                    static_cast<uint32_t>(pos + width - starts.back())};
         pos += width;
     }
     return {};
@@ -121,6 +134,7 @@ uint32_t PinyinCandidateLetters(std::wstring_view name) {
 }
 PinyinPairMask PinyinCandidatePairs(std::wstring_view name) {
     PinyinPairMask pairs{};
+    const auto* fold = FoldTable();
     uint32_t previous_ends = 0;
     auto add_pair = [&](unsigned first, unsigned second) {
         const unsigned index = first * 26 + second;
@@ -130,22 +144,24 @@ PinyinPairMask PinyinCandidatePairs(std::wstring_view name) {
         size_t width;
         const auto c = ReadCharacter(name, pos, width);
         uint32_t starts = 0, ends = 0;
-        if (c < 128 && Latin(static_cast<wchar_t>(c))) {
-            const unsigned letter = static_cast<unsigned>(FoldChar(static_cast<wchar_t>(c)) - L'a');
-            starts = ends = 1u << letter;
+        if (c < 128) {
+            const auto letter = static_cast<unsigned>(fold[c] - L'a');
+            if (letter < 26) starts = ends = 1u << letter;
+        } else {
+            Readings(c, [&](std::string_view reading) {
+                if (reading.empty()) return;
+                starts |= 1u << (reading.front() - 'a');
+                // The same character may emit a complete syllable or its initial.
+                ends |= (1u << (reading.back() - 'a')) | (1u << (reading.front() - 'a'));
+                for (size_t i = 1; i < reading.size(); ++i)
+                    add_pair(static_cast<unsigned>(reading[i - 1] - 'a'), static_cast<unsigned>(reading[i] - 'a'));
+            });
         }
-        Readings(c, [&](std::string_view reading) {
-            if (reading.empty()) return;
-            starts |= 1u << (reading.front() - 'a');
-            // The same character may emit a complete syllable or its initial.
-            ends |= (1u << (reading.back() - 'a')) | (1u << (reading.front() - 'a'));
-            for (size_t i = 1; i < reading.size(); ++i)
-                add_pair(static_cast<unsigned>(reading[i - 1] - 'a'), static_cast<unsigned>(reading[i] - 'a'));
-        });
-        for (unsigned first = 0; first < 26; ++first)
-            if (previous_ends & (1u << first))
-                for (unsigned second = 0; second < 26; ++second)
-                    if (starts & (1u << second)) add_pair(first, second);
+        for (; previous_ends; previous_ends &= previous_ends - 1) {
+            const auto first = static_cast<unsigned>(std::countr_zero(previous_ends));
+            for (uint32_t mask = starts; mask; mask &= mask - 1)
+                add_pair(first, static_cast<unsigned>(std::countr_zero(mask)));
+        }
         previous_ends = ends;
         pos += width;
     }
@@ -153,7 +169,11 @@ PinyinPairMask PinyinCandidatePairs(std::wstring_view name) {
 }
 PinyinMatch FindPinyinMatch(std::wstring_view name, std::wstring_view query) {
     if (!PinyinEligible(query) || !HasPinyinCharacters(name)) return {};
-    auto full = Match(name, query, false);
-    return full ? full : Match(name, query, true);
+    std::array<size_t, 64> local;
+    std::vector<size_t> large;
+    if (query.size() >= local.size()) large.resize(query.size() + 1);
+    const std::span<size_t> starts(large.empty() ? local.data() : large.data(), query.size() + 1);
+    const auto full = Match(name, query, false, starts);
+    return full ? full : Match(name, query, true, starts);
 }
 }

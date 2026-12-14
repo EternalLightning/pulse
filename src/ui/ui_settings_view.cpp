@@ -58,11 +58,11 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
         L"\xE790", kIconSearch, kIconSettings, kIconInfo, kIconCopy, kIconSettings,
         L"\xED25", L"\xE737", L"\xE7E8", L"\xE8DE", L"\xE765", L"\xE8B7", L"\xE71B"
     };
-    static constexpr l10n::StringId groups[] = {l10n::StringId::SettingsNavPersonal,
+    static constexpr l10n::StringId nav_groups[] = {l10n::StringId::SettingsNavPersonal,
         l10n::StringId::SettingsNavBrowse,l10n::StringId::SettingsNavSystem,
         l10n::StringId::SettingsNavFeatures,l10n::StringId::SettingsNavTools};
     for(int i=0;i<5;++i) if(lay.nav_group_label[i].bottom>lay.nav_group_label[i].top)
-        painter_.DrawText(l10n::Get(groups[i]),lay.nav_group_label[i],compositor_->SmallFormat(),theme.text_secondary);
+        painter_.DrawText(l10n::Get(nav_groups[i]),lay.nav_group_label[i],compositor_->SmallFormat(),theme.text_secondary);
     const int sidebar_page = SettingsSidebarPage(vm.settings_page);
     const bool animate = motion_enabled_ && !IsHighContrast();
     D2D1_RECT_F selection_bounds{};
@@ -165,46 +165,59 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
         DrawSettingsHomeQuickAccess(vm, rect, theme);
     } else if (vm.settings_page == 12) {
         using I = l10n::StringId;
-        const auto& form = vm.settings_link_creation;
-        painter_.FillRoundedRect(lay.link_card, 8 * scale_, vm.dark && !IsHighContrast() ? theme.fill_input : theme.surface_card);
-        painter_.StrokeRoundedRect(lay.link_card, 8 * scale_, theme.stroke_card);
-        const auto label = [&](std::wstring_view value, D2D1_RECT_F bounds) {
-            painter_.DrawText(value, bounds, compositor_->TextFormat(), theme.text);
-        };
-        const auto control_state = [&](int index) {
-            fluent::ControlState state{};
-            state.hovered = IsHovered(vm, HitTestResult::SettingsCreateLink, index);
-            return state;
-        };
-        label(l10n::Pick(L"链接类型", L"Link type"), lay.link_type_label);
-        fluent::ButtonSpec type{lay.link_type, LinkCreationTypes()[form.type],
-            {}, fluent::ButtonKind::Standard, control_state(LinkTypeChoice)};
-        type.drop_down = true;
-        DrawSettingsButton(vm, type);
-        const wchar_t* labels[] = {l10n::Pick(L"目标路径", L"Target path"),
-            l10n::Pick(L"新链接路径（包含名称）", L"New link path (including name)")};
-        for (int path = 0; path < 2; ++path) {
-            label(labels[path], lay.link_path_label[path]);
-            fluent::TextFieldSpec edit{};
-            edit.bounds = lay.link_path[path];
-            edit.text = form.paths[path];
-            if (path == 1) edit.placeholder = LR"(C:\Folder\NewLink)";
-            edit.state = control_state(LinkTargetPath + path);
-            edit.state.focused = form.focused_path == path;
-            painter_.DrawTextField(edit);
-            DrawSettingsButton(vm, {lay.link_browse[path], l10n::Get(I::DupBrowse), {},
-                fluent::ButtonKind::Standard, control_state(LinkBrowseTarget + path)});
-        }
-        const auto& hint = lay.link_target_hint;
-        painter_.DrawWrappedCaption(LinkTargetPathHint(), D2D1::Point2F(hint.left, hint.top),
-            hint.right - hint.left, theme.text_secondary);
-        auto submit = control_state(LinkCreate);
-        submit.enabled = form.ready;
-        DrawSettingsButton(vm, {lay.link_action, l10n::Get(I::SettingsCreateLink), {}, fluent::ButtonKind::Primary, submit});
-        if (!form.status.empty()) {
-            const auto& status = lay.link_status;
-            painter_.DrawWrappedCaption(form.status, D2D1::Point2F(status.left, status.top), status.right - status.left,
-                form.error && !IsHighContrast() ? theme.danger : theme.text_secondary);
+        for (int card = 0; card < LinkCardCount; ++card) {
+            const auto& c = lay.link_cards[card];
+            const bool migrate = card == LinkMigrationCard;
+            const auto& form = vm.settings_link_creation[card];
+            painter_.FillRoundedRect(c.bounds, 8 * scale_, vm.dark && !IsHighContrast() ? theme.fill_input : theme.surface_card);
+            painter_.StrokeRoundedRect(c.bounds, 8 * scale_, theme.stroke_card);
+            const auto label = [&](std::wstring_view value, D2D1_RECT_F bounds) {
+                painter_.DrawText(value, bounds, compositor_->TextFormat(), theme.text);
+            };
+            const auto control_state = [&](int index) {
+                fluent::ControlState state{};
+                state.enabled = !form.pending;
+                state.hovered = state.enabled && IsHovered(vm, HitTestResult::SettingsCreateLink, index, card);
+                return state;
+            };
+            if (migrate) painter_.DrawText(LinkActionLabel(card), c.title, compositor_->HeaderFormat(), theme.text);
+            else painter_.DrawText(l10n::Pick(L"仅创建链接", L"Create link only"), c.title, compositor_->HeaderFormat(), theme.text);
+            if (!migrate) {
+                label(l10n::Pick(L"链接类型", L"Link type"), lay.link_type_label);
+                fluent::ButtonSpec type{lay.link_type, LinkCreationTypes()[form.type],
+                    {}, fluent::ButtonKind::Standard, control_state(LinkTypeChoice)};
+                type.drop_down = true;
+                DrawSettingsButton(vm, type);
+            }
+            const wchar_t* labels[] = {
+                migrate ? l10n::Pick(L"源文件或文件夹", L"Source file or folder") : l10n::Pick(L"目标路径", L"Target path"),
+                migrate ? l10n::Pick(L"目标文件夹", L"Destination folder") :
+                    l10n::Pick(L"新链接路径（包含名称）", L"New link path (including name)")};
+            for (int path = 0; path < 2; ++path) {
+                label(labels[path], c.path_label[path]);
+                fluent::TextFieldSpec edit{};
+                edit.bounds = c.path[path];
+                edit.text = form.paths[path];
+                edit.state = control_state(LinkTargetPath + path);
+                edit.state.focused = form.focused_path == path;
+                painter_.DrawTextField(edit);
+                const bool source = migrate && path == 0;
+                DrawSettingsButton(vm, {c.browse[path], source ? LinkBrowseFileTitle() : l10n::Get(I::DupBrowse).c_str(), {},
+                    fluent::ButtonKind::Standard, control_state(LinkBrowseTarget + path)});
+                if (source) DrawSettingsButton(vm, {lay.link_source_folder, LinkBrowseFolderTitle(), {},
+                    fluent::ButtonKind::Standard, control_state(LinkBrowseSourceFolder)});
+            }
+            const auto& hint = c.hint;
+            painter_.DrawWrappedCaption(migrate ? LinkMigrationDescription() : LinkTargetPathHint(), D2D1::Point2F(hint.left, hint.top),
+                hint.right - hint.left, theme.text_secondary);
+            auto submit = control_state(LinkCreate);
+            submit.enabled = form.ready;
+            DrawSettingsButton(vm, {c.action, LinkActionLabel(card), {}, fluent::ButtonKind::Primary, submit});
+            if (!form.status.empty()) {
+                const auto& status = c.status;
+                painter_.DrawWrappedCaption(form.status, D2D1::Point2F(status.left, status.top), status.right - status.left,
+                    form.error && !IsHighContrast() ? theme.danger : theme.text_secondary);
+            }
         }
     } else if (vm.settings_page == 10) {
         auto card = [&](D2D1_RECT_F bounds) {
@@ -809,13 +822,14 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
             painter_.DrawProgressBar(bar);
         }
         caption(vm.dup_empty, lay.dup_empty);
+        const auto groups = vm.DuplicateGroups();
         size_t visible_file = 0;
-        for (size_t g = 0; g < vm.dup_groups.size() && g < lay.dup_group_cards.size(); ++g) {
+        for (size_t g = 0; g < groups.size() && g < lay.dup_group_cards.size(); ++g) {
             const auto& card = lay.dup_group_cards[g];
             if (!VisibleInContent(card, lay.content)) continue;
             draw_card(card);
             MakeBrush(dc, theme.text, brText_);
-            DrawTextRect(dc, compositor_->TextFormat(), brText_.get(), vm.dup_groups[g].title,
+            DrawTextRect(dc, compositor_->TextFormat(), brText_.get(), groups[g].title,
                          card.left + 16.0f * scale_, card.top + 12.0f * scale_,
                          card.right - card.left - 32.0f * scale_, 24.0f * scale_);
             while (visible_file < lay.dup_keep.size() &&
@@ -828,7 +842,7 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
                 const auto& open_rc = lay.dup_open[item];
                 if (!VisibleInContent(open_rc, lay.content) &&
                     !VisibleInContent(keep_rc, lay.content)) continue;
-                const auto& file = vm.dup_groups[g].files[f];
+                const auto& file = groups[g].files[f];
                 fluent::ControlState radio{};
                 radio.checked = file.keep;
                 radio.enabled = !vm.dup_scanning;
@@ -921,7 +935,8 @@ float MainRenderer::SettingsDestinationOffset(const WindowViewModel& vm, int set
     using I=l10n::StringId;
     D2D1_RECT_F target{};
     switch(static_cast<I>(setting_id)) {
-    case I::SettingsCreateLink: target=l.link_card;break;
+    case I::SettingsCreateLink: target=l.link_cards[LinkManualCard].bounds;break;
+    case I::SettingsLinkMigration: target=l.link_cards[LinkMigrationCard].bounds;break;
     case I::SettingsTextRender: target=l.text_render_card;break;
     case I::TerminalPanel:
     case I::SettingsTerminalShell: target=l.terminal_shell_card;break;

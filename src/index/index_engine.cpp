@@ -14,7 +14,7 @@
 #include "index_postings.h"
 #include "index_config.h"
 #include "persistent_index_policy.h"
-#include "../model/search_expression.h"
+#include "../model/filename_match.h"
 #include "index_mft.h"
 #include "index_fallback_metadata.h"
 #include "usn_catch_up.h"
@@ -26,6 +26,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cstring>
@@ -34,6 +35,7 @@
 #include <queue>
 #include <numeric>
 #include <iterator>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -67,6 +69,12 @@ uint32_t FtToUnix(uint64_t ft) {
     if (ft < kUnixFtEpoch) return 0;
     const uint64_t s = (ft - kUnixFtEpoch) / 10000000ull;
     return s > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(s);
+}
+
+Attr FileAttributes(const WIN32_FILE_ATTRIBUTE_DATA& data) {
+    const auto& time = data.ftLastWriteTime;
+    return {FtToUnix((static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime),
+            (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow};
 }
 
 uint64_t UnixToFt(uint32_t u) {
@@ -109,16 +117,18 @@ bool IsAdmin() {
 
 bool EqualsI(std::wstring_view a, std::wstring_view b) {
     if (a.size() != b.size()) return false;
+    const auto* fold = FoldTable();
     for (size_t i = 0; i < a.size(); ++i) {
-        if (FoldChar(a[i]) != FoldChar(b[i])) return false;
+        if (fold[a[i]] != fold[b[i]]) return false;
     }
     return true;
 }
 
 uint32_t NameHash(std::wstring_view name) {
     uint32_t h = 2166136261u;
+    const auto* fold = FoldTable();
     for (wchar_t c : name) {
-        h ^= FoldChar(c);
+        h ^= fold[c];
         h *= 16777619u;
     }
     return h;
@@ -213,9 +223,10 @@ std::vector<VolumeInfo> ConfiguredVolumes(const IndexConfig& config) {
 
 int CompareFolded(std::wstring_view a, std::wstring_view b) {
     const size_t n = (std::min)(a.size(), b.size());
+    const auto* fold = FoldTable();
     for (size_t i = 0; i < n; ++i) {
-        const wchar_t ca = FoldChar(a[i]);
-        const wchar_t cb = FoldChar(b[i]);
+        const wchar_t ca = fold[a[i]];
+        const wchar_t cb = fold[b[i]];
         if (ca < cb) return -1;
         if (ca > cb) return 1;
     }
@@ -229,14 +240,13 @@ ShardPaths AggregateShardPaths() {
 
 int RankSingleCharMatch(const wchar_t* name, uint32_t length, bool is_dir,
                         wchar_t folded_char) {
+    const auto* fold = FoldTable();
     int score = 100;
-    if (length == 1 && FoldChar(name[0]) == folded_char) {
-        score = 400;
-    } else if (length != 0 && FoldChar(name[0]) == folded_char) {
-        score = 300;
+    if (length && fold[name[0]] == folded_char) {
+        score = length == 1 ? 400 : 300;
     } else {
         for (uint32_t i = 1; i < length; ++i) {
-            if (FoldChar(name[i]) != folded_char) continue;
+            if (fold[name[i]] != folded_char) continue;
             const wchar_t previous = name[i - 1];
             if (!(std::iswalnum(previous) || previous > 127)) {
                 score = 200;
@@ -264,9 +274,14 @@ uint32_t PrefixChar(std::wstring_view name) {
     return FoldChar(name[0]);
 }
 
+uint32_t FoldedPairBucket(wchar_t first, wchar_t second) {
+    return (static_cast<uint32_t>(first) * 131u + second) & (kPrefixBuckets - 1u);
+}
+
 uint32_t PairBucket(std::wstring_view name) {
     if (name.size() < 2) return PrefixChar(name);
-    return (static_cast<uint32_t>(FoldChar(name[0])) * 131u + FoldChar(name[1])) & 65535u;
+    const auto* fold = FoldTable();
+    return FoldedPairBucket(fold[name[0]], fold[name[1]]);
 }
 
 bool IsIndexArtifactName(std::wstring_view name) {
@@ -409,8 +424,7 @@ FileFeedPage Engine::ReadFeed(bool changes, const std::wstring& root, uint64_t e
         std::erase_if(page.records, [&](const ChangeRecord& record) {
             if (record.path.size() < 2 || record.path[1] != L':') return false;
             return std::any_of(vols_.begin(), vols_.end(), [&](const VolState& volume) {
-                return towupper(record.path[0]) == towupper(volume.letter) &&
-                    std::find(inactive_volume_roots_.begin(), inactive_volume_roots_.end(), volume.root_idx) != inactive_volume_roots_.end();
+                return towupper(record.path[0]) == towupper(volume.letter) && IsInactiveVolumeRootLocked(volume.root_idx);
             });
         });
         page.done=page.next==feed_sequence_;return page;
@@ -509,8 +523,7 @@ ChangeState Engine::ChangeCoverage(const std::wstring& requested_path) const {
     std::shared_lock lock(mutex_);
     if (path.size() > 1 && path[1] == L':') {
         for (const auto& volume : vols_)
-            if (towupper(volume.letter) == towupper(path[0]) &&
-                std::find(inactive_volume_roots_.begin(), inactive_volume_roots_.end(), volume.root_idx) != inactive_volume_roots_.end())
+            if (towupper(volume.letter) == towupper(path[0]) && IsInactiveVolumeRootLocked(volume.root_idx))
                 return ChangeState::Offline;
     }
     const auto index = ResolvePathLocked(path);
@@ -595,24 +608,19 @@ bool Engine::IsTomb(int32_t i) const {
 }
 
 Node Engine::NodeAt(int32_t i) const {
-    Node n;
-    if (i < 0 || i >= LiveCount()) return n;
+    if (i < 0 || i >= LiveCount()) return {};
     const int32_t base = BaseCount();
-    if (i < base) {
-        if (!map_ || !map_->nodes) return n;
-        n = map_->nodes[static_cast<size_t>(i)];
-    } else {
-        n = live_.nodes[static_cast<size_t>(i - base)];
-    }
-    auto it = patches_.find(i);
-    if (it != patches_.end()) {
-        if (it->second.has_meta) {
-            n.parent = it->second.parent;
-            n.flags = it->second.flags;
+    if (i >= base) return live_.nodes[static_cast<size_t>(i - base)];
+    if (!map_->nodes) return {};
+    Node n = map_->nodes[static_cast<size_t>(i)];
+    if (const auto* patch = FindPatch(i)) {
+        if (patch->has_meta) {
+            n.parent = patch->parent;
+            n.flags = patch->flags;
         }
-        if (it->second.has_name) {
-            n.off = it->second.off;
-            n.len = it->second.len;
+        if (patch->has_name) {
+            n.off = patch->off;
+            n.len = patch->len;
         }
     }
     return n;
@@ -620,32 +628,83 @@ Node Engine::NodeAt(int32_t i) const {
 
 Attr Engine::AttrAt(int32_t i) const {
     if (i < 0 || i >= LiveCount()) return {};
-    auto it = patches_.find(i);
-    if (it != patches_.end() && it->second.has_attr) return it->second.attr;
     const int32_t base = BaseCount();
-    if (i < base) {
-        if (!map_ || !map_->attrs) return {};
-        return map_->attrs[static_cast<size_t>(i)];
+    if (i >= base) return live_.attrs[static_cast<size_t>(i - base)];
+    if (const auto* patch = FindPatch(i); patch && patch->has_attr) return patch->attr;
+    return map_->attrs ? map_->attrs[static_cast<size_t>(i)] : Attr{};
+}
+
+// Only the mapped snapshot is immutable. Replayed additions and later notifications
+// must update the same live record, or a stale patch can mask the next change.
+void Engine::SetAttrLocked(int32_t id, Attr attr) {
+    const int32_t base = BaseCount();
+    if (id >= base) {
+        live_.attrs[static_cast<size_t>(id - base)] = attr;
+        return;
     }
-    return live_.attrs[static_cast<size_t>(i - base)];
+    auto& patch = patches_[id];
+    patch.attr = attr;
+    patch.has_attr = true;
+}
+
+void Engine::SetMetaLocked(int32_t id, int32_t parent, uint8_t flags) {
+    const int32_t base = BaseCount();
+    if (id >= base) {
+        auto& node = live_.nodes[static_cast<size_t>(id - base)];
+        node.parent = parent;
+        node.flags = flags;
+        return;
+    }
+    if (map_->nodes[static_cast<size_t>(id)].parent != parent) base_parent_changed_ = true;
+    auto& patch = patches_[id];
+    patch.parent = parent;
+    patch.flags = flags;
+    patch.has_meta = true;
+}
+
+void Engine::SetNameLocked(int32_t id, std::wstring_view name) {
+    const auto replace = [&](auto& record) {
+        pool_waste_ += record.len;
+        record.off = static_cast<uint32_t>(live_.pool.size());
+        record.len = static_cast<uint16_t>((std::min)(name.size(), size_t{65535}));
+        live_.pool.insert(live_.pool.end(), name.begin(), name.begin() + record.len);
+    };
+    const int32_t base = BaseCount();
+    if (id >= base) {
+        replace(live_.nodes[static_cast<size_t>(id - base)]);
+        return;
+    }
+    auto& patch = patches_[id];
+    replace(patch);
+    patch.has_name = true;
 }
 
 std::wstring_view Engine::NameOf(int32_t i) const {
     if (i < 0 || i >= LiveCount()) return {};
-    auto it = patches_.find(i);
-    if (it != patches_.end() && it->second.has_name) {
-        return PoolView(live_.pool.data(), live_.pool.size(),
-                        it->second.off, it->second.len);
-    }
     const int32_t base = BaseCount();
-    if (i < base) {
-        if (!map_ || !map_->pool || !map_->nodes || !map_->hdr) return {};
-        const Node& n = map_->nodes[static_cast<size_t>(i)];
-        return PoolView(map_->pool, static_cast<size_t>(map_->hdr->pool_chars),
-                        n.off, n.len);
+    if (i >= base) {
+        const Node& n = live_.nodes[static_cast<size_t>(i - base)];
+        return PoolView(live_.pool.data(), live_.pool.size(), n.off, n.len);
     }
-    const Node& n = live_.nodes[static_cast<size_t>(i - base)];
-    return PoolView(live_.pool.data(), live_.pool.size(), n.off, n.len);
+    if (const auto* patch = FindPatch(i); patch && patch->has_name)
+        return PoolView(live_.pool.data(), live_.pool.size(), patch->off, patch->len);
+    if (!map_->pool || !map_->nodes || !map_->hdr) return {};
+    const Node& n = map_->nodes[static_cast<size_t>(i)];
+    return PoolView(map_->pool, static_cast<size_t>(map_->hdr->pool_chars), n.off, n.len);
+}
+
+void Engine::RenameNodeLocked(int32_t id, int32_t old_parent, int32_t parent,
+                              uint8_t flags, std::wstring_view name) {
+    ChildMapRemove(old_parent, NameOf(id), id);
+    SetMetaLocked(id, parent, flags);
+    SetNameLocked(id, name);
+    ChildMapAdd(parent, name, id);
+}
+
+void Engine::MarkDeletedLocked(int32_t id) {
+    ChildMapRemove(NodeAt(id).parent, NameOf(id), id);
+    tombstones_.insert(id);
+    ++deleted_;
 }
 
 void Engine::ChildMapAdd(int32_t parent, std::wstring_view name, int32_t idx) {
@@ -797,10 +856,6 @@ std::wstring Engine::BuildPathLocked(int32_t node) const {
     return out;
 }
 
-bool Engine::IsUnderLocked(int32_t node, int32_t ancestor) const {
-    return InSubtreeLocked(node, ancestor);
-}
-
 int32_t Engine::SubtreeEndLocked(int32_t node) const {
     if (node < 0) return -1;
     const Node n = NodeAt(node);
@@ -822,6 +877,10 @@ bool Engine::InSubtreeLocked(int32_t node, int32_t ancestor) const {
         i = NodeAt(i).parent;
     }
     return false;
+}
+
+bool Engine::IsInactiveVolumeRootLocked(int32_t root) const {
+    return std::ranges::find(inactive_volume_roots_, root) != inactive_volume_roots_.end();
 }
 
 bool Engine::VolumeSpan(const VolState& v, int32_t& lo, int32_t& hi) const {
@@ -856,23 +915,10 @@ void Engine::AddForTest(std::wstring path, std::wstring name, bool is_dir,
     Store& dest = building_ ? build_ : live_;
     const bool live = !building_;
     int32_t idx = EnsureChainLocked(dest, path, is_dir, live);
-    if (idx >= 0 && (size || mtime) && live) {
-        const int32_t base = BaseCount();
-        if (idx >= base) {
-            live_.attrs[static_cast<size_t>(idx - base)].size = size;
-            live_.attrs[static_cast<size_t>(idx - base)].mtime = FtToUnix(mtime);
-        } else {
-            Patch& p = patches_[idx];
-            p.parent = NodeAt(idx).parent;
-            p.flags = NodeAt(idx).flags;
-            p.has_meta = true;
-            p.has_attr = true;
-            p.attr.size = size;
-            p.attr.mtime = FtToUnix(mtime);
-        }
-    } else if (idx >= 0 && (size || mtime) && !live) {
-        dest.attrs[static_cast<size_t>(idx)].size = size;
-        dest.attrs[static_cast<size_t>(idx)].mtime = FtToUnix(mtime);
+    if (idx >= 0 && (size || mtime)) {
+        const Attr attr{FtToUnix(mtime), size};
+        if (live) SetAttrLocked(idx, attr);
+        else dest.attrs[static_cast<size_t>(idx)] = attr;
     }
     indexed_.store(live ? static_cast<size_t>(LiveCount()) : dest.nodes.size());
     InvalidateFilterLocked();
@@ -880,51 +926,18 @@ void Engine::AddForTest(std::wstring path, std::wstring name, bool is_dir,
 
 bool Engine::MatchNodeLocked(int32_t i, const CompiledQuery& q, int32_t prefix_node,
                              bool folders_only, bool use_attrs) const {
-    if (IsTomb(i)) return false;
-    for (int32_t root : inactive_volume_roots_)
-        if (IsUnderLocked(i, root)) return false;
+    if (!tombstones_.empty() && tombstones_.contains(i)) return false;
     const Node n = NodeAt(i);
     if (n.parent < 0) return false;
     if (n.flags & (kFlagHidden | kFlagDeleted)) return false;
     const bool is_dir = (n.flags & kFlagDir) != 0;
     if (folders_only && !is_dir) return false;
-    if (prefix_node >= 0 && !IsUnderLocked(i, prefix_node)) return false;
+    for (int32_t root : inactive_volume_roots_)
+        if (InSubtreeLocked(i, root)) return false;
+    if (prefix_node >= 0 && !InSubtreeLocked(i, prefix_node)) return false;
     if (q.groups.empty()) return true;
-    const std::wstring_view nm = NameOf(i);
-    const Attr a = AttrAt(i);
-
-    auto match_term = [&](const Term& t) -> bool {
-        if (!t.exts.empty()) {
-            bool ok = MatchExt(nm.data(), static_cast<uint32_t>(nm.size()), t);
-            if (t.ext_not) ok = !ok;
-            if (!ok) return false;
-        }
-        if (use_attrs && t.size_how != SizeHow::Any) {
-            bool ok = MatchSize(a.size, t);
-            if (t.size_not && t.size_how != SizeHow::Invalid) ok = !ok;
-            if (!ok) return false;
-        }
-        if (use_attrs && t.date_how != DateHow::Any) {
-            uint64_t mt = UnixToFt(a.mtime);
-            bool ok = mt != 0 && MatchDate(mt, t);
-            if (t.date_not && t.date_how != DateHow::Invalid) ok = !ok;
-            if (!ok) return false;
-        }
-        bool name_ok = true;
-        if (t.name_how != NameHow::Any)
-            name_ok = t.name_in_path ? MatchPath(BuildPathLocked(i), t) :
-                MatchName(nm.data(), static_cast<uint32_t>(nm.size()), t);
-        return MatchNameAndType(name_ok, is_dir, t);
-    };
-
-    for (const auto& group : q.groups) {
-        bool and_ok = true;
-        for (const auto& t : group) {
-            if (!match_term(t)) { and_ok = false; break; }
-        }
-        if (and_ok) return true;
-    }
-    return false;
+    const Attr attr = use_attrs ? AttrAt(i) : Attr{};
+    return MatchFilename(q, {NameOf(i), is_dir, attr.size, UnixToFt(attr.mtime)}, [&] { return BuildPathLocked(i); });
 }
 
 void Engine::UpdateVolumeVisibilityLocked(const std::vector<VolumeInfo>& active, bool only_hide) {
@@ -937,8 +950,7 @@ void Engine::UpdateVolumeVisibilityLocked(const std::vector<VolumeInfo>& active,
     }
     if (only_hide) {
         for (int32_t root : inactive)
-            if (std::find(inactive_volume_roots_.begin(), inactive_volume_roots_.end(), root) ==
-                inactive_volume_roots_.end()) inactive_volume_roots_.push_back(root);
+            if (!IsInactiveVolumeRootLocked(root)) inactive_volume_roots_.push_back(root);
     } else {
         inactive_volume_roots_ = std::move(inactive);
     }
@@ -1014,8 +1026,9 @@ void Engine::CollectMatchesLocked(const CompiledQuery& cq, int32_t prefix_node,
             const std::vector<int32_t>* candidate_ids = &pinyin_chinese_ids_;
             // Every adjacent Latin pair in a successful match must exist in the
             // pronunciation graph. Pick its smallest posting without expanding paths.
+            const auto* fold = FoldTable();
             for (size_t i = 1; i < term.name.size(); ++i) {
-                const wchar_t a = FoldChar(term.name[i - 1]), b = FoldChar(term.name[i]);
+                const wchar_t a = fold[term.name[i - 1]], b = fold[term.name[i]];
                 if (a < L'a' || a > L'z' || b < L'a' || b > L'z') continue;
                 const auto& posting = pinyin_pair_ids_[(a - L'a') * 26 + b - L'a'];
                 if (posting.size() < candidate_ids->size()) candidate_ids = &posting;
@@ -1041,84 +1054,70 @@ void Engine::CollectMatchesLocked(const CompiledQuery& cq, int32_t prefix_node,
         }
         return;
     }
-
+    const int32_t base = BaseCount();
+    const int32_t prefix_end = base_parent_changed_ ? -1 : SubtreeEndLocked(prefix_node);
     std::vector<std::pair<int32_t, int32_t>> spans;
-    auto add_span = [&](int32_t lo, int32_t hi) {
-        lo = (std::max)(lo, 0);
-        hi = (std::min)(hi, n);
-        if (lo < hi) spans.emplace_back(lo, hi);
-    };
-
-    bool scoped = false;
-    if (prefix_node >= 0 && !base_parent_changed_) {
-        const int32_t end = SubtreeEndLocked(prefix_node);
-        if (end > prefix_node) {
-            add_span(prefix_node, (std::min)(end, BaseCount()));
-            if (n > BaseCount()) add_span(BaseCount(), n);
-            scoped = true;
+    if (prefix_end >= 0) {
+        if (prefix_node < base) spans.emplace_back(prefix_node, (std::min)(prefix_end, base));
+    } else {
+        for (const auto& volume : vols_) {
+            if (IsInactiveVolumeRootLocked(volume.root_idx)) continue;
+            int32_t lo, hi;
+            if (!VolumeSpan(volume, lo, hi)) {
+                spans.clear();
+                break;
+            }
+            spans.emplace_back(lo, hi);
         }
     }
-    if (!scoped && map_ && map_->hdr && map_->hdr->ver >= 8 && !vols_.empty()) {
-        std::vector<char> skip(vols_.size(), 0);
-        for (size_t vi = 0; vi < vols_.size(); ++vi) {
-            for (int32_t root : inactive_volume_roots_)
-                if (vols_[vi].root_idx == root) skip[vi] = 1;
-        }
-        bool any = false;
-        for (size_t vi = 0; vi < vols_.size(); ++vi) {
-            if (skip[vi]) continue;
-            int32_t lo = 0, hi = 0;
-            if (!VolumeSpan(vols_[vi], lo, hi)) { any = false; spans.clear(); break; }
-            add_span(lo, hi);
-            any = true;
-        }
-        if (any) {
-            if (n > BaseCount()) add_span(BaseCount(), n);
-            scoped = true;
-        }
-    }
-    if (!scoped) add_span(0, n);
+    if (prefix_end < 0 && spans.empty()) spans.emplace_back(0, n);
+    else if (n > base) spans.emplace_back(base, n);
 
-    auto consider = [&](int32_t i) {
-        if ((i & 0x3ff) == 0 && latest && latest->load() != expected) return false;
-        if (MatchQueryNodeLocked(i, cq, prefix_node, folders_only, use_attrs))
-            ids.Add(i);
-        return true;
-    };
-
-    unsigned hw = std::thread::hardware_concurrency();
-    unsigned T = hw < 2 ? 1u : (std::min)(hw, 8u);
-    if (n < 250000) T = 1;
-    if (T == 1 || spans.size() != 1) {
-        for (auto [lo, hi] : spans) {
-            for (int32_t i = lo; i < hi; ++i)
-                if (!consider(i)) return;
+    // A small subtree in a large index should not start a full set of workers.
+    constexpr unsigned kMaxWorkers = 8;
+    constexpr unsigned kRowsPerWorker = 250000 / kMaxWorkers;
+    const auto rows = spans.size() == 1 ? static_cast<unsigned>(spans[0].second - spans[0].first) : 0u;
+    const unsigned workers = ids.dense && rows >= 2 * kRowsPerWorker
+        ? (std::min)({std::thread::hardware_concurrency(), kMaxWorkers, rows / kRowsPerWorker}) : 1u;
+    if (workers <= 1) {
+        for (const auto& [lo, hi] : spans) {
+            for (int32_t i = lo; i < hi; ++i) {
+                if ((i & 0x3ff) == 0 && latest && latest->load() != expected) return;
+                if (MatchQueryNodeLocked(i, cq, prefix_node, folders_only, use_attrs)) ids.Add(i);
+            }
         }
         return;
     }
-    const int32_t lo = spans[0].first, hi = spans[0].second;
-    const int32_t span_n = hi - lo;
-    std::vector<MatchSet> parts(T);
-    std::vector<std::thread> threads;
-    threads.reserve(T);
-    for (unsigned t = 0; t < T; ++t) {
-        threads.emplace_back([&, t] {
-            const int32_t a = lo + static_cast<int32_t>(static_cast<uint64_t>(span_n) * t / T);
-            const int32_t b = lo + static_cast<int32_t>(static_cast<uint64_t>(span_n) * (t + 1) / T);
-            parts[t].Begin(n);
-            for (int32_t i = a; i < b; ++i) {
-                if ((i & 0x3ff) == 0 && latest && latest->load() != expected)
-                    return;
-                if (MatchQueryNodeLocked(i, cq, prefix_node, folders_only, use_attrs))
-                    parts[t].Add(i);
+    // Partition by whole words so each thread writes only its part of the
+    // final bitmap, including when the search scope starts inside a word.
+    const size_t lo = spans[0].first, hi = spans[0].second;
+    const size_t first_word = lo / 64;
+    const size_t words = (hi + 63) / 64 - first_word;
+    std::array<size_t, kMaxWorkers> counts{};
+    const auto scan = [&](unsigned t) {
+        const size_t begin = first_word + words * t / workers;
+        const size_t end = first_word + words * (t + 1) / workers;
+        size_t count = 0;
+        for (size_t w = begin; w < end; ++w) {
+            if ((w & 15) == 0 && latest && latest->load() != expected) return;
+            uint64_t mask = 0;
+            const size_t last = (std::min)(hi, (w + 1) * 64);
+            for (size_t i = (std::max)(lo, w * 64); i < last; ++i) {
+                if (MatchQueryNodeLocked(static_cast<int32_t>(i), cq, prefix_node, folders_only, use_attrs))
+                    mask |= 1ull << (i & 63);
             }
-        });
+            ids.bits[w] = mask;
+            count += std::popcount(mask);
+        }
+        counts[t] = count;
+    };
+    {
+        std::array<std::jthread, kMaxWorkers - 1> threads;
+        for (unsigned t = 1; t < workers; ++t) threads[t - 1] = std::jthread(scan, t);
+        scan(0);
     }
-    for (auto& th : threads) th.join();
     if (latest && latest->load() != expected) return;
-    for (auto& part : parts) {
-        part.ForEach([&](int32_t i) { ids.Add(i); });
-    }
+    ids.total = std::accumulate(counts.begin(), counts.end(), size_t{0});
 }
 
 void Engine::NarrowMatchesLocked(const CompiledQuery& cq, int32_t prefix_node,
@@ -1139,147 +1138,76 @@ bool Engine::SearchResultLessLocked(int32_t a, int32_t b, ResultSort sort, bool 
     if (sort == ResultSort::Index) return desc ? a > b : a < b;
     const auto aa = sort == ResultSort::Name ? Attr{} : QueryAttrAtLocked(a);
     const auto ab = sort == ResultSort::Name ? Attr{} : QueryAttrAtLocked(b);
-    int comparison = CompareSearchOrder(QueryNameOfLocked(a), sort != ResultSort::Name && (QueryNodeAtLocked(a).flags & kFlagDir) != 0,
-        aa.size, aa.mtime, QueryNameOfLocked(b), sort != ResultSort::Name && (QueryNodeAtLocked(b).flags & kFlagDir) != 0,
-        ab.size, ab.mtime, sort, desc);
-    if (!comparison) comparison = desc ? (a < b ? 1 : a > b ? -1 : 0) : (a < b ? -1 : a > b ? 1 : 0);
-    return comparison < 0;
-}
-
-void Engine::SortIdsLocked(std::vector<int32_t>& ids, ResultSort sort, bool desc) const {
-    if (ids.size() <= 1 || sort == ResultSort::Index) {
-        if (desc && sort == ResultSort::Index) std::reverse(ids.begin(), ids.end());
-        return;
-    }
-#if defined(PULSE_INDEX_LEGACY_QUERY_SHARDS)
-    if (query_shards_ready_ && live_.nodes.empty() && patches_.empty() &&
-        tombstones_.empty()) {
-        std::vector<uint8_t> selected(static_cast<size_t>(BaseCount()), 0);
-        for (int32_t id : ids)
-            if (id >= 0 && id < BaseCount()) selected[static_cast<size_t>(id)] = 1;
-        auto less = [&](int32_t a, int32_t b) { return SearchResultLessLocked(a, b, sort, desc); };
-        std::vector<int32_t> sorted;
-        for (const auto& shard : query_shards_) {
-            const int32_t* order = sort == ResultSort::Name ? shard.mapped->name_order :
-                sort == ResultSort::Size ? shard.mapped->size_order : shard.mapped->mtime_order;
-            if (!order) { sorted.clear(); break; }
-            std::vector<int32_t> stream;
-            stream.reserve(static_cast<size_t>(shard.last - shard.first));
-            auto append = [&](size_t first, size_t last, bool reverse) {
-                if (!reverse) {
-                    for (size_t i = first; i < last; ++i) {
-                        const int32_t id = shard.first + order[i];
-                        if (selected[static_cast<size_t>(id)]) stream.push_back(id);
-                    }
-                } else {
-                    for (size_t i = last; i > first; --i) {
-                        const int32_t id = shard.first + order[i - 1];
-                        if (selected[static_cast<size_t>(id)]) stream.push_back(id);
-                    }
-                }
-            };
-            const size_t count = static_cast<size_t>(shard.last - shard.first);
-            if (!desc || sort == ResultSort::Name) {
-                append(0, count, desc);
-            } else {
-                size_t split = 0;
-                while (split < count &&
-                       (shard.mapped->nodes[static_cast<size_t>(order[split])].flags & kFlagDir))
-                    ++split;
-                append(0, split, true);
-                append(split, count, true);
-            }
-            if (sorted.empty()) {
-                sorted = std::move(stream);
-            } else {
-                std::vector<int32_t> merged;
-                merged.reserve(sorted.size() + stream.size());
-                std::merge(sorted.begin(), sorted.end(), stream.begin(), stream.end(),
-                           std::back_inserter(merged), less);
-                sorted.swap(merged);
-            }
-        }
-        if (sorted.size() == ids.size()) {
-            ids.swap(sorted);
-            return;
-        }
-    }
-#endif
-    if (map_) {
-        const int32_t* order = sort == ResultSort::Name ? map_->name_order :
-                               sort == ResultSort::Size ? map_->size_order : map_->mtime_order;
-        if (order) {
-            std::vector<uint8_t> selected(map_->n, 0);
-            for (int32_t id : ids)
-                if (id >= 0 && id < static_cast<int32_t>(map_->n)) selected[static_cast<size_t>(id)] = 1;
-            const int32_t base = BaseCount();
-            std::vector<int32_t> delta;
-            delta.reserve(patches_.size() + live_.nodes.size());
-            for (int32_t id : ids) {
-                if (id >= base || patches_.find(id) != patches_.end())
-                    delta.push_back(id);
-            }
-            auto less = [&](int32_t a, int32_t b) { return SearchResultLessLocked(a, b, sort, desc); };
-            std::sort(delta.begin(), delta.end(), less);
-            std::vector<int32_t> base_sorted;
-            base_sorted.reserve(ids.size() - delta.size());
-            auto emit = [&](size_t first, size_t last, bool reverse) {
-                if (!reverse) {
-                    for (size_t i = first; i < last; ++i)
-                        if (selected[static_cast<size_t>(order[i])] &&
-                            patches_.find(order[i]) == patches_.end())
-                            base_sorted.push_back(order[i]);
-                } else {
-                    for (size_t i = last; i > first; --i)
-                        if (selected[static_cast<size_t>(order[i - 1])] &&
-                            patches_.find(order[i - 1]) == patches_.end())
-                            base_sorted.push_back(order[i - 1]);
-                }
-            };
-            if (!desc || sort == ResultSort::Name) {
-                emit(0, map_->n, desc);
-            } else {
-                size_t split = 0;
-                while (split < map_->n &&
-                       (map_->nodes[static_cast<size_t>(order[split])].flags & kFlagDir)) ++split;
-                emit(0, split, true);
-                emit(split, map_->n, true);
-            }
-            std::vector<int32_t> sorted;
-            sorted.reserve(base_sorted.size() + delta.size());
-            std::merge(base_sorted.begin(), base_sorted.end(), delta.begin(), delta.end(),
-                       std::back_inserter(sorted), less);
-            ids.swap(sorted);
-            return;
-        }
-    }
-    std::sort(ids.begin(), ids.end(), [&](int32_t a, int32_t b) {
-        return SearchResultLessLocked(a, b, sort, desc);
-    });
+    const int comparison = CompareSearchOrder(
+        sort != ResultSort::Name && (QueryNodeAtLocked(a).flags & kFlagDir) != 0, aa.size, aa.mtime,
+        sort != ResultSort::Name && (QueryNodeAtLocked(b).flags & kFlagDir) != 0, ab.size, ab.mtime,
+        sort, desc, [&] { return CompareSearchNames(QueryNameOfLocked(a), QueryNameOfLocked(b)); });
+    return comparison ? comparison < 0 : (desc ? a > b : a < b);
 }
 
 void Engine::PartialSortPage(std::vector<int32_t>& ids, size_t offset, size_t limit,
                              ResultSort sort, bool desc) const {
     if (ids.size() <= 1 || limit == 0) return;
-    // Immutable order arrays already contain the complete comparator order.
-    // Walking that order is faster and bounded in memory than nth_element's
-    // repeated logical-name comparisons for million-item result sets.
-    if (map_ && sort != ResultSort::Index &&
-        ((sort == ResultSort::Name && map_->name_order) ||
-         (sort == ResultSort::Size && map_->size_order) ||
-         (sort == ResultSort::Mtime && map_->mtime_order))) {
-        SortIdsLocked(ids, sort, desc);
-        return;
+    const auto less = [&](int32_t a, int32_t b) { return SearchResultLessLocked(a, b, sort, desc); };
+    const auto order_for = [sort](const MappedFile& file) -> const int32_t* {
+        switch (sort) {
+        case ResultSort::Name: return file.name_order;
+        case ResultSort::Size: return file.size_order;
+        case ResultSort::Mtime: return file.mtime_order;
+        default: return nullptr;
+        }
+    };
+    if (map_ && order_for(*map_)) {
+        // Older snapshots can supply a sorted stream. Only new and patched rows need sorting.
+        std::vector<uint8_t> selected(map_->n);
+        std::vector<int32_t> sorted;
+        sorted.reserve(ids.size());
+        for (int32_t id : ids) {
+            if (id >= BaseCount() || FindPatch(id)) sorted.push_back(id);
+            else selected[static_cast<size_t>(id)] = 1;
+        }
+        std::sort(sorted.begin(), sorted.end(), less);
+
+        const auto merge_order = [&](const MappedFile& file, int32_t base) {
+            const auto* order = order_for(file);
+            const auto middle = static_cast<std::ptrdiff_t>(sorted.size());
+            const auto append = [&](size_t first, size_t last) {
+                while (first < last) {
+                    const int32_t id = base + order[desc ? --last : first++];
+                    auto& include = selected[static_cast<size_t>(id)];
+                    if (!include) continue;
+                    sorted.push_back(id);
+                    include = 0;
+                }
+            };
+            // Size and time keep directories first even in descending order.
+            size_t split = 0;
+            if (desc && sort != ResultSort::Name) {
+                while (split < file.n && (file.nodes[order[split]].flags & kFlagDir)) ++split;
+                append(0, split);
+            }
+            append(split, file.n);
+            if (middle) std::inplace_merge(sorted.begin(), sorted.begin() + middle, sorted.end(), less);
+        };
+#if defined(PULSE_INDEX_LEGACY_QUERY_SHARDS)
+        if (query_shards_ready_ && live_.nodes.empty() && patches_.empty() && tombstones_.empty() &&
+            std::all_of(query_shards_.begin(), query_shards_.end(),
+                        [&](const auto& shard) { return order_for(*shard.mapped); })) {
+            for (const auto& shard : query_shards_) merge_order(*shard.mapped, shard.first);
+        } else
+#endif
+        {
+            merge_order(*map_, 0);
+        }
+        // A repeated or missing entry in a legacy order must not shorten the requested page.
+        if (sorted.size() == ids.size()) {
+            ids.swap(sorted);
+            return;
+        }
     }
-    const size_t keep = (std::min)(ids.size(), offset + limit);
-    if (keep >= ids.size()) {
-        SortIdsLocked(ids, sort, desc);
-        return;
-    }
-    auto less = [&](int32_t a, int32_t b) { return SearchResultLessLocked(a, b, sort, desc); };
-    std::nth_element(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(keep), ids.end(), less);
-    ids.resize(keep);
-    SortIdsLocked(ids, sort, desc);
+    const auto first = ids.begin() + static_cast<std::ptrdiff_t>(offset);
+    const auto last = first + static_cast<std::ptrdiff_t>(limit);
+    SortSearchPage(ids.begin(), first, last, ids.end(), less);
 }
 
 SearchResult Engine::Search(const Query& q, const std::atomic<uint32_t>* latest,
@@ -1306,55 +1234,52 @@ SearchResult Engine::Search(const Query& q, const std::atomic<uint32_t>* latest,
     std::unique_lock<std::mutex> query_guard(query_mu_);
     if (diagnostics) diagnostics->query_wait_us = now_us() - began;
     if (latest && latest->load() != expected) return out;
-    CompiledQuery cq = ParseQuery(q.needle);
+    auto parsed = ParseQuery(q.needle);
     const auto index_wait_began = now_us();
     std::shared_lock<std::shared_mutex> lock(mutex_);
     if (diagnostics) diagnostics->index_wait_us = now_us() - index_wait_began;
     const auto match_began = now_us();
     int32_t prefix_node = -1;
-    const std::wstring& prefix = !q.path_prefix.empty() ? q.path_prefix : cq.path_prefix;
+    const std::wstring& prefix = !q.path_prefix.empty() ? q.path_prefix : parsed.path_prefix;
     if (!prefix.empty()) {
         prefix_node = ResolvePathLocked(prefix);
         if (prefix_node < 0) return out;
     }
-    bool use_attrs = false;
-    if (QueryUsesAttrs(cq)) {
-        use_attrs = true;
-    }
-    const size_t cap = q.limit;
-
-    const bool same_scope = cache_path_prefix_ == prefix &&
-        cache_folders_only_ == q.folders_only;
-    const bool can_reuse_cache = cache_set_ && cache_epoch_ == filter_epoch_ && same_scope &&
-        cache_set_->universe == LiveCount();
-    const bool exact_cached_page = can_reuse_cache && cache_raw_ == q.needle;
+    const bool same_scope = cache_ && cache_->epoch == filter_epoch_ && cache_->matches.universe == LiveCount() &&
+        cache_->path_prefix == prefix && cache_->folders_only == q.folders_only;
+    // Identical text such as dm:today can resolve to a new range after midnight.
+    const bool exact_cached_page = same_scope && cache_->needle == q.needle && cache_->query.groups == parsed.groups;
     if (!exact_cached_page) {
-        auto collected = std::make_shared<MatchSet>();
-        if (can_reuse_cache && QueryCanNarrow(cache_raw_, q.needle)) {
-            NarrowMatchesLocked(cq, prefix_node, q.folders_only, use_attrs, *cache_set_, *collected,
+        auto next = std::make_shared<SearchCache>();
+        const bool use_attrs = QueryUsesAttrs(parsed);
+        if (same_scope && q.needle.starts_with(cache_->needle) && QueryCanNarrow(cache_->query, parsed)) {
+            NarrowMatchesLocked(parsed, prefix_node, q.folders_only, use_attrs, cache_->matches, next->matches,
                                 latest, expected);
         } else {
-            CollectMatchesLocked(cq, prefix_node, q.folders_only, use_attrs, *collected, latest, expected);
+            CollectMatchesLocked(parsed, prefix_node, q.folders_only, use_attrs, next->matches, latest, expected);
         }
         if (latest && latest->load() != expected) return out;
-        cache_raw_ = q.needle;
-        cache_path_prefix_ = prefix;
-        cache_folders_only_ = q.folders_only;
-        cache_set_ = std::move(collected);
-        cache_epoch_ = filter_epoch_;
+        next->epoch = filter_epoch_;
+        next->needle = q.needle;
+        next->path_prefix = prefix;
+        next->folders_only = q.folders_only;
+        next->query = std::move(parsed);
+        cache_ = std::move(next);
     }
-    const auto raw_matches = cache_set_;
+    const auto snapshot = cache_;
     query_guard.unlock();
+    const auto& cq = snapshot->query;
+    const auto& raw_matches = snapshot->matches;
     if (latest && latest->load() != expected) return out;
     if (diagnostics) {
         diagnostics->match_us = now_us() - match_began;
-        diagnostics->raw_candidates = raw_matches->total;
+        diagnostics->raw_candidates = raw_matches.total;
         diagnostics->cache_hit = exact_cached_page;
     }
     MatchSet visible;
     if (authorize) {
         visible.Begin(LiveCount());
-        raw_matches->ForEachWhile([&](int32_t id) {
+        raw_matches.ForEachWhile([&](int32_t id) {
             if (latest && latest->load() != expected) return false;
             if (should_stop && should_stop()) { out.incomplete = true; return false; }
             const auto path_began = now_us();
@@ -1374,15 +1299,15 @@ SearchResult Engine::Search(const Query& q, const std::atomic<uint32_t>* latest,
         });
     }
     if (latest && latest->load() != expected) return out;
-    const auto& matches = authorize ? visible : *raw_matches;
+    const auto& matches = authorize ? visible : raw_matches;
     out.total = matches.total;
-    if (cap == 0 || matches.total == 0) return out;
+    if (q.limit == 0 || q.offset >= matches.total) return out;
 
     const auto page_began = now_us();
-    const size_t start = (std::min)(q.offset, matches.total);
-    const size_t want = cap;
-    std::vector<int32_t> chosen;
-    chosen.reserve((std::min)(want, matches.total));
+    const size_t start = q.offset;
+    const size_t want = (std::min)(q.limit, matches.total - start);
+    std::vector<int32_t> ids;
+    std::span<const int32_t> page;
     if (q.rank) {
         struct Ranked {
             int32_t id = -1;
@@ -1392,16 +1317,18 @@ SearchResult Engine::Search(const Query& q, const std::atomic<uint32_t>* latest,
             if (a.score != b.score) return a.score > b.score;
             return a.id < b.id;
         };
-        std::priority_queue<Ranked, std::vector<Ranked>, decltype(better)> top(better);
         const size_t heap_n = start + want;
+        std::vector<Ranked> storage;
+        storage.reserve(heap_n);
+        std::priority_queue<Ranked, std::vector<Ranked>, decltype(better)> top(better, std::move(storage));
         const bool rank_single_char = QueryIsSimpleName(cq) &&
             cq.groups[0][0].name_how == NameHow::Substring &&
             cq.groups[0][0].name.size() == 1;
         const wchar_t rank_char = rank_single_char ? cq.groups[0][0].name[0] : 0;
         const bool rank_from_base = map_ && live_.nodes.empty() && patches_.empty() &&
             tombstones_.empty();
-        matches.ForEach([&](int32_t id) {
-            if (latest && latest->load() != expected) return;
+        matches.ForEachWhile([&](int32_t id) {
+            if (latest && latest->load() != expected) return false;
             Node n{};
             std::wstring_view nm;
             if (rank_from_base && id >= 0 && id < BaseCount()) {
@@ -1423,43 +1350,50 @@ SearchResult Engine::Search(const Query& q, const std::atomic<uint32_t>* latest,
                 top.pop();
                 top.push(candidate);
             }
+            return true;
         });
         if (latest && latest->load() != expected) return SearchResult{};
-        std::vector<Ranked> ranked;
-        ranked.reserve(top.size());
-        while (!top.empty()) {
-            ranked.push_back(top.top());
+        // The worst retained hit is the last row of the requested page.
+        ids.resize(want);
+        for (size_t i = want; i > 0; --i) {
+            ids[i - 1] = top.top().id;
             top.pop();
         }
-        std::sort(ranked.begin(), ranked.end(), better);
-        for (size_t k = start; k < ranked.size() && chosen.size() < want; ++k)
-            chosen.push_back(ranked[k].id);
+        page = ids;
+    } else if (q.sort == ResultSort::Index) {
+        const size_t skip = q.sort_desc ? matches.total - start - want : start;
+        if (!matches.dense && !q.sort_desc) {
+            page = std::span(matches.ids).subspan(skip, want);
+        } else {
+            ids.reserve(want);
+            matches.ForEachWhile([&](int32_t id) {
+                ids.push_back(id);
+                return ids.size() < want;
+            }, skip);
+            if (q.sort_desc) std::reverse(ids.begin(), ids.end());
+            page = ids;
+        }
     } else {
-        std::vector<int32_t> ids;
         if (!matches.dense) {
             ids = matches.ids;
         } else {
             ids.reserve(matches.total);
-            matches.ForEach([&](int32_t id) { ids.push_back(id); });
+            matches.ForEachWhile([&](int32_t id) { ids.push_back(id); return true; });
         }
-        if (q.sort != ResultSort::Index)
-            PartialSortPage(ids, start, want, q.sort, q.sort_desc);
-        else if (q.sort_desc)
-            std::reverse(ids.begin(), ids.end());
-        const size_t end = (std::min)(ids.size(), start + want);
-        for (size_t k = start; k < end; ++k) chosen.push_back(ids[k]);
+        PartialSortPage(ids, start, want, q.sort, q.sort_desc);
+        page = std::span(ids).subspan(start, want);
     }
 
     if (diagnostics) diagnostics->page_us = now_us() - page_began;
     const auto emit_began = now_us();
-    out.hits.reserve(chosen.size());
-    for (size_t k = 0; k < chosen.size(); ++k) {
+    out.hits.reserve(page.size());
+    for (const int32_t id : page) {
         if (latest && latest->load() != expected) return SearchResult{};
-        const Node n = QueryNodeAtLocked(chosen[k]);
-        const Attr a = QueryAttrAtLocked(chosen[k]);
+        const Node n = QueryNodeAtLocked(id);
+        const Attr a = QueryAttrAtLocked(id);
         Hit h;
-        h.path = BuildQueryPathLocked(chosen[k]);
-        h.name.assign(QueryNameOfLocked(chosen[k]));
+        h.path = BuildQueryPathLocked(id);
+        h.name.assign(QueryNameOfLocked(id));
         h.is_dir = (n.flags & kFlagDir) != 0;
         h.size = a.size;
         h.mtime = UnixToFt(a.mtime);
@@ -1496,37 +1430,34 @@ bool Engine::WriteIndexFile(const std::wstring& path, const Store& s,
         return { s.pool.data() + node.off, node.len };
     };
     auto build_prefix = [&](bool pair) {
-        std::vector<uint32_t> counts(kPrefixBuckets, 0);
-        std::vector<uint32_t> local;
-        auto visit = [&](std::wstring_view name, auto&& fn) {
-            if (!pair) {
-                local.clear();
-                local.reserve(name.size());
-                for (wchar_t c : name)
-                    local.push_back(static_cast<uint16_t>(FoldChar(c)));
-                std::sort(local.begin(), local.end());
-                local.erase(std::unique(local.begin(), local.end()), local.end());
-                for (uint32_t bucket : local) fn(bucket);
-                return;
+        const auto* fold = FoldTable();
+        // A name contributes once per bucket, including when distinct pairs collide.
+        std::vector<int32_t> seen(kPrefixBuckets, -1);
+        auto visit = [&](int32_t id, auto&& emit) {
+            const auto name = name_of(id);
+            auto add = [&](uint32_t bucket) {
+                if (seen[bucket] == id) return;
+                seen[bucket] = id;
+                emit(bucket);
+            };
+            if (pair) {
+                for (size_t k = 1; k < name.size(); ++k)
+                    add(FoldedPairBucket(fold[name[k - 1]], fold[name[k]]));
+            } else {
+                for (wchar_t c : name) add(fold[c]);
             }
-            local.clear();
-            local.reserve(name.size());
-            for (size_t k = 0; k + 1 < name.size(); ++k)
-                local.push_back(PairBucket(name.substr(k, 2)));
-            std::sort(local.begin(), local.end());
-            local.erase(std::unique(local.begin(), local.end()), local.end());
-            for (uint32_t bucket : local) fn(bucket);
         };
-        for (int32_t i = 0; i < static_cast<int32_t>(s.nodes.size()); ++i)
-            visit(name_of(i), [&](uint32_t bucket) { ++counts[bucket]; });
-
+        const auto count = static_cast<int32_t>(s.nodes.size());
         std::vector<uint32_t> start(kPrefixBuckets + 1, 0);
-        for (uint32_t i = 0; i < kPrefixBuckets; ++i)
-            start[i + 1] = start[i] + counts[i];
-        std::vector<uint32_t> cursor(start.begin(), start.end() - 1);
-        std::vector<int32_t> ids(start.back(), -1);
-        for (int32_t i = 0; i < static_cast<int32_t>(s.nodes.size()); ++i)
-            visit(name_of(i), [&](uint32_t bucket) { ids[cursor[bucket]++] = i; });
+        for (int32_t i = 0; i < count; ++i)
+            visit(i, [&](uint32_t bucket) { ++start[bucket]; });
+        // Fill from each exclusive end backwards. This leaves ascending IDs and
+        // turns the ends into starts without a separate write cursor array.
+        std::partial_sum(start.begin(), start.end(), start.begin());
+        std::vector<int32_t> ids(start.back());
+        std::fill(seen.begin(), seen.end(), -1);
+        for (int32_t i = count - 1; i >= 0; --i)
+            visit(i, [&](uint32_t bucket) { ids[--start[bucket]] = i; });
         return std::make_pair(std::move(start), std::move(ids));
     };
     postings::Encoded prefix1, prefix2;
@@ -2360,9 +2291,7 @@ void Engine::ReplayDeltasLocked() {
         }
         if (op == DeltaOp::Tomb) {
             if (IsTomb(idx)) return;
-            ChildMapRemove(NodeAt(idx).parent, NameOf(idx), idx);
-            tombstones_.insert(idx);
-            ++deleted_;
+            MarkDeletedLocked(idx);
             return;
         }
         if (op == DeltaOp::Add) {
@@ -2374,27 +2303,12 @@ void Engine::ReplayDeltasLocked() {
             return;
         }
         if (op == DeltaOp::Patch) {
-            Patch& p = patches_[idx];
             if (which & static_cast<uint8_t>(PatchBits::Meta)) {
-                if (idx < BaseCount() && NodeAt(idx).parent != parent) base_parent_changed_ = true;
                 if (tombstones_.erase(idx)) --deleted_;
-                p.parent = parent;
-                p.flags = flags;
-                p.has_meta = true;
+                SetMetaLocked(idx, parent, flags);
             }
-            if (which & static_cast<uint8_t>(PatchBits::Attr)) {
-                p.attr.mtime = mtime;
-                p.attr.size = size;
-                p.has_attr = true;
-                // Attribute-only records preserve the existing parent and flags.
-            }
-            if (which & static_cast<uint8_t>(PatchBits::Name)) {
-                if (p.has_name) pool_waste_ += p.len;
-                p.off = static_cast<uint32_t>(live_.pool.size());
-                p.len = static_cast<uint16_t>(name.size());
-                live_.pool.insert(live_.pool.end(), name.begin(), name.end());
-                p.has_name = true;
-            }
+            if (which & static_cast<uint8_t>(PatchBits::Attr)) SetAttrLocked(idx, {mtime, size});
+            if (which & static_cast<uint8_t>(PatchBits::Name)) SetNameLocked(idx, name);
         }
     };
     // Merge per-volume streams at Add boundaries. All non-Add operations retain
@@ -2670,8 +2584,9 @@ Engine::UsnApply Engine::ApplyUsnLocked(VolState& v, const USN_RECORD_V2* rec) {
         rec->FileNameLength / sizeof(WCHAR));
     if (name.empty()) return UsnApply::None;
     const DWORD reason = rec->Reason;
-    const bool structural_reason = (reason & (USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE |
-                                              USN_REASON_RENAME_NEW_NAME)) != 0;
+    const bool renamed = (reason & USN_REASON_RENAME_NEW_NAME) != 0;
+    const bool created = (reason & USN_REASON_FILE_CREATE) != 0;
+    const bool removed = (reason & USN_REASON_FILE_DELETE) != 0;
     const bool attr_reason = (reason & (USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION |
                                         USN_REASON_DATA_OVERWRITE | USN_REASON_BASIC_INFO_CHANGE)) != 0;
     const bool security_reason = (reason & USN_REASON_SECURITY_CHANGE) != 0;
@@ -2681,7 +2596,7 @@ Engine::UsnApply Engine::ApplyUsnLocked(VolState& v, const USN_RECORD_V2* rec) {
         // when the filename/attributes did not change.
         ++filter_epoch_; // Permission changes do not invalidate unfiltered size aggregates.
     }
-    if (!structural_reason && !attr_reason) return effect;
+    if (!created && !removed && !renamed && !attr_reason) return effect;
 
     const uint64_t frn = rec->FileReferenceNumber;
     const bool is_dir = (rec->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -2703,8 +2618,10 @@ Engine::UsnApply Engine::ApplyUsnLocked(VolState& v, const USN_RECORD_V2* rec) {
     const std::wstring previous_path = had_tracking_path ? tracked_path->second :
         (idx >= 0 ? BuildPathLocked(idx) : std::wstring());
     const bool previous_visible = idx >= 0 && !(NodeAt(idx).flags & kFlagHidden) && !IsExcludedPath(previous_path);
+    const int32_t indexed_parent = created || renamed ? FindByFrnLocked(v, rec->ParentFileReferenceNumber) : -1;
+    const bool missing_parent = renamed && indexed_parent < 0;
     std::wstring resolved_parent;
-    if ((reason & USN_REASON_RENAME_NEW_NAME) && FindByFrnLocked(v, rec->ParentFileReferenceNumber) < 0) {
+    if (missing_parent) {
         // Resolve excluded parents by FRN; never infer recycle status from $R names.
         HANDLE volume = OpenVolume(v.letter);
         if (volume != INVALID_HANDLE_VALUE) {
@@ -2722,8 +2639,7 @@ Engine::UsnApply Engine::ApplyUsnLocked(VolState& v, const USN_RECORD_V2* rec) {
         }
     }
     auto track = [&](ChangeKind kind, int32_t target) {
-        if (kind == ChangeKind::Renamed && resolved_parent.empty() &&
-            FindByFrnLocked(v, rec->ParentFileReferenceNumber) < 0) {
+        if (kind == ChangeKind::Renamed && missing_parent && resolved_parent.empty()) {
             GapFeed(); return;
         }
         ChangeRecord event;
@@ -2755,38 +2671,21 @@ Engine::UsnApply Engine::ApplyUsnLocked(VolState& v, const USN_RECORD_V2* rec) {
         std::wstring path = BuildPathLocked(i);
         WIN32_FILE_ATTRIBUTE_DATA fad{};
         if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return;
-        Attr a;
-        a.size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-        a.mtime = FtToUnix((static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                           fad.ftLastWriteTime.dwLowDateTime);
+        const Attr a = FileAttributes(fad);
         const Attr previous = AttrAt(i);
         if (a.size == previous.size && a.mtime == previous.mtime &&
             !(reason & (USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION | USN_REASON_DATA_OVERWRITE))) return;
-        const int32_t base = BaseCount();
-        if (i >= base) live_.attrs[static_cast<size_t>(i - base)] = a;
-        else {
-            Patch& p = patches_[i];
-            if (!p.has_meta) {
-                Node n = NodeAt(i);
-                p.parent = n.parent;
-                p.flags = n.flags;
-                p.has_meta = true;
-            }
-            p.has_attr = true;
-            p.attr = a;
-        }
+        SetAttrLocked(i, a);
         if (delta) delta->QueuePatch(i, static_cast<uint8_t>(PatchBits::Attr), 0, 0, a.mtime, a.size, {});
         InvalidateFilterLocked();
         if (effect == UsnApply::None) effect = UsnApply::Attr;
     };
 
-    if (reason & USN_REASON_FILE_DELETE) {
+    if (removed) {
         if (idx >= 0 && idx < LiveCount() && !IsTomb(idx)) {
             track(ChangeKind::Deleted, idx);
             v.tracking_paths.erase(frn);
-            ChildMapRemove(NodeAt(idx).parent, NameOf(idx), idx);
-            tombstones_.insert(idx);
-            ++deleted_;
+            MarkDeletedLocked(idx);
             InvalidateFilterLocked();
             if (delta) delta->QueueTomb(idx);
             return UsnApply::Structure;
@@ -2794,15 +2693,16 @@ Engine::UsnApply Engine::ApplyUsnLocked(VolState& v, const USN_RECORD_V2* rec) {
         return effect;
     }
     if (idx >= 0 && idx < LiveCount() && attr_reason) refresh(idx);
-    if (!structural_reason) { if (effect != UsnApply::None) track(ChangeKind::Modified, idx); return effect; }
+    if (!created && !renamed) {
+        if (effect != UsnApply::None) track(ChangeKind::Modified, idx);
+        return effect;
+    }
 
-    int32_t parent = FindByFrnLocked(v, rec->ParentFileReferenceNumber);
-    if (parent < 0) parent = v.root_idx;
+    const int32_t parent = indexed_parent < 0 ? v.root_idx : indexed_parent;
 
     uint8_t flags = is_dir ? kFlagDir : 0;
     // A root fallback is not a real indexed location for an unresolved parent.
-    if ((reason & USN_REASON_RENAME_NEW_NAME) && FindByFrnLocked(v, rec->ParentFileReferenceNumber) < 0) flags |= kFlagHidden;
-    if (ShouldSkipName(name)) flags |= kFlagHidden;
+    if (missing_parent || ShouldSkipName(name)) flags |= kFlagHidden;
     std::wstring parent_path = BuildPathLocked(parent);
     if (!parent_path.empty() && parent_path.back() != L'\\') parent_path += L'\\';
     if (IsExcludedPath((resolved_parent.empty() ? parent_path : resolved_parent + L"\\") + std::wstring(name))) flags |= kFlagHidden;
@@ -2828,32 +2728,9 @@ Engine::UsnApply Engine::ApplyUsnLocked(VolState& v, const USN_RECORD_V2* rec) {
 
     if (idx >= 0 && idx < LiveCount()) {
         const Node old = NodeAt(idx);
-        if (idx < BaseCount() && old.parent != parent) base_parent_changed_ = true;
-        ChildMapRemove(old.parent, NameOf(idx), idx);
         if (tombstones_.erase(idx)) --deleted_;
-        const int32_t base = BaseCount();
-        if (idx >= base) {
-            Node& n = live_.nodes[static_cast<size_t>(idx - base)];
-            pool_waste_ += n.len;
-            n.parent = parent;
-            n.off = static_cast<uint32_t>(live_.pool.size());
-            n.len = static_cast<uint16_t>((std::min)(name.size(), static_cast<size_t>(65535)));
-            n.flags = flags;
-            live_.pool.insert(live_.pool.end(), name.begin(), name.begin() + n.len);
-        } else {
-            Patch& p = patches_[idx];
-            p.parent = parent;
-            p.flags = flags;
-            p.has_meta = true;
-            if (p.has_name) pool_waste_ += p.len;
-            p.has_name = true;
-            p.off = static_cast<uint32_t>(live_.pool.size());
-            p.len = static_cast<uint16_t>((std::min)(name.size(), static_cast<size_t>(65535)));
-            live_.pool.insert(live_.pool.end(), name.begin(), name.begin() + p.len);
-        }
-        ChildMapAdd(parent, name, idx);
-        if (is_dir && (old.parent != parent || old.flags != flags ||
-                       (reason & USN_REASON_RENAME_NEW_NAME)))
+        RenameNodeLocked(idx, old.parent, parent, flags, name);
+        if (is_dir && (old.parent != parent || old.flags != flags || renamed))
             RefreshSubtreeVisibilityLocked(idx, delta);
         refresh(idx);
         InvalidateFilterLocked();
@@ -2864,7 +2741,7 @@ Engine::UsnApply Engine::ApplyUsnLocked(VolState& v, const USN_RECORD_V2* rec) {
                                   static_cast<uint8_t>(PatchBits::Attr),
                               parent, flags, a.mtime, a.size, name);
         }
-        track((reason & USN_REASON_RENAME_NEW_NAME) ? ChangeKind::Renamed : ChangeKind::Created, idx);
+        track(renamed ? ChangeKind::Renamed : ChangeKind::Created, idx);
         return UsnApply::Structure;
     }
     if (static_cast<size_t>(LiveCount()) >= kIndexCap + 64) return effect;
@@ -3896,40 +3773,35 @@ void Engine::PollWalkWatches() {
 uint64_t Engine::ApplyNotifyLocked(const std::wstring& root, const BYTE* buf, DWORD len) {
     uint64_t applied = 0;
     std::wstring& pending_old = walk_pending_renames_[root];
-    const BYTE* p = buf;
     const BYTE* end = buf + len;
-    while (p + sizeof(FILE_NOTIFY_INFORMATION) <= end) {
+    const auto next = [&](const BYTE* p) {
+        const auto offset = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(p)->NextEntryOffset;
+        if (!offset) return end;
+        if (offset < sizeof(FILE_NOTIFY_INFORMATION) || offset > static_cast<size_t>(end - p)) {
+            GapFeed();
+            return end;
+        }
+        return p + offset;
+    };
+    for (const BYTE* p = buf; static_cast<size_t>(end - p) >= sizeof(FILE_NOTIFY_INFORMATION); p = next(p)) {
         auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(p);
         const auto name_offset = offsetof(FILE_NOTIFY_INFORMATION, FileName);
         if (info->FileNameLength % sizeof(WCHAR) || info->FileNameLength > static_cast<size_t>(end - p) - name_offset) {
             GapFeed(); break;
         }
-        std::wstring rel(info->FileName, info->FileNameLength / sizeof(WCHAR));
+        const std::wstring_view rel(info->FileName, info->FileNameLength / sizeof(WCHAR));
         const auto relative_slash = rel.find_last_of(L"\\/");
-        if (IsIndexArtifactName(std::wstring_view(rel).substr(relative_slash == std::wstring::npos ? 0 : relative_slash + 1))) {
-            if (info->NextEntryOffset == 0) break;
-            if (info->NextEntryOffset < sizeof(FILE_NOTIFY_INFORMATION) || info->NextEntryOffset > static_cast<size_t>(end - p)) {
-                GapFeed(); break;
-            }
-            p += info->NextEntryOffset;
-            continue;
-        }
+        if (IsIndexArtifactName(rel.substr(relative_slash == rel.npos ? 0 : relative_slash + 1))) continue;
         std::wstring full = root;
         if (!full.empty() && full.back() != L'\\' && !rel.empty()) full += L'\\';
         full += rel;
         // A recursive directory watch also reports metadata updates for the
         // index directory itself when a diagnostic/cache file is written.
-        const auto normalized_full = NormalizeChangePath(full);
-        if (!index_directory_.empty() && normalized_full.size() >= index_directory_.size() &&
-            CompareStringOrdinal(normalized_full.data(), static_cast<int>(index_directory_.size()),
-                index_directory_.data(), static_cast<int>(index_directory_.size()), TRUE) == CSTR_EQUAL &&
-            (normalized_full.size() == index_directory_.size() || normalized_full[index_directory_.size()] == L'\\')) {
-            if (info->NextEntryOffset == 0) break;
-            if (info->NextEntryOffset < sizeof(FILE_NOTIFY_INFORMATION) || info->NextEntryOffset > static_cast<size_t>(end - p)) {
-                GapFeed(); break;
-            }
-            p += info->NextEntryOffset;
-            continue;
+        if (!index_directory_.empty()) {
+            const auto normalized = NormalizeChangePath(full);
+            const auto length = index_directory_.size();
+            if (normalized.size() >= length && (normalized.size() == length || normalized[length] == L'\\') &&
+                path::EqualInsensitive(std::wstring_view(normalized).substr(0, length), index_directory_)) continue;
         }
         ++applied;
         if (info->Action != FILE_ACTION_MODIFIED) {
@@ -3943,75 +3815,31 @@ uint64_t Engine::ApplyNotifyLocked(const std::wstring& root, const BYTE* buf, DW
         };
         bool previous_visible = visible(known, full);
         event.is_dir = known >= 0 && (NodeAt(known).flags & kFlagDir) != 0;
-        if (info->Action == FILE_ACTION_ADDED) {
-            event.kind = ChangeKind::Created;
-            DWORD attributes = GetFileAttributesW(full.c_str());
-            event.is_dir = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        } else if (info->Action == FILE_ACTION_REMOVED) event.kind = ChangeKind::Deleted;
-        else if (info->Action == FILE_ACTION_RENAMED_NEW_NAME) { event.kind = ChangeKind::Renamed; event.old_path = pending_old;
-            const int32_t old_index = ResolvePathLocked(pending_old);
-            previous_visible = visible(old_index, pending_old);
-            if (old_index >= 0) event.is_dir = (NodeAt(old_index).flags & kFlagDir) != 0;
-            else GapFeed(); }
         switch (info->Action) {
         case FILE_ACTION_ADDED: {
+            event.kind = ChangeKind::Created;
             WIN32_FILE_ATTRIBUTE_DATA fad{};
             const bool ok = GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &fad);
-            const bool is_dir = ok && (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
-            int32_t idx = EnsureChainLocked(live_, full, is_dir, true);
-            if (idx >= 0 && ok) {
-                Attr a;
-                a.size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-                a.mtime = FtToUnix((static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                                   fad.ftLastWriteTime.dwLowDateTime);
-                const int32_t base = BaseCount();
-                if (idx >= base) live_.attrs[static_cast<size_t>(idx - base)] = a;
-                else {
-                    Patch& pt = patches_[idx];
-                    Node n = NodeAt(idx);
-                    pt.parent = n.parent;
-                    pt.flags = n.flags;
-                    pt.has_meta = true;
-                    pt.has_attr = true;
-                    pt.attr = a;
-                }
-            }
+            event.is_dir = ok && (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+            const int32_t idx = EnsureChainLocked(live_, full, event.is_dir, true);
+            if (idx >= 0 && ok) SetAttrLocked(idx, FileAttributes(fad));
             indexed_.store(static_cast<size_t>(LiveCount()));
             InvalidateFilterLocked();
             break;
         }
         case FILE_ACTION_REMOVED: {
-            int32_t idx = ResolvePathLocked(full);
-            if (idx >= 0 && !IsTomb(idx)) {
-                ChildMapRemove(NodeAt(idx).parent, NameOf(idx), idx);
-                tombstones_.insert(idx);
-                ++deleted_;
+            event.kind = ChangeKind::Deleted;
+            if (known >= 0 && !IsTomb(known)) {
+                MarkDeletedLocked(known);
                 InvalidateFilterLocked();
             }
             break;
         }
         case FILE_ACTION_MODIFIED: {
-            int32_t idx = ResolvePathLocked(full);
-            if (idx >= 0) {
-                WIN32_FILE_ATTRIBUTE_DATA fad{};
-                if (GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &fad)) {
-                    Attr a;
-                    a.size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-                    a.mtime = FtToUnix((static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                                       fad.ftLastWriteTime.dwLowDateTime);
-                    const int32_t base = BaseCount();
-                    if (idx >= base) live_.attrs[static_cast<size_t>(idx - base)] = a;
-                    else {
-                        Patch& pt = patches_[idx];
-                        Node n = NodeAt(idx);
-                        pt.parent = n.parent;
-                        pt.flags = n.flags;
-                        pt.has_meta = true;
-                        pt.has_attr = true;
-                        pt.attr = a;
-                    }
-                    InvalidateFilterLocked();
-                }
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (known >= 0 && GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &fad)) {
+                SetAttrLocked(known, FileAttributes(fad));
+                InvalidateFilterLocked();
             }
             break;
         }
@@ -4019,42 +3847,25 @@ uint64_t Engine::ApplyNotifyLocked(const std::wstring& root, const BYTE* buf, DW
             pending_old = full;
             break;
         case FILE_ACTION_RENAMED_NEW_NAME: {
-            int32_t idx = pending_old.empty() ? -1 : ResolvePathLocked(pending_old);
+            event.kind = ChangeKind::Renamed;
+            event.old_path = std::move(pending_old);
+            const int32_t idx = event.old_path.empty() ? -1 : ResolvePathLocked(event.old_path);
+            previous_visible = visible(idx, event.old_path);
             if (idx >= 0) {
                 auto slash = full.find_last_of(L"\\/");
                 std::wstring_view new_name = (slash == std::wstring::npos)
                     ? std::wstring_view(full) : std::wstring_view(full).substr(slash + 1);
                 const Node old = NodeAt(idx);
+                event.is_dir = (old.flags & kFlagDir) != 0;
                 const int32_t new_parent = slash == std::wstring::npos ? old.parent : EnsureChainLocked(live_, full.substr(0, slash), true, true);
                 uint8_t flags = old.flags & static_cast<uint8_t>(~kFlagHidden);
                 if ((new_parent >= 0 && NodeAt(new_parent).parent >= 0 && (NodeAt(new_parent).flags & kFlagHidden)) ||
                     ShouldSkipName(new_name) || IsExcludedPath(full)) flags |= kFlagHidden;
-                if (idx < BaseCount() && old.parent != new_parent) base_parent_changed_ = true;
-                ChildMapRemove(old.parent, NameOf(idx), idx);
-                const int32_t base = BaseCount();
-                if (idx >= base) {
-                    Node& n = live_.nodes[static_cast<size_t>(idx - base)];
-                    n.parent = new_parent;
-                    n.flags = flags;
-                    pool_waste_ += n.len;
-                    n.off = static_cast<uint32_t>(live_.pool.size());
-                    n.len = static_cast<uint16_t>((std::min)(new_name.size(), static_cast<size_t>(65535)));
-                    live_.pool.insert(live_.pool.end(), new_name.begin(), new_name.begin() + n.len);
-                } else {
-                    Patch& pt = patches_[idx];
-                    pt.parent = new_parent;
-                    pt.flags = flags;
-                    pt.has_meta = true;
-                    if (pt.has_name) pool_waste_ += pt.len;
-                    pt.has_name = true;
-                    pt.off = static_cast<uint32_t>(live_.pool.size());
-                    pt.len = static_cast<uint16_t>((std::min)(new_name.size(), static_cast<size_t>(65535)));
-                    live_.pool.insert(live_.pool.end(), new_name.begin(), new_name.begin() + pt.len);
-                }
-                ChildMapAdd(new_parent, new_name, idx);
+                RenameNodeLocked(idx, old.parent, new_parent, flags, new_name);
                 if (old.flags & kFlagDir) RefreshSubtreeVisibilityLocked(idx, nullptr);
                 InvalidateFilterLocked();
             } else {
+                GapFeed();
                 const DWORD attributes = GetFileAttributesW(full.c_str());
                 const bool is_dir = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
                 EnsureChainLocked(live_, full, is_dir, true);
@@ -4080,9 +3891,6 @@ uint64_t Engine::ApplyNotifyLocked(const std::wstring& root, const BYTE* buf, DW
                 RecordFeed(event); changes_.Record(std::move(event));
             }
         }
-        if (info->NextEntryOffset == 0) break;
-        if (info->NextEntryOffset < sizeof(FILE_NOTIFY_INFORMATION) || info->NextEntryOffset > static_cast<size_t>(end - p)) { GapFeed(); break; }
-        p += info->NextEntryOffset;
     }
     return applied;
 }

@@ -466,6 +466,8 @@ void HideRenameOverlay(AppState& s, bool commit) {
                 req.type = ops::OpType::Rename;
                 req.sources.push_back(full);
                 req.new_name = buf;
+                if (!drive) req.name_input = std::make_shared<ops::NameInput>(ops::NameInput{
+                    tab->network_identity, tab->navigation_revision, tab->current_path, buf, false, entry.is_dir});
                 std::wstring new_key = drive ? app::DriveDisplayName(full, buf) : buf;
                 if (tab->FlatView()) {
                     if (new_key.find_first_of(L"\\/") == std::wstring::npos) {

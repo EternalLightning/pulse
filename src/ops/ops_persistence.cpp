@@ -247,6 +247,8 @@ std::wstring OpsManager::JournalJsonLocked(const std::wstring& path) const {
         out += L"\n    ";
     };
     const auto append = [&](const OpRequest& request, uint64_t sequence, bool active, bool outcome_unknown = false) {
+        // Replaying a clipboard snapshot or just the move half of a migration is unsafe.
+        if (request.type == OpType::PasteAsFile || request.link_migration_completed) return;
         if (request.sources.empty() && request.type != OpType::EmptyRecycle) return;
         begin_entry();
         out += L"{\"seq\":";
@@ -393,7 +395,7 @@ bool OpsManager::UndoFromJson(const std::wstring& in) {
         if (object.kind != json::Kind::Object) return false;
         UndoEntry e;
         const int type = json::Int(object.Find(L"type"), -1);
-        if (type < static_cast<int>(OpType::Copy) || type > static_cast<int>(OpType::RemoveEmptyFolder)) return false;
+        if (type < static_cast<int>(OpType::Copy) || type > static_cast<int>(OpType::PasteAsFile)) return false;
         e.type = static_cast<OpType>(type);
         const auto group = json::String(object.Find(L"undo_group"));
         if (!group.empty() && !json::ParseUnsigned(group, e.undo_group)) return false;

@@ -78,8 +78,12 @@ void MainRenderer::ReleaseHiddenWindowResources() {
 
 void MainRenderer::SetCompositor(Compositor* comp) {
     ClearFluentSvgRasterCache(this);
+    tooltip_layout_.reset();
+    cell_text_widths_scale_ = 0.0f;
+    auto_widths_scale_ = -1.0f;
     ResetSurfaceTransitions();
     hover_tracks_.clear();
+    control_hover_tracks_.clear();
     RefreshMotionPreferences();
     paneHeaderStroke_.reset();
     ClearTextWidthCache();
@@ -124,6 +128,8 @@ void MainRenderer::InvalidateTypography() {
     for (auto& surface : item_reflow_surfaces_) surface.Reset();
     ClearTextWidthCache();
     auto_widths_scale_ = 0.0f;
+    cell_text_widths_scale_ = 0.0f;
+    tooltip_layout_.reset();
     details_text_layout_.reset();
     name_layout_cache_.clear();
     name_layout_order_.clear();
@@ -142,6 +148,7 @@ void MainRenderer::SetIconNotifyWindow(HWND hwnd) {
 
 void MainRenderer::SetScale(float scale) {
     if (scale_ != scale) {
+        tooltip_layout_.reset();
         details_open_motion_ = {};
         details_section_motion_ = {};
         details_exit_commands_.reset();
@@ -362,10 +369,7 @@ void MainRenderer::Render(const WindowViewModel& vm, const D2D1_RECT_F& rect,
         for (auto& surface : view_mode_transitions_) surface.Reset();
     }
     item_reflow_dark_ = vm.dark;
-    for (auto it = hover_tracks_.begin(); it != hover_tracks_.end();) {
-        if (it->second.frame != settings_switch_frame_) it = hover_tracks_.erase(it);
-        else ++it;
-    }
+    PruneHoverTracks();
     settings_switch_animating_ = false;
     if (!vm.settings_open || settings_switch_page_ != vm.settings_page) settings_switch_tracks_.clear();
     settings_switch_page_ = vm.settings_open ? vm.settings_page : -1;
@@ -516,7 +520,7 @@ void MainRenderer::Render(const WindowViewModel& vm, const D2D1_RECT_F& rect,
         content.top = rc.bottom - 38 * scale_; content.bottom = rc.bottom - 8 * scale_;
         painter_.DrawText(pulse::l10n::Get(pulse::l10n::StringId::ChangeView), content, compositor_->TextFormat(), theme.accent_ink);
     }
-    DrawTooltip(vm, rect, theme);
+    DrawTooltip(TooltipTarget::FromWindow(vm), rect, theme, AnimationTimeMs());
     paint_profile.Mark(profile::PaintPhase::Overlays);
 
 }
@@ -986,7 +990,7 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
         chips_total += width + chip_gap;
         m.chips.push_back(chip);
     }
-    m.extra.assign(vm.tabs.size(), 0.0f);
+    m.slots.reserve(vm.tabs.size());
     size_t ordinary_count = 0, pinned_count = 0;
     int active = -1;
     for (size_t i = 0; i < vm.tabs.size(); ++i) {
@@ -1033,7 +1037,7 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
             chip.left = viewport_left + static_cast<float>(i) * m.pitch + acc;
             acc += chip.width + chip_gap;
         }
-        m.extra[i] = acc;
+        m.slots.push_back({acc, vm.tabs[i].hidden});
         if (vm.tabs[i].hidden) acc -= m.pitch;
         else if (vm.tabs[i].pinned) acc += m.pinned_w - m.w;
     }
@@ -1048,7 +1052,7 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
         float reveal_left = 0.0f, reveal_right = 0.0f;
         if (active >= 0) {
             const size_t i = static_cast<size_t>(active);
-            reveal_left = static_cast<float>(active) * m.pitch + m.extra[i];
+            reveal_left = static_cast<float>(active) * m.pitch + m.slots[i].extra;
             reveal_right = reveal_left + (vm.tabs[i].pinned ? m.pinned_w : m.w);
             for (const auto& chip : m.chips) {
                 if (chip.group != vm.tabs[i].group) continue;
@@ -1078,7 +1082,7 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
     m.new_button = D2D1::RectF(m.end_x, m.y, m.end_x + new_w, m.y + m.h);
     m.items.reserve(vm.tabs.size() + m.chips.size() + 1);
     for (size_t i = 0; i < vm.tabs.size(); ++i) {
-        const float left = m.x0 + static_cast<float>(i) * m.pitch + m.extra[i];
+        const float left = m.x0 + static_cast<float>(i) * m.pitch + m.slots[i].extra;
         const void* identity = vm.tabs[i].identity ? vm.tabs[i].identity :
             reinterpret_cast<const void*>(static_cast<uintptr_t>(i) + 1);
         m.items.push_back({identity, -1, left, left + (vm.tabs[i].pinned ? m.pinned_w : m.w)});

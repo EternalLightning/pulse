@@ -9,22 +9,15 @@
 #include "../ops/archive.h"
 // app_runtime.cpp — extracted from app_main.cpp.
 #include "app_internal.h"
-#include "link_creation_tool.h"
 #include "../common/frame_profile.h"
 #include "cloud_roots.h"
-#include "../fs/cloud_sync_probe.h"
-#include "../ui/cloud_status.h"
+#include "../ui/file_row_tooltip.h"
 #include "app_terminal.h"
 #include "app_column_view.h"
 #include "app_pane_tools.h"
 #include "app_surface_scroll.h"
 #include "pane_animations.h"
 #include "folder_sizes_ui.h"
-#include "index_volume_badge.h"
-#include "about_info.h"
-#include "shortcut_settings_ui.h"
-#include "home_quick_access_ui.h"
-#include "settings_transfer_ui.h"
 #include "../ui/lumatext_renderer.h"
 #include "../ui/fluent_menu.h"
 #include "../ui/drag_drop.h"
@@ -35,7 +28,6 @@
 #include "../ui/color_picker.h"
 #include "../common/localization.h"
 #include "../common/text_format.h"
-#include "../model/drive_labels.h"
 #include "../common/known_folder_labels.h"
 #include "../common/path_utils.h"
 #include "../common/file_identity.h"
@@ -44,12 +36,10 @@
 #include "snapshot_patch.h"
 #include "session.h"
 #include "context_menu.h"
-#include "system_ctx_model.h"
 #include "batch_rename.h"
 #include "link_resolve.h"
 #include "duplicate_scan.h"
 #include "resource.h"
-#include "pulse_version.h"
 #include "../ops/clipboard.h"
 #include "../ipc/ctx_menu_util.h"
 #include "../ipc/shell_query_client.h"
@@ -164,39 +154,6 @@ DetailsMetaWorker& GetDetailsMetaWorker() {
     return *worker;
 }
 
-void RefreshDuplicateGroupViews(AppState& s) {
-    constexpr size_t kMaxGroups = 80;
-    constexpr size_t kMaxFiles = 40;
-    s.dup_view_cache.clear();
-    const size_t group_n = (std::min)(s.duplicateScan.groups.size(), kMaxGroups);
-    s.dup_view_cache.reserve(group_n);
-    for (size_t g = 0; g < group_n; ++g) {
-        const auto& group = s.duplicateScan.groups[g];
-        ui::DuplicateGroupView view;
-        wchar_t title[128]{};
-        swprintf_s(title, l10n::Get(l10n::StringId::DupGroupFormat).c_str(),
-                   format::ByteSize(group.size).c_str(),
-                   static_cast<int>(group.files.size()));
-        view.title = title;
-        const size_t file_n = (std::min)(group.files.size(), kMaxFiles);
-        view.files.reserve(file_n);
-        for (size_t f = 0; f < file_n; ++f) {
-            ui::DuplicateFileView file;
-            file.name = group.files[f].name;
-            file.path = group.files[f].path;
-            FILETIME time{};
-            time.dwLowDateTime = static_cast<DWORD>(group.files[f].modified);
-            time.dwHighDateTime = static_cast<DWORD>(group.files[f].modified >> 32);
-            file.detail = group.files[f].path + L"  " + format::LocalFileTime(time);
-            file.keep = f == group.keep_index;
-            view.files.push_back(std::move(file));
-        }
-        s.dup_view_cache.push_back(std::move(view));
-    }
-    s.dup_view_epoch = s.duplicateScan.result_epoch;
-    s.dup_view_language = s.appPrefs.language;
-}
-
 } // namespace
 
 namespace pulse {
@@ -250,21 +207,9 @@ void RememberLayoutFocus(AppState& s) {
 
 std::vector<std::wstring> VisibleFolderPaths(const AppState& s) {
     std::vector<std::wstring> paths;
-    const app::LayoutTab* tab = s.window_tabs.Active();
-    if (!tab) return paths;
-    std::vector<app::Pane*> vis;
-    if (tab->root) tab->root->CollectPanes(vis);
-    else {
-        vis.reserve(tab->panes.size());
-        for (const auto& pane : tab->panes) {
-            if (pane) vis.push_back(pane.get());
-        }
-    }
-    for (app::Pane* pane : vis) {
-        const app::Tab* view = pane ? pane->ActiveTab() : nullptr;
-        if (!view || view->current_path.empty() || fs::IsVirtualPath(view->current_path))
-            continue;
-        paths.push_back(fs::NormalizePath(view->current_path));
+    for (const auto* pane : s.window_tabs.VisiblePanes()) {
+        const auto& path = pane->view.current_path;
+        if (!path.empty() && !fs::IsVirtualPath(path)) paths.push_back(fs::NormalizePath(path));
     }
     return paths;
 }
@@ -281,16 +226,11 @@ void SyncVisibleWatches(AppState& s) {
         if (first) PostMessageW(hwnd, WM_UI_KICK, 0, 0);
     };
     std::vector<std::wstring> normal_paths, flat_paths;
-    if (const auto* layout = LiveLayout(static_cast<const AppState&>(s))) {
-        std::vector<app::Pane*> visible;
-        if (layout->root) layout->root->CollectPanes(visible);
-        else for (const auto& pane : layout->panes) visible.push_back(pane.get());
-        for (const auto* pane : visible) {
-            const auto* tab = pane ? pane->ActiveTab() : nullptr;
-            if (!tab || tab->current_path.empty() || fs::IsVirtualPath(tab->current_path)) continue;
-            auto& paths = tab->FlatView() ? flat_paths : normal_paths;
-            paths.push_back(tab->current_path);
-        }
+    for (const auto* pane : s.window_tabs.VisiblePanes()) {
+        const auto& tab = pane->view;
+        if (tab.current_path.empty() || fs::IsVirtualPath(tab.current_path)) continue;
+        auto& paths = tab.FlatView() ? flat_paths : normal_paths;
+        paths.push_back(tab.current_path);
     }
     s.watches.Sync(normal_paths, [notify](const auto& path, bool overflow, auto events) {
         notify(path, overflow, std::move(events), false);
@@ -405,11 +345,13 @@ D2D1_RECT_F FocusedPaneRect(const AppState& s) {
 }
 
 app::Pane* PaneAtSlot(AppState& s, int index) {
-    if (!Root(s)) return s.pane;
-    std::vector<app::Pane*> visible;
-    Root(s)->CollectPanes(visible);
-    if (index >= 0 && index < static_cast<int>(visible.size())) return visible[static_cast<size_t>(index)];
-    return s.pane;
+    auto* result = s.pane;
+    if (const auto& root = Root(s); root && index >= 0) {
+        root->ForEachPane([&](app::Pane& pane) {
+            if (index-- == 0) result = &pane;
+        });
+    }
+    return result;
 }
 
 // Defined further below; the details-panel fill in BuildVm needs it.
@@ -476,377 +418,56 @@ void FillPaneSlots(AppState& s, ui::WindowViewModel& vm) {
     vm.splitters.clear();
     s.splitterNodes.clear();
     vm.filter_editing = s.filterEditing;
-    if (app::Tab* tab = ActiveTab(s)) {
-        std::wstring kind, rest;
-        if (app::ParsePulsePath(tab->current_path, &kind, &rest) && kind == L"settings") {
-            vm.settings_open = true;
-            vm.settings_page = app::SettingsController::PageFromName(rest);
-            if (vm.settings_page == 10) app::PopulateShortcutSettings(vm, s.appPrefs, s.settings.shortcut_filter());
-            if (vm.settings_page == 11) app::PopulateHomeQuickAccessSettings(vm, s.appPrefs);
-            if (vm.settings_page == 12) PopulateLinkCreationView(s, vm);
-            vm.settings_scroll = s.settings.scroll();
-            vm.settings_terminal_shell = static_cast<int>(s.appPrefs.terminal_shell);
-            vm.settings_terminal_display = s.appPrefs.terminal_display;
-            vm.settings_launch_on_startup = s.appPrefs.launch_on_startup;
-            vm.settings_text_compare = s.appPrefs.text_compare_enabled;
-            vm.settings_close_last_tab_window = s.appPrefs.close_last_tab_window;
-            vm.settings_keep_running = s.appPrefs.keep_running_on_close;
-            vm.settings_show_hidden_files = s.appPrefs.show_hidden_files;
-            vm.settings_show_protected_os_files = s.appPrefs.show_protected_os_files;
-            vm.settings_search_pinyin = s.appPrefs.search_pinyin;
-            vm.settings_global_search_enabled = s.appPrefs.global_search_enabled;
-            vm.settings_global_search_capturing = s.settings.global_search_hotkey_capturing();
-            vm.settings_global_search_hotkey = s.settings.GlobalSearchHotkeyText();
-            vm.settings_global_search_error = s.settings.global_search_error();
-            vm.settings_content_status = ContentIndexStatusText(s);
-            vm.settings_expanded = s.settingsExpanded;
-            vm.settings_theme = s.EffectiveThemeMode() == ui::ThemeMode::Light ? 1 : s.EffectiveThemeMode() == ui::ThemeMode::Dark ? 2 : 0;
-            const auto content_config = s.contentSearch.GetConfig();
-            const auto content_status = s.contentSearch.GetStatus();
-            vm.settings_content_paused = content_status.paused;
-            vm.settings_content_instant = s.contentSearch.InstantMode();
-            wchar_t content_summary[160]{};
-            swprintf_s(content_summary,l10n::Get(l10n::StringId::SettingsContentSummaryFormat).c_str(),
-                static_cast<unsigned long long>(content_config.roots.size()),static_cast<unsigned long long>(content_status.indexed_files));
-            vm.settings_content_summary=content_summary;
-            if (vm.settings_content_instant) vm.settings_content_summary = l10n::Get(l10n::StringId::ContentInstantReady);
-            for (const auto& root : content_config.roots) {
-                ui::WindowViewModel::ContentFolderView folder;
-                folder.path = root.path;
-                folder.error=content_status.error!=0;
-                folder.status = l10n::Get(folder.error ? l10n::StringId::SettingsUnavailable :
-                    content_status.paused ? l10n::StringId::ContentIndexPaused : l10n::StringId::ContentIndexBuilding);
-                for (const auto& status : content_status.root_status) if (status.path == root.path) {
-                    folder.error = status.error != 0 || !status.available;
-                    folder.status = l10n::Get(folder.error ? l10n::StringId::SettingsUnavailable :
-                        content_status.paused ? l10n::StringId::ContentIndexPaused :
-                        status.indexing ? l10n::StringId::ContentIndexBuilding : l10n::StringId::ContentIndexReady);
-                    if (status.error) folder.status += L" (" + std::to_wstring(status.error) + L")";
-                    break;
-                }
-                if (vm.settings_content_instant) { folder.error = false; folder.status = l10n::Get(l10n::StringId::ContentInstantReady); }
-                vm.settings_content_folders.push_back(std::move(folder));
-            }
-            vm.settings_open_folders = s.appPrefs.open_folders_in_pulse;
-            vm.settings_take_over_win_e = s.appPrefs.take_over_win_e;
-            vm.settings_take_over_this_pc = s.appPrefs.take_over_this_pc;
-            vm.settings_explorer_takeover = s.appPrefs.experimental_explorer_takeover;
-            vm.settings_file_dialog_takeover = s.appPrefs.foreground_file_dialog_takeover;
-            vm.settings_file_dialog_bridge = s.appPrefs.file_dialog_bridge_registered;
-            vm.settings_system_pending = s.systemIntegration.pending();
-            vm.settings_system_status = vm.settings_system_pending
-                ? l10n::Get(l10n::StringId::SettingsSystemApplying) : s.systemIntegration.error();
-            if (!vm.settings_system_pending && vm.settings_system_status.empty() &&
-                (vm.settings_open_folders || vm.settings_take_over_win_e || vm.settings_take_over_this_pc) &&
-                !(vm.settings_open_folders && vm.settings_take_over_win_e && vm.settings_take_over_this_pc))
-                vm.settings_system_status = l10n::Get(l10n::StringId::SettingsDefaultManagerPartial);
-            vm.settings_blank_click_go_back = s.appPrefs.blank_click_go_back;
-            vm.settings_lock_window_size = s.appPrefs.lock_window_size;
-            vm.settings_new_tab_home = s.appPrefs.new_tab_home;
-            vm.settings_external_open_mode = static_cast<int>(s.appPrefs.external_open_mode);
-            vm.settings_change_tracking = s.appPrefs.change_tracking_enabled;
-            vm.settings_change_days = s.appPrefs.change_tracking_days;
-            vm.settings_row_height = s.appPrefs.row_height;
-            vm.settings_text_render = s.appPrefs.text_render;
-            vm.settings_language = s.appPrefs.language == L"zh-CN" ? 1
-                : s.appPrefs.language == L"en-US" ? 2 : 0;
-            wchar_t version_text[128]{};
-            swprintf_s(version_text,
-                l10n::Get(l10n::StringId::VersionFormat).c_str(), PULSE_VERSION_STRING);
-            vm.settings_version = version_text;
-            wchar_t build_text[256]{};
-            swprintf_s(build_text,
-                l10n::Get(l10n::StringId::BuildIdFormat).c_str(), PULSE_BUILD_ID);
-            vm.settings_build_id = build_text;
-            vm.settings_diagnostics_exporting = s.settings.diagnostics_pending();
-            vm.settings_show_performance = s.appPrefs.show_status_performance;
-            vm.settings_index_service = s.index.Connected() && s.index.ServiceMode();
-            vm.settings_index_installed = s.settings.service_installed();
-            vm.settings_index_status = s.index.Status();
-            vm.settings_index_migrating = s.settings.migration_pending();
-            if (vm.settings_page == 8) {
-                const auto transfer = GetSettingsTransferView();
-                vm.settings_transfer_busy = transfer.busy;
-                vm.settings_transfer_pending = transfer.pending;
-                vm.settings_transfer_status = l10n::Get(transfer.busy ? l10n::StringId::SettingsTransferring :
-                    transfer.pending ? l10n::StringId::SettingsTransferPending : l10n::StringId::SettingsTransferDesc);
-            }
-            if (vm.settings_page == 3) {
-                vm.settings_about_rows = app::BuildAboutRows(vm.settings_index_service,
-                                                             vm.settings_index_installed, s.scale);
-            }
-            if (vm.settings_page == 5) {
-                auto& system_context = s.settings.SystemCtx();
-                system_context.SetNotifyWindow(s.hwnd);
-                system_context.SetPulseHidden(s.ctxMenuPrefs.HiddenCatalogKeys());
-                system_context.EnsureLoaded();
-                vm.settings_sysctx = system_context.View();
-            }
-            if (s.shot.active) {
-                wchar_t simulated[2]{};
-                if (GetEnvironmentVariableW(L"PULSE_TEST_INDEX_MIGRATING", simulated, 2) == 1 &&
-                    simulated[0] == L'1') vm.settings_index_migrating = true;
-            }
-            if (vm.settings_index_migrating)
-                vm.settings_index_status = l10n::Get(l10n::StringId::IndexMigrating);
-            vm.settings_index_path = s.index.IndexPath();
-            if (vm.settings_index_path.empty()) vm.settings_index_path = s.settings.index_storage_path();
-            vm.settings_storage_pending = s.settings.migration_pending();
-            vm.settings_configuration_path = s.settings.configuration_path();
-            vm.settings_configuration_status = s.settings.configuration_storage_error();
-            if (vm.settings_configuration_status.empty() && !s.settings.configuration_pending_path().empty())
-                vm.settings_configuration_status = l10n::Get(l10n::StringId::StorageNextStartup) + s.settings.configuration_pending_path();
-            vm.settings_index_storage_status = s.settings.index_storage_error();
-            if (!vm.settings_index_service && vm.settings_index_storage_status.empty() && !s.settings.index_pending_path().empty())
-                vm.settings_index_storage_status = l10n::Get(l10n::StringId::StorageNextStartup) + s.settings.index_pending_path();
-            if (!vm.settings_index_service && !s.settings.index_storage_error().empty())
-                vm.settings_index_status = s.settings.index_storage_error();
-            if (vm.settings_page == 8 && !s.settings.error().empty())
-                vm.settings_configuration_status = s.settings.error();
-            vm.settings_index_error = s.settings.error();
-            vm.settings_index_volumes.clear();
-            vm.settings_index_excluded_paths = s.index.ExcludedPaths();
-            vm.settings_network_roots.clear();
-            auto index_volumes = s.index.Volumes();
-            for (const auto& volume : index_volumes) {
-                ui::IndexVolumeRowView row;
-                row.id = volume.id;
-                row.title = volume.label.empty()
-                    ? l10n::Get(l10n::StringId::LocalDisk) : volume.label;
-                if (!volume.mount_point.empty()) {
-                    row.title += L" (" + volume.mount_point.substr(0, 2) + L")";
-                }
-                row.detail = volume.file_system.empty() ? L"NTFS" : volume.file_system;
-                row.detail += L"  " + l10n::Get(volume.kind == index::VolumeKind::Removable
-                    ? l10n::StringId::RemovableDisk : l10n::StringId::FixedDisk);
-                const bool policy_excluded = volume.kind != index::VolumeKind::Fixed;
-                if (volume.indexed_items && volume.enabled && !policy_excluded) {
-                    wchar_t count[64]{};
-                    swprintf_s(count, l10n::Get(l10n::StringId::ItemsCountFormat).c_str(),
-                               static_cast<int>(volume.indexed_items));
-                    row.detail += L"  ";
-                    row.detail += count;
-                }
-                row.state = volume.kind == index::VolumeKind::Removable
-                    ? l10n::Get(l10n::StringId::IndexRemovableExcluded) : volume.kind == index::VolumeKind::Other
-                    ? l10n::Get(l10n::StringId::IndexDeviceUnavailable) : volume.state;
-                row.badge_kind = policy_excluded ? ui::fluent::BadgeKind::Neutral : app::IndexVolumeBadgeKind(volume);
-                row.checked = volume.enabled && !policy_excluded;
-                row.enabled = vm.settings_index_service && volume.supported && !policy_excluded;
-                row.pending = s.settings.VolumePending(volume.id);
-                row.progress = policy_excluded ? 0 : volume.progress;
-                vm.settings_index_volumes.push_back(std::move(row));
-            }
-            const auto network_roots = s.networkIndex.Roots();
-            vm.settings_network_roots.reserve(network_roots.size());
-            for (const auto& root : network_roots) {
-                ui::NetworkRootRowView row;
-                row.path = root.path;
-                row.state = root.state;
-                row.detail = root.error;
-                row.online = root.online;
-                row.building = root.building;
-                vm.settings_network_roots.push_back(std::move(row));
-            }
-            if (s.shot.active && vm.settings_page == 1 && vm.settings_network_roots.empty()) {
-                ui::NetworkRootRowView row;
-                row.path = L"\\\\fileserver\\projects\\设计资料";
-                row.state = L"已同步 128,420 项";
-                row.online = true;
-                vm.settings_network_roots.push_back(std::move(row));
-            }
-            static constexpr ipc::CtxMenuGroup kGroups[] = {
-                ipc::CtxMenuGroup::Software, ipc::CtxMenuGroup::OpenWith,
-                ipc::CtxMenuGroup::Share, ipc::CtxMenuGroup::System, ipc::CtxMenuGroup::Print
-            };
-            for (int g = 0; g < 5; ++g)
-                vm.settings_group_on[g] = s.ctxMenuPrefs.GroupEnabled(kGroups[g]);
-            vm.settings_group_on[5] = s.ctxMenuPrefs.BuiltinGroupEnabled();
-            vm.settings_items.clear();
-            vm.settings_items.reserve(s.ctxMenuPrefs.seen.size() + app::kBuiltinMenuItemCount);
-            for (const auto& seen : s.ctxMenuPrefs.seen) {
-                ui::SettingsRowView row;
-                row.key = seen.key;
-                row.text = seen.text;
-                row.group = static_cast<int>(ipc::GroupOf(seen.category));
-                row.on = s.ctxMenuPrefs.ItemEnabled(seen.key, seen.category, seen.from_com);
-                vm.settings_items.push_back(std::move(row));
-            }
-            vm.settings_builtin_first = vm.settings_items.size();
-            vm.settings_builtin_hidden = s.ctxMenuPrefs.builtin_hidden;
-            vm.settings_context_tab = s.settings.ContextTab();
-            for (int surface = 0; surface < static_cast<int>(app::BuiltinMenuSurface::Count); ++surface)
-                vm.settings_builtin_order[surface] = s.ctxMenuPrefs.BuiltinOrder(static_cast<app::BuiltinMenuSurface>(surface));
-            if (s.settings.menu_drag_live()) {
-                vm.settings_menu_drag = s.settings.menu_drag_item();
-                vm.settings_menu_drag_pos = s.settings.menu_drag_pos();
-                vm.settings_menu_drag_grab = s.settings.menu_drag_grab();
-            }
-            for (int index = 0; index < app::kBuiltinMenuItemCount; ++index) {
-                const auto item = static_cast<app::BuiltinMenuItem>(index);
-                ui::SettingsRowView row;
-                row.key = app::BuiltinMenuKey(item);
-                row.text = app::BuiltinMenuLabel(item);
-                row.group = 5;
-                row.on = s.ctxMenuPrefs.BuiltinItemEnabled(item);
-                vm.settings_items.push_back(std::move(row));
-            }
-            if (vm.status.status_text.empty())
-                vm.status.status_text = l10n::Get(l10n::StringId::Settings);
+    vm.pane.rename_index = s.renameIndex;
+    vm.pane.row_action_mask = app::RowActionMask(s.ctxMenuPrefs.builtin_hidden,
+        s.ctxMenuPrefs.BuiltinOrder(app::BuiltinMenuSurface::RowButtons));
+    s.home_catalog.Fill(vm.pane, &s.places);
+    vm.pane.network_discovery_disabled = NetworkDiscoveryDisabled(s);
+    if (const auto* tab = ActiveTab(s)) vm.pane.cut_names = s.cutSelection.InFolder(tab->current_path);
 
-            vm.dup_scope = static_cast<int>(s.duplicateScan.scope);
-            vm.dup_skip_small_files = s.duplicateScan.skip_small_files;
-            vm.dup_folder = s.duplicateScan.folder_path;
-            vm.dup_min_size = s.duplicateScan.minimum_file_bytes <= 1024 ? 0
-                : s.duplicateScan.minimum_file_bytes <= 1024ull * 1024ull ? 1 : 2;
-            vm.dup_scanning = s.duplicateScan.scanning;
-            vm.dup_hint = l10n::Get(l10n::StringId::DupHint);
-            if (vm.settings_page == 4) {
-            const auto& volumes = s.dup_volume_cache;
-            vm.dup_drives.clear();
-            vm.dup_drives.reserve(volumes.size());
-            std::wstring selected_drive =
-                app::DuplicateScanSession::NormalizeDriveRoot(s.duplicateScan.drive_root);
-            if (selected_drive.empty()) {
-                for (const auto& volume : volumes) {
-                    if (volume.mount_point.empty()) continue;
-                    selected_drive =
-                        app::DuplicateScanSession::NormalizeDriveRoot(volume.mount_point);
-                    break;
-                }
-            }
-            for (const auto& volume : volumes) {
-                if (volume.mount_point.empty()) continue;
-                ui::DuplicateDriveView row;
-                row.root = app::DuplicateScanSession::NormalizeDriveRoot(volume.mount_point);
-                row.label = row.root.size() >= 2 ? row.root.substr(0, 2) : row.root;
-                if (!volume.label.empty()) {
-                    row.label += L" ";
-                    row.label += volume.label;
-                }
-                row.selected = CompareStringOrdinal(row.root.c_str(), -1,
-                    selected_drive.c_str(), -1, TRUE) == CSTR_EQUAL;
-                vm.dup_drives.push_back(std::move(row));
-            }
-            const auto roots = app::DuplicateScanSession::ResolveRoots(
-                s.duplicateScan.scope, s.duplicateScan.folder_path,
-                s.duplicateScan.drive_root.empty() ? selected_drive : s.duplicateScan.drive_root,
-                volumes);
-            vm.dup_can_scan = s.duplicateScan.scope == app::DuplicateScanScope::Folder ||
-                              !roots.empty();
-            vm.dup_show_progress = s.duplicateScan.scanning;
-            vm.dup_progress_indeterminate =
-                s.duplicateScan.phase == index::ContentSearchPhase::Enumerating ||
-                s.duplicateScan.total_files == 0;
-            vm.dup_progress_value = s.duplicateScan.total_files
-                ? static_cast<float>(s.duplicateScan.scanned_files) /
-                  static_cast<float>(s.duplicateScan.total_files)
-                : 0.0f;
-            vm.dup_animation = static_cast<float>(
-                std::fmod(static_cast<double>(GetTickCount64()), 1952.0) / 1952.0);
-            std::wstring root_label = s.duplicateScan.current_root;
-            if (root_label.size() >= 2 && root_label[1] == L':')
-                root_label = root_label.substr(0, 2);
-            if (root_label.empty() && s.duplicateScan.scope == app::DuplicateScanScope::Drive)
-                root_label = s.duplicateScan.drive_root.size() >= 2
-                    ? s.duplicateScan.drive_root.substr(0, 2) : s.duplicateScan.drive_root;
-            wchar_t status[192]{};
-            if (s.duplicateScan.phase == index::ContentSearchPhase::Hashing &&
-                s.duplicateScan.total_files) {
-                swprintf_s(status, l10n::Get(l10n::StringId::DupHashingFormat).c_str(),
-                           format::GroupedInt(s.duplicateScan.scanned_files).c_str(),
-                           format::GroupedInt(s.duplicateScan.total_files).c_str());
-            } else {
-                swprintf_s(status, l10n::Get(l10n::StringId::DupListingFormat).c_str(),
-                           root_label.empty() ? L"—" : root_label.c_str(),
-                           format::GroupedInt(s.duplicateScan.scanned_files).c_str());
-            }
-            vm.dup_status = status;
-            wchar_t speed[128]{};
-            if (s.duplicateScan.phase == index::ContentSearchPhase::Hashing) {
-                wchar_t mb[32]{};
-                swprintf_s(mb, L"%.1f", s.duplicateScan.megabytes_per_second);
-                swprintf_s(speed, l10n::Get(l10n::StringId::DupHashSpeedFormat).c_str(),
-                           mb, format::GroupedInt(static_cast<uint64_t>(
-                               s.duplicateScan.files_per_second + 0.5)).c_str());
-            } else {
-                swprintf_s(speed, l10n::Get(l10n::StringId::DupFilesPerSecFormat).c_str(),
-                           format::GroupedInt(static_cast<uint64_t>(
-                               s.duplicateScan.files_per_second + 0.5)).c_str());
-            }
-            vm.dup_speed = speed;
-            vm.dup_empty.clear();
-            if (!s.duplicateScan.scanning && s.duplicateScan.completed) {
-                if (s.duplicateScan.groups.empty() &&
-                    s.duplicateScan.error == ERROR_SUCCESS)
-                    vm.dup_empty = l10n::Get(l10n::StringId::DupNoResults);
-                if (s.duplicateScan.truncated)
-                    vm.dup_empty = l10n::Get(l10n::StringId::DupTruncated);
-                if (s.duplicateScan.error != ERROR_SUCCESS &&
-                    s.duplicateScan.error != ERROR_CANCELLED) {
-                    wchar_t error[64]{};
-                    swprintf_s(error, l10n::Get(l10n::StringId::ErrorCodeFormat).c_str(),
-                               s.duplicateScan.error);
-                    vm.dup_empty = error;
-                }
-            }
-            if (s.dup_view_epoch != s.duplicateScan.result_epoch ||
-                s.dup_view_language != s.appPrefs.language) {
-                RefreshDuplicateGroupViews(s);
-            }
-            vm.dup_groups = s.dup_view_cache;
-            const size_t extras = s.duplicateScan.ExtraCount();
-            vm.dup_show_delete_all = extras > 0 && !s.duplicateScan.scanning;
-            if (vm.dup_show_delete_all) {
-                vm.dup_delete_all = l10n::Get(l10n::StringId::DupDeleteAllExtras);
-                vm.dup_delete_all += L" (";
-                vm.dup_delete_all += format::GroupedInt(extras) + L")";
-            }
-            }
-        }
-    }
+    vm.splitters.reserve(splitters.size());
+    s.splitterNodes.reserve(splitters.size());
     for (const auto& sp : splitters) {
-        ui::SplitterView view;
-        view.hit_rect = sp.hit_rect;
-        view.parent_bounds = sp.parent_bounds;
-        view.vertical = (sp.orientation == app::SplitOrientation::Vertical);
-        vm.splitters.push_back(view);
+        vm.splitters.push_back({sp.hit_rect, sp.parent_bounds, sp.orientation == app::SplitOrientation::Vertical});
         s.splitterNodes.push_back(sp.node);
     }
-    for (size_t i = 0; i < laid.size(); ++i) {
-        ui::PaneSlotView slot;
-        slot.rect = laid[i].second;
-        app::Pane* p = laid[i].first;
-        slot.focused = (p == s.pane);
-        slot.target = (p && p == s.targetPane);
-        if (p) {
-            // BuildWindowViewModel already populated the focused pane. Reuse
-            // it instead of rebuilding all snapshot-derived data twice.
-            if (slot.focused) slot.pane = vm.pane;
-            else FillAppPaneViewModel(s, slot.pane, *p);
-            slot.pane.row_action_mask = app::RowActionMask(s.ctxMenuPrefs.builtin_hidden,
-                s.ctxMenuPrefs.BuiltinOrder(app::BuiltinMenuSurface::RowButtons));
-            if (app::Tab* tab = p->ActiveTab()) {
-                FillChangePane(s, *tab, slot.pane, slot.rect);
-                for (const auto& cutPath : s.cutPaths) {
-                    if (fs::ParentPath(cutPath) != tab->current_path) continue;
-                    const size_t slash = cutPath.find_last_of(L"\\/");
-                    slot.pane.cut_names.insert(slash == std::wstring::npos
-                        ? cutPath : cutPath.substr(slash + 1));
-                }
-            }
-            if (static_cast<int>(i) == s.hoverPaneIndex) slot.pane.hover_index = s.hoverRow;
-            if (s.stripResizing && static_cast<int>(i) == s.stripResizePane)
-                slot.pane.column_strip.resize_column = s.stripResizeColumn;
-            if (s.stripHScrolling && static_cast<int>(i) == s.stripResizePane)
-                slot.pane.column_strip.hscroll_pressed = true;
-            if (static_cast<int>(i) == s.dropPaneIndex) {
-                slot.pane.drop_target_index = s.dropRow;
-                slot.pane.header_drop = s.dropHeader;
-            }
-            if (slot.focused) slot.pane.rename_index = s.renameIndex;
+    vm.pane_slots.reserve(laid.size());
+    for (const auto& [pane, rect] : laid) {
+        const int index = static_cast<int>(vm.pane_slots.size());
+        auto& slot = vm.pane_slots.emplace_back();
+        slot.rect = rect;
+        if (!pane) continue;
+        slot.focused = pane == s.pane;
+        slot.target = pane == s.targetPane;
+        auto& tab = *pane->ActiveTab();
+        auto& view = slot.pane;
+        if (slot.focused) {
+            view = vm.pane;
+        } else {
+            FillAppPaneViewModel(s, view, *pane);
+            view.row_action_mask = vm.pane.row_action_mask;
+            view.cut_names = s.cutSelection.InFolder(tab.current_path);
+            s.home_catalog.Fill(view, &s.places);
+            view.network_discovery_disabled = vm.pane.network_discovery_disabled;
         }
-        vm.pane_slots.push_back(std::move(slot));
+        FillChangePane(s, tab, view, rect);
+        if (index == s.hoverPaneIndex) view.hover_index = s.hoverRow;
+        if (index == s.stripResizePane) {
+            if (s.stripResizing) view.column_strip.resize_column = s.stripResizeColumn;
+            if (s.stripHScrolling) view.column_strip.hscroll_pressed = true;
+        }
+        if (index == s.dropPaneIndex) {
+            view.drop_target_index = s.dropRow;
+            view.header_drop = s.dropHeader;
+        }
+        if (view.is_home || view.file_group_positions) {
+            const float maximum = s.renderer.MaxScrollForPane(view, rect);
+            tab.scroll_y = view.scroll_y = std::clamp(view.scroll_y, 0.0f, maximum);
+            if (slot.focused) {
+                vm.pane.scroll_y = view.scroll_y;
+                if (view.file_group_positions) s.scrollTargetY = std::min(s.scrollTargetY, maximum);
+            }
+        }
     }
 }
 // ---------------------------------------------------------------------------
@@ -1775,8 +1396,6 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
         s.sidebarQuickAccessHiddenMask, include_status, ProjectionSubmitter(s));
     vm_profile.Mark(profile::VmPhase::Base);
     vm.details_motion_sampled = true;
-    vm.pane.row_action_mask = app::RowActionMask(s.ctxMenuPrefs.builtin_hidden,
-        s.ctxMenuPrefs.BuiltinOrder(app::BuiltinMenuSurface::RowButtons));
     const auto command_context = BuildCommandContext(s);
     BuildToolbarCommandViews(s.appPrefs, command_context, vm);
     s.renderer.SetToolbarOrder(vm.toolbar_order);
@@ -1789,10 +1408,9 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
         toolbar_enabled[i] = app::IsCommandEnabled(toolbar_commands[i], command_context);
     vm_profile.Mark(profile::VmPhase::Commands);
     vm.operation_center_open = s.operationCenter && s.operationCenter->IsVisible();
-    for (const auto& task : CollectOperationCenterTasks(s)) {
-        if (task.active || task.phase == ops::OpPhase::Queued) ++vm.operation_count;
-        else if (task.phase == ops::OpPhase::Failed) vm.operation_failed = true;
-    }
+    const auto activity = OperationCenterActivity(s);
+    vm.operation_count = activity.count;
+    vm.operation_failed = activity.failed;
     vm_profile.Mark(profile::VmPhase::Operations);
     for (auto& group : vm.sidebar) {
         if (group.id == static_cast<int>(app::SidebarSectionId::QuickAccess)) {
@@ -1814,9 +1432,8 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
         }
     }
     vm_profile.Mark(profile::VmPhase::Sidebar);
-    app::FillWindowTabStrip(vm, s.window_tabs);
+    FillTabStripView(s, vm);
     vm_profile.Mark(profile::VmPhase::Tabs);
-    vm.show_pinned_tab_names = s.appPrefs.show_pinned_tab_names;
     vm.settings_list_smart_date = s.appPrefs.list_smart_date;
     vm.settings_list_zebra_rows = s.appPrefs.list_zebra_rows;
     vm.settings_list_size_bar = s.appPrefs.list_size_bar;
@@ -1840,20 +1457,7 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     vm_profile.Mark(profile::VmPhase::Other);
     if (include_status) FillStatusVm(s, vm);
     vm_profile.Mark(profile::VmPhase::Status);
-    // 1B-2 overlays: cut rows, drag feedback, breadcrumb hover.
-    if (!s.cutPaths.empty()) {
-        app::Tab* tab = ActiveTab(s);
-        if (tab && !tab->current_path.empty()) {
-            for (const auto& cutPath : s.cutPaths) {
-                if (fs::ParentPath(cutPath) != tab->current_path) continue;
-                const size_t slash = cutPath.find_last_of(L"\\/");
-                vm.pane.cut_names.insert(slash == std::wstring::npos
-                    ? cutPath : cutPath.substr(slash + 1));
-            }
-        }
-    }
     vm.pane.drop_target_index = s.dropRow;
-    vm.pane.rename_index = s.renameIndex;
     vm.address_editing = s.addressEditing;
     vm.address_searching = s.addressSearching;
     vm.address_search_current = s.addressSearchCurrent;
@@ -1910,45 +1514,6 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
         }
     }
     vm_profile.Mark(profile::VmPhase::Other);
-    // Title-bar tabs: emit the tentative drag order and slide offsets.
-    if (s.pane && !vm.tabs.empty()) {
-        const bool dragging = s.tabDragging && s.tabOrder.size() == vm.tabs.size();
-        if (dragging) {
-            std::vector<ui::TabView> reordered;
-            reordered.reserve(vm.tabs.size());
-            for (int idx : s.tabOrder) {
-                if (idx >= 0 && idx < static_cast<int>(vm.tabs.size()))
-                    reordered.push_back(std::move(vm.tabs[static_cast<size_t>(idx)]));
-            }
-            if (reordered.size() == vm.tabs.size()) vm.tabs = std::move(reordered);
-            for (int pos = 0; pos < static_cast<int>(s.tabOrder.size()); ++pos) {
-                if (s.tabOrder[pos] == s.tabDragIndex) { vm.tab_drag_index = pos; break; }
-            }
-            vm.tab_drag_x = s.tabDragFloatLeft;
-            vm.tab_drag_count = s.tabDragRunLen;
-            vm.tab_drag_chip = s.tabDragFromChip;
-            if (s.tabDragRunLen > 1) vm.tab_drag_index = s.tabDragRunPos;
-            const int origActive = static_cast<int>(s.window_tabs.active);
-            for (int pos = 0; pos < static_cast<int>(s.tabOrder.size()); ++pos) {
-                const bool isActive = s.tabOrder[pos] == origActive;
-                vm.tabs[static_cast<size_t>(pos)].active = isActive;
-                if (isActive) vm.active_tab = pos;
-            }
-        }
-        for (int pos = 0; pos < static_cast<int>(vm.tabs.size()); ++pos) {
-            const int orig = dragging ? s.tabOrder[pos] : pos;
-            if (orig < 0 || orig >= static_cast<int>(s.window_tabs.items.size())) continue;
-            const app::LayoutTab* key = s.window_tabs.items[static_cast<size_t>(orig)].get();
-            const auto off = s.tabOffsets.find(key);
-            if (off != s.tabOffsets.end())
-                vm.tabs[static_cast<size_t>(pos)].x_offset = off->second;
-        }
-        for (size_t gi = 0; gi < vm.tab_groups.size(); ++gi) {
-            const auto off = s.chipOffsets.find(vm.tab_groups[gi].id);
-            if (off != s.chipOffsets.end()) vm.tab_groups[gi].x_offset = off->second;
-        }
-    }
-    vm_profile.Mark(profile::VmPhase::Tabs);
     // Staging tray card stack: live window (top first) + exiting ghosts.
     {
         const auto entries = TrayDeckEntries(s.tray, static_cast<size_t>(TrayStackTop(s)),
@@ -2150,30 +1715,14 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     vm.hover_control_index = s.hoverControlIndex;
     vm.hover_sub_index = s.hoverSubIndex;
     vm.hover_pane_index = s.hoverPaneIndex;
-    vm.column_resize_pressed = s.columnResizing;
+    vm.column_resize_pressed = s.columnResize.drag.Active();
     vm.tooltip_text = s.tooltipText;
     vm.tooltip_x = static_cast<float>(s.hoverPoint.x);
     vm.tooltip_y = static_cast<float>(s.hoverPoint.y);
     vm_profile.Mark(profile::VmPhase::Other);
+    const auto& current = *s.pane->ActiveTab();
+    FillSettingsView(s, current, vm);
     FillPaneSlots(s, vm);
-    s.home_catalog.Fill(vm.pane, &s.places);
-    vm.pane.network_discovery_disabled = NetworkDiscoveryDisabled(s);
-    for (auto& slot : vm.pane_slots) {
-        s.home_catalog.Fill(slot.pane, &s.places);
-        slot.pane.network_discovery_disabled = vm.pane.network_discovery_disabled;
-        if (slot.pane.is_home || slot.pane.file_group_positions) {
-            const float maximum = s.renderer.MaxScrollForPane(slot.pane, slot.rect);
-            slot.pane.scroll_y = std::clamp(slot.pane.scroll_y, 0.0f, maximum);
-            const auto index = static_cast<int>(&slot - vm.pane_slots.data());
-            if (auto* pane = PaneAtSlot(s, index)) {
-                if (auto* tab = pane->ActiveTab()) tab->scroll_y = slot.pane.scroll_y;
-            }
-            if (slot.focused) {
-                vm.pane.scroll_y = slot.pane.scroll_y;
-                if (slot.pane.file_group_positions) s.scrollTargetY = std::min(s.scrollTargetY, maximum);
-            }
-        }
-    }
     if (vm.pane.is_home) {
         vm.status.status_text = l10n::Get(vm.pane.home_loading ? l10n::StringId::HomeLoading : l10n::StringId::Home);
         vm.status.selection_text.clear();
@@ -2184,36 +1733,11 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     vm.window_effect = ui::WindowEffectFromId(s.appPrefs.window_effect);
     vm.background_image = s.appPrefs.background_image;
     vm.wallpaper_visibility = s.appPrefs.wallpaper_visibility;
-    vm.settings_accent_hex = s.appPrefs.accent_rgb;
-    if (vm.settings_accent_hex.empty()) {
-        const auto color = s.accentColor;
-        const auto channel = [](float value) { return static_cast<unsigned>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f); };
-        wchar_t hex[8]{};
-        swprintf_s(hex, L"%02X%02X%02X", channel(color.r), channel(color.g), channel(color.b));
-        vm.settings_accent_hex = hex;
-    }
-    vm.settings_accent_system = s.appPrefs.accent_follow_system;
     vm.wallpaper_blur = s.appPrefs.wallpaper_blur;
     vm.safe_mode = s.safeMode;
-    const auto* settings_tab = ActiveTab(s);
-    const auto& input = s.settings_input;
-    if (IsSettingsTab(settings_tab) && input.tab == settings_tab->network_identity && input.page == s.settings.page()) {
-        if (input.keyboard && GetFocus() == s.hwnd) {
-            vm.settings_focus_region = input.focus.region;
-            vm.settings_focus_index = input.focus.index;
-            vm.settings_focus_sub_index = input.focus.sub_index;
-            vm.settings_focus_key = input.focus.path;
-        }
-        vm.settings_pressed_region = input.pressed.region;
-        vm.settings_pressed_index = input.pressed.index;
-        vm.settings_pressed_sub_index = input.pressed.sub_index;
-        vm.settings_pressed_bounds = input.pressed.control_bounds;
-    }
-    vm.archive_view = ActiveTab(s) && IsArchiveView(ActiveTab(s)->current_path);
-    vm.can_edit_archive = vm.archive_view && CanEditArchive(*ActiveTab(s));
-    const auto* group_tab = ActiveTab(s);
-    vm.can_group = group_tab && !group_tab->current_path.empty() &&
-        !fs::IsVirtualPath(group_tab->current_path) && !vm.archive_view;
+    vm.archive_view = IsArchiveView(current.current_path);
+    vm.can_edit_archive = vm.archive_view && CanEditArchive(current);
+    vm.can_group = !current.current_path.empty() && !fs::IsVirtualPath(current.current_path) && !vm.archive_view;
     vm.can_empty_recycle = vm.pane.is_recycle && !vm.pane.loading &&
         (!s.recycle_info.valid || s.recycle_info.items > 0);
     return vm;
@@ -2272,8 +1796,8 @@ std::wstring TooltipForHover(AppState& s) {
     case R::Tab: {
         if (!s.pane) return L"";
         int i = s.hoverControlIndex;
-        if (s.tabDragging && i >= 0 && i < static_cast<int>(s.tabOrder.size()))
-            i = s.tabOrder[static_cast<size_t>(i)];
+        if (s.tabDrag.active && i >= 0 && i < static_cast<int>(s.tabDrag.order.size()))
+            i = s.tabDrag.order[static_cast<size_t>(i)];
         if (i < 0 || i >= static_cast<int>(s.window_tabs.items.size()) ||
             !s.window_tabs.items[static_cast<size_t>(i)])
             return L"";
@@ -2404,6 +1928,12 @@ std::wstring TooltipForHover(AppState& s) {
     case R::PaneViewButton: return text(I::View);
     case R::FilterBox: return text(I::FilterCurrent);
     case R::FilterClear: return text(I::Clear);
+    case R::PaneErrorCopyDetails: return l10n::Pick(L"复制路径和错误详情", L"Copy path and error details");
+    case R::PaneErrorGoUp: return text(I::Up) + L"  Alt+↑";
+    case R::PaneEmptyRetry: {
+        const auto keys = app::CommandShortcutText(app::EffectiveCommandShortcut(app::CmdRefresh));
+        return text(I::LockedItemRetry) + (keys.empty() ? L"" : L"  " + keys);
+    }
     case R::Splitter: return text(I::ResizeSplit);
     case R::DetailsOpen: return text(I::Open);
     case R::DetailsStar: return text(I::Favorite);
@@ -2450,68 +1980,9 @@ std::wstring TooltipForHover(AppState& s) {
         if (tab && tab->snapshot && s.hoverControlIndex >= 0 &&
             s.hoverControlIndex < static_cast<int>(tab->EntryCount())) {
             const auto& entry = tab->EntryAt(s.hoverControlIndex);
-            std::wstring tooltip = pulse::format::DriveDisplayName(entry);
-            if (!entry.change_type_text.empty()) {
-                tooltip += L"  " + entry.change_type_text + L"  " + entry.full_path;
-                if (!entry.change_old_path.empty() && entry.change_old_path != entry.full_path)
-                    tooltip += L" (" + entry.change_old_path + L" → " + entry.full_path + L")";
-                return tooltip;
-            }
-            std::wstring full = entry.full_path;
-            if (full.empty() && !fs::IsVirtualPath(tab->current_path)) {
-                full = tab->current_path;
-                if (!full.empty() && !full.ends_with(L"\\")) full += L"\\";
-                full += entry.name;
-            }
-            if (entry.is_dir && !entry.change_record_only)
-                tooltip = pulse::path::KnownFolderDisplayName(full, tooltip);
-            const std::wstring name_only = tooltip;
-            if (app::IsUnderCloudFilesRoot(full)) {
-                const uint64_t modified = (static_cast<uint64_t>(entry.mtime.dwHighDateTime) << 32) | entry.mtime.dwLowDateTime;
-                tooltip += L"  " + l10n::Get(ui::CloudStatusLabel(entry.attrs,
-                    fs::CloudSyncProbe::Instance().Lookup(full, modified)));
-            }
-            // Narrow panes drop columns; keep their facts reachable on hover.
-            if (tab->EffectiveViewMode() == ui::ViewMode::Details) {
-                using K = ui::MainRenderer::ColumnKind;
-                const uint32_t shown = s.renderer.PaintedColumnMask(std::max(0, s.hoverPaneIndex));
-                auto hidden = [&](K kind) { return shown && !(shown & (1u << static_cast<uint32_t>(kind))); };
-                std::wstring view_kind;
-                app::ParsePulsePath(tab->current_path, &view_kind, nullptr);
-                const bool search = view_kind == L"search";
-                if (tab->FlatView()) {
-                    const auto relative = pulse::path::RelativeParentPath(tab->flat_view_root, full);
-                    if (!relative.empty()) tooltip.append(L"  ").append(relative);
-                }
-                if (search && hidden(K::Path) && !full.empty()) {
-                    const size_t slash = full.find_last_of(L'\\');
-                    if (slash != std::wstring::npos && slash > 0)
-                        tooltip += L"  " + full.substr(0, slash);
-                }
-                if (hidden(K::Date) && (entry.mtime.dwHighDateTime || entry.mtime.dwLowDateTime))
-                    tooltip += L"  " + pulse::l10n::Get(pulse::l10n::StringId::ColumnModified) + L" " +
-                               pulse::format::LocalFileTime(entry.mtime);
-                if (entry.drive_type != DRIVE_UNKNOWN)
-                    tooltip += L"  " + pulse::format::DriveTypeText(entry.drive_type);
-            }
-            if (const auto* indices = s.places.TagIndicesForPath(full); indices && !indices->empty()) {
-                tooltip += pulse::l10n::Get(pulse::l10n::StringId::TooltipTags).c_str();
-                bool first = true;
-                for (int index : *indices) {
-                    if (index < 0 || index >= static_cast<int>(s.places.tags.size())) continue;
-                    if (!first) tooltip += L"、";
-                    tooltip += s.places.tags[static_cast<size_t>(index)].name;
-                    first = false;
-                }
-            }
-            if (const app::StarredItem* starred = s.places.FindStarred(full);
-                starred && !starred->badge.empty()) {
-                tooltip += pulse::l10n::Get(pulse::l10n::StringId::TooltipBadge).c_str() + starred->badge;
-            }
-            // Ordinary rows without full_path are drawn from the displayed parent path.
-            const std::wstring truncation_key = full.empty() ? entry.name :
-                (entry.full_path.empty() ? pulse::path::FriendlyPathText(full) : full);
-            return tooltip == name_only && !s.renderer.NameWasTruncated(truncation_key, std::max(0, s.hoverPaneIndex)) ? L"" : tooltip;
+            return ui::FileRowTooltip(s.renderer, entry, {tab->current_path, tab->EffectiveViewMode(),
+                &s.places, app::IsUnderCloudFilesRoot, std::max(0, s.hoverPaneIndex),
+                tab->FlatView() ? &tab->flat_view_root : nullptr});
         }
         return L"";
     }

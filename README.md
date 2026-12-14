@@ -4,6 +4,16 @@ Pulse 是一款 Windows 文件管理器。你可以用多标签和多窗格同�
 
 本仓库是由 EternalLightning 维护的独立发行版，基于 jimmgreen 及其贡献者开发的 Pulse。[上游仓库](https://github.com/jimmgreen/pulse) · [来源与许可证](#来源与许可证)
 
+GPT-4 那会儿，我的编程能力还很青涩，写出来的代码常遭人嘲笑。那时我便暗暗发誓：总有一天，我要成为真正的天才程序员。
+时过境迁，我的编程水平突飞猛进。曾经困扰我几天的问题，如今片刻便能解决；以前想都不敢想的项目，现在也是信手拈来。
+偶尔我也会怀疑：我今天的成就，是否借助了太多外力？
+直到今天，我回顾来时的路——从 GPT-4，到 GPT-4o，5.6 Sol；
+从 Sonnet，到 Opus，deepseek，Kimi 3.1；
+再到如今的 6.3 Astra 持续模式。
+我换了一个又一个 AI，编程实力却始终稳步上升。
+那一刻，我终于释然了。
+工具一直在换，强的却一直是我，原来我早就是天才程序员了。
+
 ## 下载
 
 **[下载最新版](https://github.com/EternalLightning/pulse/releases/latest)** · [历史版本](https://github.com/EternalLightning/pulse/releases) · [反馈问题](https://github.com/EternalLightning/pulse/issues)
@@ -37,6 +47,14 @@ Pulse 是一款 Windows 文件管理器。你可以用多标签和多窗格同�
 ![同一列表中显示多个子目录的文件及其路径](docs/images/features/recursive-flat-view.png)
 
 </details>
+
+### 将剪贴板内容保存为文件
+
+复制一段文字或一张图片，在目标文件夹的空白处右键选择「粘贴为文件…」，输入名称并保存。文字默认以 UTF-8 保存，输入 `笔记` 会得到 `笔记.txt`，也可以直接输入 `笔记.md`。图片自动保存为静态 PNG，输入 `截图` 即可得到 `截图.png`。
+
+该命令随剪贴板内容显示，和「粘贴」共用右键菜单设置。复制文件后仍可按 Ctrl+V 正常粘贴。
+
+遇到同名文件时，选择「改名重试…」，也可以按 F6 后按 Enter。命名框会保留上次的输入，选中可修改的部分。剪贴板内容或目标位置已变化时，需重新发起粘贴。重试不会覆盖同名文件。
 
 ### 压缩包浏览与高级压缩
 

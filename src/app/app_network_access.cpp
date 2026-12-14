@@ -113,7 +113,7 @@ void PumpNetworkAccess(AppState& s) {
             if (result.error == NO_ERROR) StartLoadingPath(s, *tab, tab->current_path, PathLoadReason::NetworkRetry);
             else {
                 tab->pending_network_pin.clear();
-                tab->SetBannerTitle(app::BannerType::Other, l10n::Get(l10n::StringId::CannotOpen));
+                tab->SetListingFailure(result.error);
                 tab->banner_message = app::NetworkConnectErrorText(result.error);
                 if (tab->snapshot) tab->banner_message += L" (" + l10n::Get(l10n::StringId::CachedReadOnly) + L")";
             }

@@ -5,55 +5,73 @@
 
 #include "ui_renderer.h"
 #include "ui_renderer_internal.h"
-#include "animation_clock.h"
 #include "tooltip_layout.h"
 
 namespace pulse::ui {
 
-void MainRenderer::UpdateTooltipAnimation(const WindowViewModel& vm, uint64_t now, bool animate) {
+TooltipTarget TooltipTarget::FromWindow(const WindowViewModel& vm) {
     const bool suppressed = vm.change_popover.visible || !vm.drag_badge.empty() ||
         vm.tab_drag_index >= 0 || vm.tag_drag_group >= 0 || vm.sidebar_group_drag_id >= 0 ||
         vm.sidebar_pin_drag_index >= 0 || vm.address_search_scope_open || vm.address_search_options_open;
-    if (suppressed) {
-        tooltip_transition_.Tick(false, now, false, 120.0f);
-        tooltip_text_.clear();
+    return {vm.tooltip_text, {vm.tooltip_x, vm.tooltip_y}, vm.hover_region,
+        vm.hover_control_index, vm.hover_sub_index, suppressed};
+}
+
+void MainRenderer::ResetTooltip() {
+    tooltip_transition_ = {};
+    tooltip_text_.clear();
+    tooltip_layout_.reset();
+}
+
+void MainRenderer::UpdateTooltipAnimation(const TooltipTarget& target, uint64_t now, bool animate) {
+    if (target.suppressed) {
+        ResetTooltip();
         return;
     }
-    const bool visible = !vm.tooltip_text.empty();
-    const bool changed = visible && (tooltip_text_ != vm.tooltip_text ||
-        tooltip_hover_region_ != vm.hover_region || tooltip_control_index_ != vm.hover_control_index ||
-        tooltip_sub_index_ != vm.hover_sub_index);
+    const bool visible = !target.text.empty();
+    const bool changed = visible && (tooltip_text_ != target.text ||
+        tooltip_hover_region_ != target.region || tooltip_control_index_ != target.index ||
+        tooltip_sub_index_ != target.sub_index);
     if (changed) {
         // Replace one retained label atomically; old and new text never overlap.
-        tooltip_transition_.Tick(false, now, false, 100.0f);
-        tooltip_text_ = vm.tooltip_text;
-        tooltip_hover_region_ = vm.hover_region;
-        tooltip_control_index_ = vm.hover_control_index;
-        tooltip_sub_index_ = vm.hover_sub_index;
+        tooltip_transition_ = {};
+        tooltip_layout_.reset();
+        tooltip_text_ = target.text;
+        tooltip_hover_region_ = target.region;
+        tooltip_control_index_ = target.index;
+        tooltip_sub_index_ = target.sub_index;
     }
     if (visible) {
-        tooltip_x_ = vm.tooltip_x;
-        tooltip_y_ = vm.tooltip_y;
+        tooltip_x_ = target.point.x;
+        tooltip_y_ = target.point.y;
     }
-    // Tick samples the active curve before changing direction, so use that
-    // curve's duration even when this frame reverses the visibility target.
-    const float duration = tooltip_transition_.target > 0.0f ? 100.0f : 120.0f;
-    tooltip_transition_.Tick(visible, now, animate, duration);
-    if (!visible && !tooltip_transition_.Pending()) tooltip_text_.clear();
+    tooltip_transition_.TickHover(visible, now, animate, 100.0f, 120.0f);
+    if (!visible && !tooltip_transition_.Pending()) ResetTooltip();
     surface_animating_ |= tooltip_transition_.Pending();
 }
 
-void MainRenderer::DrawTooltip(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme) {
-    UpdateTooltipAnimation(vm, AnimationTimeMs(), motion_enabled_ && !IsHighContrast());
+void MainRenderer::DrawTooltip(const TooltipTarget& target, const D2D1_RECT_F& rect,
+                               const Theme& theme, uint64_t now, bool animate) {
+    if (target.text.empty() && tooltip_text_.empty()) return;
+    const bool moved = !target.text.empty() && (tooltip_x_ != target.point.x || tooltip_y_ != target.point.y);
+    UpdateTooltipAnimation(target, now, animate && motion_enabled_ && !IsHighContrast());
     const float opacity = tooltip_transition_.value;
     if (tooltip_text_.empty() || opacity <= 0.0f) return;
     auto* dc = compositor_->Dc();
-    auto* fmt = compositor_->SmallFormat();
-    ComPtr<IDWriteTextLayout> layout;
-    const auto bounds = MakeTooltipLayout(compositor_->DwriteFactory(), fmt, tooltip_text_, scale_,
-        rect, tooltip_x_, tooltip_y_, status_height_,
-        tooltip_hover_region_ == HitTestResult::StatusBarCancelSearch, &layout);
-    if (!layout.get()) return;
+    const bool above_status = tooltip_hover_region_ == HitTestResult::StatusBarCancelSearch;
+    // Moving inside the same row preserves the measured line breaks.
+    if (!tooltip_layout_.get() || tooltip_area_.left != rect.left || tooltip_area_.top != rect.top ||
+        tooltip_area_.right != rect.right || tooltip_area_.bottom != rect.bottom) {
+        tooltip_layout_.reset();
+        tooltip_area_ = rect;
+        tooltip_bounds_ = MakeTooltipLayout(compositor_->DwriteFactory(), compositor_->SmallFormat(),
+            tooltip_text_, scale_, rect, tooltip_x_, tooltip_y_, status_height_, above_status, &tooltip_layout_);
+    } else if (moved) {
+        tooltip_bounds_ = PlaceTooltip(rect, scale_, tooltip_x_, tooltip_y_, status_height_, above_status,
+            tooltip_bounds_.right - tooltip_bounds_.left, tooltip_bounds_.bottom - tooltip_bounds_.top);
+    }
+    if (!tooltip_layout_.get()) return;
+    const auto& bounds = tooltip_bounds_;
     const float bx = bounds.left, by = bounds.top;
     const float bw = bounds.right - bx, bh = bounds.bottom - by;
     const bool layered = opacity < 1.0f;
@@ -69,8 +87,8 @@ void MainRenderer::DrawTooltip(const WindowViewModel& vm, const D2D1_RECT_F& rec
         brStrokeCard_.get(), 1.0f);
     MakeBrush(dc, theme.text, brText_);
     const auto origin = D2D1::Point2F(bx + 10.0f * scale_, by + 6.0f * scale_);
-    if (IsHighContrast()) dc->DrawTextLayout(origin, layout.get(), brText_.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    else compositor_->DrawTextLayout(origin, layout.get(), brText_.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if (IsHighContrast()) dc->DrawTextLayout(origin, tooltip_layout_.get(), brText_.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    else compositor_->DrawTextLayout(origin, tooltip_layout_.get(), brText_.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     if (layered) dc->PopLayer();
 }
 

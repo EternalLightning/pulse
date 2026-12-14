@@ -18,6 +18,7 @@
 namespace pulse {
 
 struct AppState;
+namespace ui { struct WindowViewModel; }
 
 namespace app {
 
@@ -96,6 +97,7 @@ private:
 } // namespace app
 
 void StartDuplicateScan(AppState& s);
+void PopulateDuplicateSettings(AppState& s, ui::WindowViewModel& vm);
 void CancelDuplicateScan(AppState& s);
 void RecycleDuplicateGroup(AppState& s, size_t group);
 void RecycleAllDuplicateExtras(AppState& s);

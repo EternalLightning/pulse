@@ -326,9 +326,10 @@ float LayoutSettingsDuplicates(SettingsLayout& l, const WindowViewModel& vm, flo
     const std::wstring_view group_actions[] = {
         l10n::Get(I::DupIgnoreGroup), l10n::Get(I::DupDeleteExtras)
     };
-    for (size_t g = 0; g < vm.dup_groups.size(); ++g) {
+    const auto groups = vm.DuplicateGroups();
+    for (size_t g = 0; g < groups.size(); ++g) {
         const float files_top = y + 48 * scale;
-        const float delete_top = files_top + static_cast<float>(vm.dup_groups[g].files.size()) * file_height + 8 * scale;
+        const float delete_top = files_top + static_cast<float>(groups[g].files.size()) * file_height + 8 * scale;
         D2D1_RECT_F group_buttons[2]{};
         const float actions_bottom = LayoutSettingsActions(left, right, delete_top, scale,
             group_actions, 2, group_buttons, painter, true) - 8 * scale;
@@ -337,7 +338,7 @@ float LayoutSettingsDuplicates(SettingsLayout& l, const WindowViewModel& vm, flo
         l.dup_group_ignore.push_back(group_buttons[0]);
         l.dup_group_delete.push_back(group_buttons[1]);
         if (include_offscreen || VisibleInContent(card, l.content, 64 * scale)) {
-            for (size_t f = 0; f < vm.dup_groups[g].files.size(); ++f) {
+            for (size_t f = 0; f < groups[g].files.size(); ++f) {
                 const float top = files_top + static_cast<float>(f) * file_height;
                 l.dup_keep.push_back(D2D1::RectF(right - keep_width,
                     top + (files_below ? 36 : 4) * scale, right,

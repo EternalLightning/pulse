@@ -690,6 +690,8 @@ int main(int argc, char** argv) {
                         auto vm = fixture.Vm();
                         if (!screenshots_only) GeometryChecks(fixture, vm);
                         if (tab == 0) fixture.Render(vm, prefix + L"-pulse-controls.png");
+                        if (screenshots_only && tab == 1)
+                            fixture.Render(vm, prefix + L"-pulse-background-controls.png");
                         fixture.Reach(vm, [](const auto& l) { return l.pulse_preview; });
                         fixture.Render(vm, prefix + L"-pulse-preview-" + std::to_wstring(tab) + L".png");
                     }

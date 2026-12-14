@@ -19,6 +19,7 @@
 #include "../ops/operation_journal_paths.h"
 #include "drive_label_rename.h"
 #include "drive_change.h"
+#include "details_columns_ui.h"
 #include "../ops/archive.h"
 #include "../ops/drop_staging.h"
 #include "locked_operation_prompt.h"
@@ -382,6 +383,19 @@ static void SaveApplicationPreferences(AppState& s, HWND hwnd, bool save_window)
     s.places.Save();
     s.ctxMenuPrefs.Save();
     s.appPrefs.Save();
+}
+
+static void CloseWindowMailboxes(AppState& s) {
+    CloseCloudTasks(s);
+    if (s.shell_verbs_mailbox) s.shell_verbs_mailbox->Close();
+    if (s.shell_registry_mailbox) s.shell_registry_mailbox->Close();
+    if (s.clipboard_paste_mailbox) s.clipboard_paste_mailbox->Close();
+    if (s.details_attribute_mailbox) s.details_attribute_mailbox->Close();
+    CloseLinkCreation(s);
+    if (s.shortcut_drop_mailbox) s.shortcut_drop_mailbox->Close();
+    if (s.external_open_mailbox) s.external_open_mailbox->Close();
+    if (s.dup_volumes_mailbox) s.dup_volumes_mailbox->Close();
+    if (s.display_alias_search_mailbox) s.display_alias_search_mailbox->Close();
 }
 
 constexpr UINT kRunArchiveShellAction = WM_APP + 115;
@@ -1109,6 +1123,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     case WM_DPICHANGED: {
+        EndColumnResize(*s);
         s->scale = (float)HIWORD(wParam) / 96.0f;
         RECT* rc = reinterpret_cast<RECT*>(lParam);
         SetWindowPos(hwnd, nullptr, rc->left, rc->top,
@@ -1203,15 +1218,19 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         break;
 
     case WM_ACTIVATE:
-        if (s && LOWORD(wParam) == WA_INACTIVE) CancelSettingsPointer(*s);
-        if (s && LOWORD(wParam) != WA_INACTIVE) s->core.windows.Touch(hwnd);
-        if (s && LOWORD(wParam) == WA_INACTIVE)
-            HandleMouseLeave(s, hwnd, WM_MOUSELEAVE, 0, 0);
-        if (s && s->menu && LOWORD(wParam) == WA_INACTIVE)
-            s->menu->DismissForDeactivation(reinterpret_cast<HWND>(lParam));
-        if (s && s->operationCenter && LOWORD(wParam) == WA_INACTIVE)
-            s->operationCenter->DismissForDeactivation(reinterpret_cast<HWND>(lParam));
-        if (s) s->renderer.NotifyPreviewActivate(LOWORD(wParam) != WA_INACTIVE);
+        if (s) {
+            const bool active = LOWORD(wParam) != WA_INACTIVE;
+            if (active) {
+                s->core.windows.Touch(hwnd);
+            } else {
+                CancelSettingsPointer(*s);
+                HandleMouseLeave(s, hwnd, WM_MOUSELEAVE, 0, 0);
+                const auto next = reinterpret_cast<HWND>(lParam);
+                if (s->menu) s->menu->DismissForDeactivation(next);
+                if (s->operationCenter) s->operationCenter->DismissForDeactivation(next);
+            }
+            s->renderer.NotifyPreviewActivate(active);
+        }
         break;
 
     case WM_ACTIVATEAPP:
@@ -1237,6 +1256,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_SIZE: {
         if (s) {
+            EndColumnResize(*s);
             CancelSettingsPointer(*s);
             if (s->operationCenter) s->operationCenter->Hide(false);
             s->compositor.Resize(LOWORD(lParam), HIWORD(lParam));
@@ -1436,14 +1456,14 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_SETCURSOR: {
         if (!s || LOWORD(lParam) != HTCLIENT) break;
-        if (s->starDragActive || s->tagDragActive || s->tabDragging) {
+        if (s->starDragActive || s->tagDragActive || s->tabDrag.active) {
             SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
             return TRUE;
         }
         POINT pt{};
         GetCursorPos(&pt);
         ScreenToClient(hwnd, &pt);
-        if (s->sidebarResizing || SidebarResizeHit(*s, pt.x, pt.y)) {
+        if (s->sidebarResizing || s->columnResize.drag.Active() || SidebarResizeHit(*s, pt.x, pt.y)) {
             SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
             return TRUE;
         }
@@ -1475,12 +1495,8 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
             return TRUE;
         }
-        if (s->detailsPanelResizing || hit.region == ui::HitTestResult::DetailsResize) {
-            SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-            return TRUE;
-        }
-        if (s->columnResizing || hit.region == ui::HitTestResult::ColumnDivider ||
-            s->stripResizing || hit.region == ui::HitTestResult::ColumnStripDivider) {
+        if (s->detailsPanelResizing || s->stripResizing || hit.region == ui::HitTestResult::DetailsResize ||
+            hit.region == ui::HitTestResult::ColumnDivider || hit.region == ui::HitTestResult::ColumnStripDivider) {
             SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
             return TRUE;
         }
@@ -1943,16 +1959,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_NCDESTROY:
         // WM_CREATE failure can bypass the normal WM_DESTROY cleanup path.
         if (s) {
-            CloseCloudTasks(*s);
-            if (s->shell_verbs_mailbox) s->shell_verbs_mailbox->Close();
-            if (s->shell_registry_mailbox) s->shell_registry_mailbox->Close();
-            if (s->clipboard_paste_mailbox) s->clipboard_paste_mailbox->Close();
-            if (s->details_attribute_mailbox) s->details_attribute_mailbox->Close();
-            CloseLinkCreation(*s);
-            if (s->shortcut_drop_mailbox) s->shortcut_drop_mailbox->Close();
-            if (s->external_open_mailbox) s->external_open_mailbox->Close();
-            if (s->dup_volumes_mailbox) s->dup_volumes_mailbox->Close();
-            if (s->display_alias_search_mailbox) s->display_alias_search_mailbox->Close();
+            CloseWindowMailboxes(*s);
             s->core.windows.Remove(hwnd);
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1982,16 +1989,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             const bool last_window = s->core.windows.Count() == 0;
             AppState* next_owner = !last_window && was_global_owner
                 ? s->core.windows.MostRecent() : nullptr;
-            CloseCloudTasks(*s);
-            if (s->shell_verbs_mailbox) s->shell_verbs_mailbox->Close();
-            if (s->shell_registry_mailbox) s->shell_registry_mailbox->Close();
-            if (s->clipboard_paste_mailbox) s->clipboard_paste_mailbox->Close();
-            if (s->details_attribute_mailbox) s->details_attribute_mailbox->Close();
-            CloseLinkCreation(*s);
-            if (s->shortcut_drop_mailbox) s->shortcut_drop_mailbox->Close();
-            if (s->external_open_mailbox) s->external_open_mailbox->Close();
-            if (s->dup_volumes_mailbox) s->dup_volumes_mailbox->Close();
-            if (s->display_alias_search_mailbox) s->display_alias_search_mailbox->Close();
+            CloseWindowMailboxes(*s);
             StopUiScheduling(*s);
             // Destruction paths used by tests also save only after operations settle.
             if (s->exit_thread.joinable()) s->exit_thread.join();

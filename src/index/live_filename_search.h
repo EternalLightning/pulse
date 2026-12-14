@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "../model/search_expression.h"
+#include "../model/filename_match.h"
 #include "index_types.h"
 #include "search_result_merge.h"
 #include "persistent_index_policy.h"
@@ -41,24 +41,8 @@ inline std::wstring TransientFilenameSearchRoot(const std::wstring& path) {
 inline bool MatchLiveFilename(const Hit& hit, const CompiledQuery& query, bool folders_only,
                               std::wstring_view alternate_name = {}) {
     if (folders_only && !hit.is_dir) return false;
-    if (query.groups.empty()) return true;
-    for (const auto& group : query.groups) {
-        bool matched = true;
-        for (const auto& term : group) {
-            const auto accepts = [](bool value, bool negate) { return value != negate; };
-            if ((!term.exts.empty() && !accepts(MatchExt(hit.name.data(), static_cast<uint32_t>(hit.name.size()), term), term.ext_not)) ||
-                (term.size_how != SizeHow::Any && !accepts(MatchSize(hit.size, term), term.size_not)) ||
-                (term.date_how != DateHow::Any && !accepts(hit.mtime && MatchDate(hit.mtime, term), term.date_not))) { matched = false; break; }
-            const bool name = term.name_how == NameHow::Any || (term.name_in_path
-                ? MatchPath(hit.path, term)
-                : MatchName(hit.name.data(), static_cast<uint32_t>(hit.name.size()), term) ||
-                    (!alternate_name.empty() && MatchName(alternate_name.data(),
-                        static_cast<uint32_t>(alternate_name.size()), term)));
-            if (!MatchNameAndType(name, hit.is_dir, term)) { matched = false; break; }
-        }
-        if (matched) return true;
-    }
-    return false;
+    return MatchFilename(query, {hit.name, hit.is_dir, hit.size, hit.mtime, alternate_name},
+                         [&]() -> std::wstring_view { return hit.path; });
 }
 
 // Runs entirely on a cancellable background thread. Each publication replaces

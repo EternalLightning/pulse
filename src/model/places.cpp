@@ -695,34 +695,32 @@ int PlacesCatalog::FindWorkspaceForPath(const std::wstring& path) const {
 }
 
 int PlacesCatalog::PinWorkspace(const std::wstring& root, const std::wstring& name, int layout,
-                                const std::vector<std::wstring>& pane_paths,
-                                const std::vector<ViewMode>& pane_views, int focused_pane) {
-    const std::wstring n = Norm(root);
-    auto paths = pane_paths;
-    if (paths.empty()) paths.push_back(n);
-    focused_pane = std::clamp(focused_pane, 0, static_cast<int>(paths.size()) - 1);
-    paths[static_cast<size_t>(focused_pane)] = n;
-    int existing = FindWorkspace(n);
-    if (existing >= 0) {
-        UpdateWorkspaceSnapshot(existing, layout, paths, pane_views, focused_pane);
-        if (!name.empty()) workspaces[static_cast<size_t>(existing)].name = name;
-        active_workspace = existing;
-        Save();
-        return existing;
+                                std::vector<std::wstring> pane_paths,
+                                std::vector<ViewMode> pane_views, int focused_pane) {
+    const std::wstring normalized = Norm(root);
+    if (pane_paths.empty()) pane_paths.emplace_back();
+    focused_pane = std::clamp(focused_pane, 0, static_cast<int>(pane_paths.size()) - 1);
+    pane_paths[static_cast<size_t>(focused_pane)] = normalized;
+    if (pane_views.size() < pane_paths.size()) pane_views.resize(pane_paths.size(), ViewMode::Details);
+
+    int index = FindWorkspace(normalized);
+    if (index < 0) {
+        Workspace workspace;
+        workspace.root = normalized;
+        workspace.name = name.empty() ? FolderTitle(normalized) : name;
+        index = static_cast<int>(workspaces.size());
+        workspaces.push_back(std::move(workspace));
+    } else if (!name.empty()) {
+        workspaces[static_cast<size_t>(index)].name = name;
     }
-    Workspace w;
-    w.root = n;
-    w.name = name.empty() ? FolderTitle(n) : name;
-    w.layout = layout;
-    w.pane_paths = std::move(paths);
-    w.pane_views = pane_views;
-    w.focused_pane = focused_pane;
-    while (w.pane_views.size() < w.pane_paths.size())
-        w.pane_views.push_back(ViewMode::Details);
-    workspaces.push_back(std::move(w));
-    active_workspace = static_cast<int>(workspaces.size()) - 1;
+    auto& workspace = workspaces[static_cast<size_t>(index)];
+    workspace.layout = layout;
+    workspace.pane_paths = std::move(pane_paths);
+    workspace.pane_views = std::move(pane_views);
+    workspace.focused_pane = focused_pane;
+    active_workspace = index;
     Save();
-    return active_workspace;
+    return index;
 }
 
 bool PlacesCatalog::RenameWorkspace(const std::wstring& root, const std::wstring& raw_name) {
@@ -752,20 +750,6 @@ bool PlacesCatalog::UnpinWorkspace(int index) {
 
 bool PlacesCatalog::UnpinWorkspace(const std::wstring& root) {
     return UnpinWorkspace(FindWorkspace(root));
-}
-
-void PlacesCatalog::UpdateWorkspaceSnapshot(int index, int layout,
-                                            const std::vector<std::wstring>& pane_paths,
-                                            const std::vector<ViewMode>& pane_views, int focused_pane) {
-    if (index < 0 || index >= static_cast<int>(workspaces.size())) return;
-    auto& w = workspaces[static_cast<size_t>(index)];
-    w.layout = layout;
-    w.pane_paths = pane_paths;
-    w.pane_views = pane_views;
-    w.focused_pane = w.pane_paths.empty() ? 0 :
-        std::clamp(focused_pane, 0, static_cast<int>(w.pane_paths.size()) - 1);
-    while (w.pane_views.size() < w.pane_paths.size())
-        w.pane_views.push_back(ViewMode::Details);
 }
 
 int PlacesCatalog::FindNetwork(const std::wstring& unc) const {

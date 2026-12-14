@@ -75,7 +75,8 @@ public:
     }
 
     template<class Draw>
-    void Icon(ID2D1DeviceContext* dc, const std::wstring& key, D2D1_RECT_F bounds, int source, Draw draw) {
+    void Icon(ID2D1DeviceContext* dc, const std::wstring& key, D2D1_RECT_F bounds, int source, Draw draw,
+              ID2D1Bitmap* shell_icon = nullptr) {
         if (!Capturing()) { draw(); return; }
         if (!Intersects(bounds, viewport_)) return;
         if (incoming_.icons.size() >= kMaxIcons) {
@@ -89,7 +90,12 @@ public:
         Picture picture;
         picture.bounds = picture.image_bounds = bounds;
         picture.source = source;
-        if (!Record(dc, picture.commands, draw)) {
+        // An ordinary Shell icon already is a complete immutable image.
+        // Keep a reference instead of recording a one-command list per row.
+        if (shell_icon) {
+            shell_icon->AddRef();
+            picture.shell_icon.p = shell_icon;
+        } else if (!Record(dc, picture.commands, draw)) {
             capture_icons_ = false;
             draw();
             return;
@@ -101,7 +107,7 @@ public:
     void Paint(ID2D1DeviceContext* dc, const std::wstring& identity, ViewMode mode,
                D2D1_RECT_F viewport, D2D1_POINT_2F scroll, uint64_t revision,
                uint64_t now, bool animate, bool direct, Draw draw, uint64_t mode_revision = 0,
-               uint64_t frame_signature = 0, bool allow_reuse = true) {
+               uint64_t frame_signature = 0, bool allow_reuse = true, bool navigating = false) {
         if (!animate) { Reset(); draw(); return; }
         const bool input_changed = initialized_ && mode_revision != mode_revision_;
         const bool scroll_changed = scroll.x != scroll_.x || scroll.y != scroll_.y;
@@ -151,7 +157,7 @@ public:
         const float remaining = 1.0f - linear_;
         progress_ = direct_ ? 1.0f - remaining * remaining * remaining : linear_ * linear_ * (3.0f - 2.0f * linear_);
         if (linear_ >= 1.0f) { pending_ = false; previous_ = {}; }
-        reused_ = pending_ && frame_signature && allow_reuse && frame_signature == frame_signature_ &&
+        reused_ = (pending_ || navigating) && frame_signature && allow_reuse && frame_signature == frame_signature_ &&
             current_.valid && current_.decoration.get();
         if (!reused_) {
             incoming_ = {};
@@ -196,6 +202,7 @@ public:
 private:
     struct Picture {
         ComPtr<ID2D1CommandList> commands;
+        ComPtr<ID2D1Bitmap> shell_icon;
         std::shared_ptr<ImageCacheCharge> bitmap_charge;
         ComPtr<ID2D1Bitmap1> bitmap;
         D2D1_RECT_F bitmap_source{};
@@ -231,7 +238,7 @@ private:
         std::vector<Picture*> pictures;
         slices.reserve(frame.icons.size()); pictures.reserve(frame.icons.size());
         for (auto& [_, picture] : frame.icons) {
-            if (picture.bitmap.get()) continue;
+            if (picture.bitmap.get() || picture.shell_icon.get()) continue;
             slices.push_back({picture.commands.get(), picture.image_bounds, {}, {}, {}});
             pictures.push_back(&picture);
         }
@@ -260,6 +267,10 @@ private:
             picture.image_bounds.bottom - picture.image_bounds.top);
     }
     static void ShareImage(Picture& destination, const Picture& source) {
+        auto* icon = source.shell_icon.get();
+        if (icon) icon->AddRef();
+        destination.shell_icon.reset();
+        destination.shell_icon.p = icon;
         auto* image = source.commands.get();
         if (image) image->AddRef();
         destination.commands.reset();
@@ -300,6 +311,11 @@ private:
                             bool picture_opacity = true) {
         const auto original = picture.image_bounds;
         if (original.right <= original.left || original.bottom <= original.top || opacity <= 0) return;
+        if (picture.shell_icon.get()) {
+            dc->DrawBitmap(picture.shell_icon.get(), &bounds, opacity * (picture_opacity ? picture.opacity : 1.0f),
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+            return;
+        }
         if (picture.bitmap.get()) {
             dc->DrawBitmap(picture.bitmap.get(), &bounds, opacity * (picture_opacity ? picture.opacity : 1.0f),
                 D2D1_INTERPOLATION_MODE_LINEAR, &picture.bitmap_source, nullptr);

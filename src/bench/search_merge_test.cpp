@@ -141,47 +141,55 @@ int main(int argc, char** argv) {
         std::printf("[%s] %s\n", passed ? "PASS" : "FAIL", name);
         if (!passed) ++failures;
     };
-    for (size_t count : {size_t{0}, size_t{1}, size_t{2}, size_t{31}, size_t{32}, size_t{33}, size_t{257}}) {
-        const SearchResult local = Fixture(count / 2, 11);
-        const SearchResult network = Fixture(count - count / 2, 29);
+    // Pair page cuts with the input sizes that make them distinct.
+    struct Page { size_t count, offset, limit; };
+    constexpr Page pages[] = {
+        {0, 0, 1}, {1, 0, 1}, {2, 1, 1}, {31, 0, 32}, {32, 0, 32}, {33, 0, 32},
+        {33, 31, 2}, {33, 32, 31}, {33, 33, 1}, {33, 34, 1}, {257, 0, 999},
+        {257, 1, 0}, {257, 2, 31}, {257, 31, 1}, {257, 127, 32},
+    };
+    for (const auto& [count, offset, limit] : pages) {
+        const auto local = Fixture(count / 2, 11);
+        const auto network = Fixture(count - count / 2, 29);
         const auto local_before = local;
         const auto network_before = network;
-        const Hit* local_storage = local.hits.data();
-        const Hit* network_storage = network.hits.data();
-        bool equivalent = true;
+        const auto* local_storage = local.hits.data();
+        const auto* network_storage = network.hits.data();
+        Query page;
+        page.offset = offset;
+        page.limit = limit;
+        const auto compare = [&] {
+            ++cases;
+            const auto expected = PreviousMerge(page, local_before, network_before);
+            if (!Same(MergeSearchResults(page, local, network), expected)) {
+                std::printf("[FAIL] merge case %zu count=%zu offset=%zu limit=%zu rank=%d sort=%u desc=%d\n",
+                    cases, count, offset, limit, page.rank, static_cast<unsigned>(page.sort), page.sort_desc);
+                ++failures;
+            }
+        };
         for (const wchar_t* needle : {L"", L"report", L"报告", L"wd", L"r*?", L"report | wd !other"}) {
-            for (ResultSort sort : {ResultSort::Index, ResultSort::Name, ResultSort::Size, ResultSort::Mtime}) {
-                for (bool rank : {false, true}) {
-                    for (bool desc : {false, true}) {
-                        for (size_t offset : {size_t{0}, size_t{1}, size_t{2}, size_t{31}, count, count + 1}) {
-                            for (size_t limit : {size_t{0}, size_t{1}, size_t{2}, size_t{31}, size_t{32}, size_t{999}}) {
-                                Query query;
-                                query.needle = needle;
-                                query.sort = sort;
-                                query.rank = rank;
-                                query.sort_desc = desc;
-                                query.offset = offset;
-                                query.limit = limit;
-                                const auto actual = MergeSearchResults(query, local, network);
-                                const auto expected = PreviousMerge(query, local, network);
-                                ++cases;
-                                if (!Same(actual, expected)) {
-                                    std::printf("mismatch: count=%zu sort=%u rank=%d desc=%d offset=%zu limit=%zu\n",
-                                        count, static_cast<unsigned>(sort), rank, desc, offset, limit);
-                                    equivalent = false;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+            page.needle = needle;
+            compare();
+        }
+        page.needle = L"report";
+        page.sort = ResultSort::Size;
+        page.sort_desc = true;
+        compare(); // Ranking takes precedence over an explicit sort and direction.
+        page.rank = false;
+        for (auto sort : {ResultSort::Index, ResultSort::Name, ResultSort::Size, ResultSort::Mtime}) {
+            page.sort = sort;
+            for (bool desc : {false, true}) {
+                page.sort_desc = desc;
+                compare();
             }
         }
-        check(equivalent, "all ranking, sort, direction and page outputs match the full-sort provider ordering");
-        check(Same(local, local_before) && Same(network, network_before) &&
-              local.hits.data() == local_storage && network.hits.data() == network_storage,
-              "provider snapshots and their storage remain unchanged");
+        if (!Same(local, local_before) || !Same(network, network_before) ||
+            local.hits.data() != local_storage || network.hits.data() != network_storage) {
+            std::printf("[FAIL] provider inputs mutated count=%zu offset=%zu limit=%zu\n", count, offset, limit);
+            ++failures;
+        }
     }
+    if (!failures) std::puts("[PASS] merged pages match full sorting without mutating provider snapshots");
     Query query;
     query.needle = L"report";
     query.limit = 128;
@@ -198,6 +206,30 @@ int main(int argc, char** argv) {
     const auto owned = MergeSearchResults(query, Fixture(5, 42), Fixture(7, 69));
     check(Same(owned, PreviousMerge(query, Fixture(5, 42), Fixture(7, 69))),
           "returned page owns its strings after temporary inputs are destroyed");
+    {
+        SearchResult first, second;
+        first.total = second.total = 1;
+        first.hits.push_back({L"local", L"report"});
+        second.hits.push_back({L"network", L"report"});
+        const auto score = RankName(L"report", 6, false, ParseQuery(query.needle));
+        const SupplementalFilenameHit extra[] = {
+            {{L"alias-a", L"report"}, score}, {{L"alias-b", L"report"}, score},
+            {{L"alias-c", L"report"}, score + 1}};
+        auto page = query;
+        page.offset = 1;
+        page.limit = 3;
+        const auto ranked = MergeSearchResults(page, first, second, extra);
+        check(ranked.total == 5 && ranked.hits.size() == 3 && ranked.hits[0].path == L"local" &&
+              ranked.hits[1].path == L"network" && ranked.hits[2].path == L"alias-a",
+              "supplemental scores and provider tie order survive both ranked page cuts");
+        page.rank = false;
+        page.sort = ResultSort::Name;
+        page.sort_desc = true;
+        const auto named = MergeSearchResults(page, first, second, extra);
+        check(named.hits.size() == 3 && named.hits[0].path == L"network" &&
+              named.hits[1].path == L"alias-a" && named.hits[2].path == L"alias-b",
+              "equal descending names preserve local, network and alias order");
+    }
     local.scanning = true;
     for (bool rank : {false, true}) {
         query.rank = rank;

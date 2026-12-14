@@ -19,7 +19,7 @@ $checks = @(
     @{ Name = 'pulse_default_file_manager_test'; Args = @() },
     @{ Name = 'pulse_entry_order_hold_test'; Args = @() },
     @{ Name = 'pulse_quick_access_badges_test'; Args = @() },
-    @{ Name = 'pulse_sidebar_scrollbar_fade_test'; Args = @() },
+    @{ Name = 'pulse_pane_animation_test'; Args = @() },
     @{ Name = 'pulse_child_edit_test'; Args = @() },
     @{ Name = 'pulse_menu_text_test'; Args = @((Join-Path $output 'menu')) },
     @{ Name = 'pulse_dialog_edit_integration_test'; Args = @() },

@@ -34,9 +34,10 @@ struct EngineTestAccess {
         e.AddForTest(L"C:\\B\\item-dir\\item-child.txt", L"", false, 40);
     }
     static bool Cached(const Engine& e, const Query& q, size_t total) {
-        return e.cache_epoch_ == e.filter_epoch_ && e.cache_raw_ == q.needle &&
-            e.cache_path_prefix_ == q.path_prefix && e.cache_folders_only_ == q.folders_only &&
-            e.cache_set_ && e.cache_set_->universe == e.LiveCount() && e.cache_set_->total == total;
+        const auto& cache = e.cache_;
+        return cache && cache->epoch == e.filter_epoch_ && cache->needle == q.needle &&
+            cache->path_prefix == q.path_prefix && cache->folders_only == q.folders_only &&
+            cache->matches.universe == e.LiveCount() && cache->matches.total == total;
     }
     static bool Same(const SearchResult& a, const SearchResult& b) {
         if (a.total != b.total || a.hits.size() != b.hits.size() || a.incomplete != b.incomplete) return false;
@@ -162,7 +163,7 @@ struct EngineTestAccess {
         Check(e.Search(q, nullptr, 0, allow).total == 5 && Cached(e, q, 5), "leaving folder scope restores all matching entries");
         q = QueryFor(L"item size:>15");
         Check(e.Search(q, nullptr, 0, allow).total == 3, "attribute query primes the raw cache");
-        const auto count = e.LiveCount(); const auto epoch = e.cache_epoch_;
+        const auto count = e.LiveCount(); const auto epoch = e.cache_->epoch;
         e.AddForTest(L"C:\\A\\item-alpha.txt", L"", false, 50);
         Check(e.LiveCount() == count && e.filter_epoch_ != epoch &&
             e.Search(q, nullptr, 0, allow).total == 4 && Cached(e, q, 4), "same-node-count attribute update invalidates candidates by index epoch");
@@ -171,12 +172,32 @@ struct EngineTestAccess {
         e.AddForTest(L"C:\\B\\item-new.txt", L"", false, 1);
         Check(e.Search(q, nullptr, 0, allow).total == 1 && Cached(e, q, 1), "added entry invalidates an empty cached result");
     }
+    static void CalendarRollover() {
+        Engine e;
+        const auto today = QueryFor(L"dm:today");
+        const auto midnight = ParseQuery(today.needle).groups[0][0].date_lo;
+        e.AddForTest(L"C:\\A\\before.txt", L"", false, 1, midnight - 1);
+        e.AddForTest(L"C:\\A\\after.txt", L"", false, 1, midnight);
+        const auto previous = e.Search(QueryFor(L"dm:yesterday"));
+        Check(previous.total == 1 && previous.hits.size() == 1 && previous.hits.front().name == L"before.txt",
+            "yesterday ends before local midnight");
+        // Yesterday's range and matches are exactly what dm:today cached before midnight.
+        auto prior = std::make_shared<Engine::SearchCache>(*e.cache_);
+        prior->needle = today.needle;
+        e.cache_ = std::move(prior);
+        SearchDiagnostics diagnostics{};
+        const auto current = e.Search(today, nullptr, 0, {}, {}, &diagnostics);
+        Check(!diagnostics.cache_hit && current.total == 1 && current.hits.size() == 1 && current.hits.front().name == L"after.txt",
+            "an unchanged relative date query refreshes its candidates across midnight");
+        const auto repeated = e.Search(today, nullptr, 0, {}, {}, &diagnostics);
+        Check(diagnostics.cache_hit && Same(current, repeated), "an unchanged date range reuses its candidates");
+    }
     static void Stopping() {
         Engine e; Build(e); const auto q = QueryFor();
         std::atomic<uint32_t> latest{8};
         size_t calls = 0, probes = 0;
         const auto cancelled_before = e.Search(q, &latest, 7, [&](const auto&) { ++calls; return true; });
-        Check(cancelled_before.total == 0 && calls == 0 && e.cache_epoch_ == 0, "already cancelled query does not collect or authorize candidates");
+        Check(cancelled_before.total == 0 && calls == 0 && !e.cache_, "already cancelled query does not collect or authorize candidates");
         latest = 7;
         const auto cancelled = e.Search(q, &latest, 7, [&](const auto&) { ++calls; latest = 8; return true; },
             [&] { ++probes; return false; });
@@ -209,6 +230,10 @@ struct EngineTestAccess {
             set.ForEachWhile([&](int32_t id) { visited.push_back(id); return visited.size() < 3; });
             Check(visited == std::vector<int32_t>({1, 63, 64}), universe < 65536 ?
                 "sparse traversal truly breaks on stop" : "dense traversal breaks across bitset words on stop");
+            visited.clear();
+            set.ForEachWhile([&](int32_t id) { visited.push_back(id); return true; }, 2);
+            Check(visited == std::vector<int32_t>({64, 129}), universe < 65536 ?
+                "sparse offset skips entries" : "dense offset skips set bits across words");
         }
         Engine e;
         const auto root = e.AddNodeLocked(e.live_, -1, L"C:", Engine::kFlagDir, 0, 0, 0, true);
@@ -221,7 +246,7 @@ struct EngineTestAccess {
         const auto first = e.Search(q, nullptr, 0, [&](const auto&) { ++calls; return true; },
             [&] { ++probes; return calls == 3; });
         const auto cold_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
-        Check(first.total == 3 && first.incomplete && calls == 3 && probes == 4 && Cached(e, q, 70000) && e.cache_set_->dense,
+        Check(first.total == 3 && first.incomplete && calls == 3 && probes == 4 && Cached(e, q, 70000) && e.cache_->matches.dense,
             "dense 70000-candidate response stops after three checks and retains all raw candidates");
         calls = probes = 0;
         const auto warm_begin = std::chrono::steady_clock::now();
@@ -239,6 +264,41 @@ struct EngineTestAccess {
         Check(complete.total == 0 && !complete.incomplete && calls == 70000,
             "70000 ordinary denials complete rather than masquerading as a stop signal");
         std::cout << "[METRIC] synthetic_dense_all_denied_us=" << all_denied_us << " candidates=" << calls << '\n';
+    }
+    static void SearchPages() {
+        Engine e;
+        const auto root = e.AddNodeLocked(e.live_, -1, L"C:", Engine::kFlagDir);
+        std::vector<uint64_t> expected;
+        // Cross the parallel scan threshold with holes and a partial last word.
+        for (int i = 0; i < 250037; ++i) {
+            const bool match = i % 7 != 0;
+            const auto name = std::to_wstring(1000000 + i) + (match ? L".txt" : L".log");
+            e.AddNodeLocked(e.live_, root, name, 0, 0, i);
+            if (match) expected.push_back(i);
+        }
+        auto q = QueryFor(L"ext:txt");
+        q.limit = 67;
+        const auto page_matches = [&](size_t offset) {
+            q.offset = offset;
+            const auto page = e.Search(q);
+            const size_t count = (std::min)(q.limit, expected.size() - (std::min)(offset, expected.size()));
+            if (page.total != expected.size() || page.hits.size() != count) return false;
+            for (size_t i = 0; i < count; ++i)
+                if (page.hits[i].size != expected[offset + i]) return false;
+            return true;
+        };
+        for (bool desc : {false, true}) {
+            q.sort_desc = desc;
+            if (desc) std::reverse(expected.begin(), expected.end());
+            Check(page_matches(0) && page_matches(63) && page_matches(expected.size() / 2) &&
+                  page_matches(expected.size() - 3) && page_matches(expected.size() + 1),
+                  desc ? "descending bitmap pages mirror only the requested rows" :
+                         "parallel matches retain index order at page boundaries");
+        }
+        std::reverse(expected.begin(), expected.end());
+        q.rank = true;
+        Check(page_matches(63) && page_matches(expected.size() - 3),
+              "equal scores keep node order on intermediate and short final pages");
     }
     static void AuthorizationLockScope() {
         Engine e; Build(e); const auto q = QueryFor();
@@ -422,8 +482,10 @@ int main() {
     A::RawCacheAndCallers();
     A::IndexedNamesWithoutFileAccess();
     A::ScopeAndEpoch();
+    A::CalendarRollover();
     A::Stopping();
     A::DenseAndSparseTraversal();
+    A::SearchPages();
     A::AuthorizationLockScope();
     A::InternedSnapshotNames();
     std::cout << "[SUMMARY] " << A::checks - A::failures << " PASS / " << A::failures << " FAIL\n";

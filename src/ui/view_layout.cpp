@@ -11,6 +11,14 @@
 
 namespace pulse::ui {
 
+std::optional<ViewMode> ViewModeForWheel(ViewMode mode, int delta, int& remainder) noexcept {
+    const int accumulated = remainder + delta;
+    const int steps = accumulated / WHEEL_DELTA;
+    remainder = accumulated % WHEEL_DELTA;
+    if (!steps) return std::nullopt;
+    return ViewModeFromIndex(std::clamp(ViewModeIndex(mode) - steps, 0, ViewModeIndex(ViewMode::Content)));
+}
+
 bool ShowsColumnHeader(ViewMode mode) noexcept { return mode == ViewMode::Details; }
 
 bool ShowsFolderSize(ViewMode mode) noexcept {
@@ -354,13 +362,23 @@ std::pair<int, int> ViewLayout::VisibleRange() const noexcept {
     return {first, last};
 }
 
-int ViewLayout::MoveIndex(int current, int dx, int dy) const noexcept {
-    if (count_ == 0) return -1;
-    current = std::clamp(current, 0, static_cast<int>(count_) - 1);
-    int delta = 0;
-    if (metrics_.column_major) delta = dx * metrics_.rows_per_column + dy;
-    else delta = dx + dy * metrics_.columns;
-    return std::clamp(current + delta, 0, static_cast<int>(count_) - 1);
+int ViewLayout::IndexForKey(int current, WPARAM key) const noexcept {
+    if (!count_) return -1;
+    const int last = static_cast<int>(count_) - 1;
+    const int horizontal = metrics_.column_major ? metrics_.rows_per_column : 1;
+    const int vertical = metrics_.column_major ? 1 : metrics_.columns;
+    const int row = std::clamp(current, 0, last);
+    switch (key) {
+    case VK_LEFT:  return std::max(0, row - horizontal);
+    case VK_RIGHT: return current < 0 ? 0 : std::min(last, row + horizontal);
+    case VK_UP:    return std::max(0, row - vertical);
+    case VK_DOWN:  return current < 0 ? 0 : std::min(last, row + vertical);
+    case VK_PRIOR: return std::clamp(current - PageDelta(), 0, last);
+    case VK_NEXT:  return std::clamp(current + PageDelta(), 0, last);
+    case VK_HOME:  return 0;
+    case VK_END:   return last;
+    default:       return -1;
+    }
 }
 
 int ViewLayout::PageDelta() const noexcept {

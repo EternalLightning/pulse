@@ -8,6 +8,7 @@
 #include "../model/view_mode.h"
 #include <d2d1.h>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +21,7 @@ using model::ViewModeName;
 using model::ParseViewMode;
 using model::ViewModeIndex;
 using model::ViewModeFromIndex;
+std::optional<ViewMode> ViewModeForWheel(ViewMode mode, int delta, int& remainder) noexcept;
 bool ShowsColumnHeader(ViewMode mode) noexcept;
 bool UsesThumbnails(ViewMode mode) noexcept;
 bool ShowsFolderSize(ViewMode mode) noexcept;
@@ -99,10 +101,10 @@ public:
     bool IsStripedRow(int view_index) const noexcept;
     int HitTest(float x, float y) const noexcept;
     std::pair<int, int> VisibleRange() const noexcept;
-    int MoveIndex(int current, int dx, int dy) const noexcept;
-    int PageDelta() const noexcept;
+    int IndexForKey(int current, WPARAM key) const noexcept;
 
 private:
+    int PageDelta() const noexcept;
     size_t GroupAtY(float y) const noexcept;
     ViewMode mode_ = ViewMode::Details;
     D2D1_RECT_F viewport_{};

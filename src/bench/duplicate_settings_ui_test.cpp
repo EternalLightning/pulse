@@ -104,13 +104,14 @@ int RunFixture(bool actions_only) {
     vm.dup_drives = {{L"C: System", L"C:\\", true},
         {L"D: Very long volume label / 超长卷标 \U0001F4BE for layout", L"D:\\", false},
         {L"E: Data", L"E:\\", false}, {L"F: Archive", L"F:\\", false}};
-    vm.dup_groups = {{L"4 MB · 3 copies", {
+    ui::DuplicateGroupList groups = {{L"4 MB · 3 copies", {
         {L"季度预算 \U0001F4C4.txt", L"C:\\Fixture\\one.txt", L"C:\\Fixture\\long\\one.txt · 2026/01/02", true},
         {L"second-copy-with-a-long-file-name.txt", L"C:\\Fixture\\two.txt", L"C:\\Fixture\\long\\two.txt · 2026/01/01", false},
         {L"第三份.txt", L"C:\\Fixture\\three.txt", L"C:\\Fixture\\three.txt · 2025/12/31", false}}}};
-    vm.dup_groups.push_back(vm.dup_groups.front());
-    vm.dup_groups.back().title = L"8 MB · 3 copies";
-    const auto result_groups = vm.dup_groups;
+    groups.push_back(groups.front());
+    groups.back().title = L"8 MB · 3 copies";
+    const auto result_groups = std::make_shared<const ui::DuplicateGroupList>(std::move(groups));
+    vm.dup_groups = result_groups;
 
     const auto nearly_equal = [](float a, float b) { return std::abs(a - b) < 0.1f; };
     const auto valid = [](D2D1_RECT_F r, D2D1_RECT_F outer) {
@@ -144,8 +145,7 @@ int RunFixture(bool actions_only) {
                         vm.dup_scope = scope;
                         for (int state = 0; state < (actions_only ? 2 : 5); ++state) {
                             vm.settings_scroll = 0;
-                            vm.dup_groups = state == 2 || state == 3
-                                ? decltype(vm.dup_groups){} : result_groups;
+                            vm.dup_groups = state == 2 || state == 3 ? nullptr : result_groups;
                             vm.dup_scanning = state == 1;
                             vm.dup_skip_small_files = state != 3;
                             vm.dup_show_progress = state == 1;
@@ -271,7 +271,7 @@ int RunFixture(bool actions_only) {
             }
         }
     }
-    check(vm.dup_groups[0].files[0].keep && !vm.dup_groups[0].files[1].keep, "layout preserves keeper state");
+    check(vm.DuplicateGroups()[0].files[0].keep && !vm.DuplicateGroups()[0].files[1].keep, "layout preserves keeper state");
     // Release painter resources before shutting down the compositor.
     painter.SetCompositor(nullptr);
     renderer.SetCompositor(nullptr); compositor.Shutdown(); DestroyWindow(window);

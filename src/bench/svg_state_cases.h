@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../common/resource_ids.h"
+#include "../ui/command_icons.h"
 #include "../ui/fluent_svg_cache.h"
 #include <d2d1svg.h>
 
@@ -21,6 +22,46 @@ inline int pulse::ui::ItemReflowUiTest::RunSvgState() {
     MainRenderer renderer;
     renderer.SetCompositor(&compositor);
     const D2D1_COLOR_F red = D2D1::ColorF(1, 0, 0), green = D2D1::ColorF(0, 1, 0);
+    // A fresh painter draws the original SVGs. Compare against a reused
+    // painter at a different location, including the half-pixel New icon.
+    for (const float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
+        renderer.SetScale(scale);
+        for (const bool dark : {false, true}) for (const bool contrast : {false, true}) {
+            const auto theme = MakeTheme(dark, HexColor(0x0078D4));
+            const auto frame = [&](fluent::Painter& painter, float x, const D2D1_COLOR_F& tint, bool translated) {
+                using Icon = command_icons::Icon;
+                painter.SetCompositor(&compositor);
+                painter.SetScale(scale);
+                auto* dc = compositor.Dc();
+                dc->BeginDraw();
+                dc->Clear(D2D1::ColorF(0, 0));
+                check(painter.BeginFrame(theme, contrast), "initialize command artwork frame");
+                if (translated) dc->SetTransform(D2D1::Matrix3x2F::Translation(0.25f, -0.5f));
+                bool ok = true;
+                for (auto icon : {Icon::NewItem, Icon::Copy, Icon::Cut}) {
+                    const auto slot = D2D1::RectF(x, 20, x + 40, 60);
+                    ok &= painter.DrawCommandSvg(icon, slot, tint, icon == Icon::Cut, 18);
+                    x += 45;
+                }
+                dc->SetTransform(D2D1::Matrix3x2F::Identity());
+                check(SUCCEEDED(dc->EndDraw()) && ok, "render command artwork without Direct2D errors");
+                return view_mode_title::Pixels(compositor, {0, 0, 160, 160});
+            };
+            auto& painter = renderer.painter_;
+            for (const D2D1_COLOR_F tint : std::array<D2D1_COLOR_F, 3>{red, D2D1::ColorF(0, 1, 0, 0.6f), red}) {
+                frame(painter, 4, tint, false);
+                frame(painter, 4, tint, false);
+                for (const bool translated : {false, true}) {
+                    fluent::Painter fresh;
+                    const auto expected = frame(fresh, 13, tint, translated);
+                    check(!expected.empty() && std::any_of(expected.begin(), expected.end(),
+                        [](uint32_t px) { return (px >> 24) != 0; }) &&
+                        frame(painter, 13, tint, translated) == expected,
+                        "command artwork matches fresh SVG pixels across position, scale, contrast and tint");
+                }
+            }
+        }
+    }
     for (float scale : {1.0f, 1.5f, 2.0f}) for (int resource :
         {IDR_FILES_FILTER_SVG, IDR_FILES_STATUS_CENTER_SVG, IDR_FLUENT_HOME_SVG}) {
         renderer.SetScale(scale);

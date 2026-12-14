@@ -36,6 +36,30 @@ struct EngineTestAccess {
 #include "index_ingest_boundary_cases.h"
 #include "index_engine_remaining_cases.h"
 
+    static bool LegacySizeOrder() {
+        Node nodes[5]{};
+        nodes[0].flags = Engine::kFlagDir;
+        const Attr attrs[] = {{0, 0}, {0, 10}, {0, 20}, {0, 30}, {0, 40}};
+        int32_t order[] = {0, 1, 2, 3, 4};
+        Engine engine;
+        engine.map_ = std::make_unique<Engine::MappedFile>();
+        engine.map_->n = 5;
+        engine.map_->nodes = nodes;
+        engine.map_->attrs = attrs;
+        engine.map_->size_order = order;
+        auto& patch = engine.patches_[1];
+        patch.has_attr = true;
+        patch.attr.size = 35;
+        std::vector<int32_t> ids{0, 1, 2, 3, 4};
+        engine.PartialSortPage(ids, 0, ids.size(), ResultSort::Size, true);
+        if (ids != std::vector<int32_t>{0, 4, 1, 3, 2}) return false;
+
+        order[3] = 2; // Valid indices, but the order omits a matching file.
+        ids = {0, 1, 3, 4};
+        engine.PartialSortPage(ids, 2, 2, ResultSort::Size, false);
+        return ids.size() == 4 && ids[2] == 1 && ids[3] == 4;
+    }
+
     static bool InvalidMemoryParentFixture() {
         Engine engine;
         if (!Build(engine) || engine.live_.nodes.size() < 3) return false;
@@ -1135,7 +1159,9 @@ int MergeOrderTests() {
             }
         }
     Check(ok, "real provider truncation preserves natural order, directory grouping and stable equal keys across merged pages");
-    return ok ? 0 : 1;
+    const bool legacy = EngineTestAccess::LegacySizeOrder();
+    Check(legacy, "legacy ordering merges patched sizes, keeps folders first and recovers incomplete pages");
+    return ok && legacy ? 0 : 1;
 }
 
 int wmain(int argc, wchar_t** argv) {

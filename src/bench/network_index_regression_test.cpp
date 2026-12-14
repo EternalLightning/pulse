@@ -226,7 +226,7 @@ DWORD WINAPI RejectUniversal(LPCWSTR, DWORD, LPVOID, LPDWORD) {
     return ERROR_NOT_CONNECTED;
 }
 
-std::vector<char> Read(const std::wstring& path) {
+std::string Read(const std::wstring& path) {
     std::ifstream stream(std::filesystem::path(path), std::ios::binary);
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
 }
@@ -372,6 +372,17 @@ int RunNetworkIndexRegressionTests() {
         scan = Scan::Ordering;
         NetworkIndexAccess::Build(index, root);
         bool ordered_pages = true;
+        for (const bool rank : {false, true}) {
+            Query count;
+            count.path_prefix = root;
+            count.rank = rank;
+            count.sort = ResultSort::Name;
+            count.offset = SIZE_MAX;
+            count.limit = 0;
+            const auto counted = NetworkIndexAccess::Search(index, count);
+            Check(counted.total == 3 && counted.hits.empty() && !counted.incomplete,
+                L"network count-only requests ignore offset and never materialize a page");
+        }
         for (bool rank : {false, true}) for (bool desc : {false, true})
             for (auto sort : {ResultSort::Name, ResultSort::Size, ResultSort::Mtime}) {
                 Query query; query.path_prefix = root; query.limit = 100; query.rank = rank;
@@ -384,6 +395,9 @@ int RunNetworkIndexRegressionTests() {
                 local.hits.push_back({L"C:\\fixture\\item3", L"item3", false, 3, 3});
                 for (size_t offset : {size_t{0}, size_t{1}, size_t{2}}) {
                     auto page = query; page.offset = offset; page.limit = 1;
+                    const auto direct = NetworkIndexAccess::Search(index, page);
+                    ordered_pages &= direct.total == all.total && direct.hits.size() == 1 &&
+                        offset < all.hits.size() && direct.hits.front().path == all.hits[offset].path;
                     auto provider = page; provider.offset = 0; provider.limit += offset;
                     const auto actual = MergeSearchResults(page, local, NetworkIndexAccess::Search(index, provider));
                     const auto expected = MergeSearchResults(page, local, all);
@@ -435,6 +449,7 @@ int RunNetworkConfigRegressionTests() {
     const auto path = (directory / L"network-index.json").wstring();
     NetworkIndexHooks hooks;
     hooks.config_path = path;
+    hooks.shard_base = (directory / L"shards").wstring();
     hooks.universal_name = RejectUniversal;
     SetNetworkIndexHooks(&hooks);
     struct HookReset {
@@ -458,6 +473,8 @@ int RunNetworkConfigRegressionTests() {
           status == NetworkConfigLoadStatus::Loaded && roots.size() == 1 &&
           roots[0] == L"\\\\server\\share\\中文\U0001F600",
           L"Unicode escapes and surrogate pairs decode to the actual UNC path");
+    int invalid_case = 0;
+    const int before_invalid = failures;
     for (const auto& invalid : std::vector<std::string>{
             R"({"roots":[123]})", R"({"roots":["\\server\share"])",
             R"({"roots":[])", R"({"roots":[] "other":1})", R"({"roots":["x",]})",
@@ -465,16 +482,21 @@ int RunNetworkConfigRegressionTests() {
             R"({"roots":["\uD800"]})", R"({"roots":["\q"]})", R"({"roots":["\uZZZZ"]})",
             R"({"roots":["\\server\share\u0000hidden"]})", R"({"roots":["C:\local"]})",
             "", std::string("{\"roots\":[\"") + static_cast<char>(0xFF) + "\"]}"}) {
-        Check(write(invalid), L"write isolated malformed configuration fixture");
-        const auto before = Read(path);
+        ++invalid_case;
         roots = {L"sentinel"};
-        Check(!LoadNetworkRootsFile(path, roots, &error, &status) && roots.empty() &&
-              !error.empty() && status == NetworkConfigLoadStatus::Invalid,
-              L"malformed configuration fails without publishing partial roots");
-        Check(!SaveNetworkRootsFile(path, {L"\\\\server\\new"}, &error) &&
-              !error.empty() && Read(path) == before,
-              L"direct save refuses to overwrite malformed original bytes");
+        const bool written = write(invalid);
+        const bool rejected = written && !LoadNetworkRootsFile(path, roots, &error, &status) &&
+            roots.empty() && !error.empty() && status == NetworkConfigLoadStatus::Invalid;
+        const bool preserved = written && !SaveNetworkRootsFile(path, {L"\\\\server\\new"}, &error) &&
+            !error.empty() && Read(path) == invalid;
+        if (!rejected || !preserved) {
+            std::fprintf(stderr, "[FAIL] malformed config %d written=%d rejected=%d preserved=%d\n",
+                invalid_case, written, rejected, preserved);
+            ++failures;
+        }
     }
+    if (failures == before_invalid)
+        std::printf("[PASS] rejected %d malformed configurations without publishing roots or overwriting bytes\n", invalid_case);
     Check(write(R"({"version":1})") && !LoadNetworkRootsFile(path, roots, &error, &status) &&
           status == NetworkConfigLoadStatus::MissingRoots && !error.empty(),
           L"missing roots key is reported separately");
@@ -509,6 +531,34 @@ int RunNetworkConfigRegressionTests() {
               index.AddRoot(L"\\\\server\\new", &error) &&
               LoadNetworkRootsFile(path, roots, &error, &status) && roots.size() == 1 &&
               roots[0] == L"\\\\server\\new", L"valid empty load still permits add and persisted roundtrip");
+    }
+    {
+        NetworkIndex index;
+        index.RefreshConfiguration();
+        const auto original = index.Roots();
+        Check(original.size() == 1 && original.front().path == L"\\\\server\\new",
+              L"live agent loads the saved configuration without network I/O");
+        const std::vector<std::wstring> imported{L"\\\\192.0.2.10\\示例共享盘", L"\\\\server\\share\\设计资料"};
+        const bool saved = SaveNetworkRootsFile(path, imported, &error);
+        const auto bytes = Read(path);
+        index.RefreshConfiguration();
+        const auto updated = index.Roots();
+        Check(saved && LoadNetworkRootsFile(path, roots, &error) && roots == imported &&
+              bytes.find("示例共享盘") != std::string::npos &&
+              updated.size() == 2 && updated[0].path == imported[0] && updated[1].path == imported[1] &&
+              Read(path) == bytes, L"UTF-8 import replaces both live roots without rewriting the configuration");
+        const bool corrupt = write("{broken");
+        index.RefreshConfiguration();
+        Check(corrupt && index.Roots().size() == 2 && !index.ConfigurationError().empty(),
+              L"corrupt external configuration preserves working roots and reports an error");
+        const bool cleared = write(R"({"version":1,"roots":[]})");
+        index.RefreshConfiguration();
+        Check(cleared && index.Roots().empty() && index.ConfigurationError().empty(),
+              L"restoring an empty list clears both roots and the earlier error");
+        const bool removed = DeleteFileW(path.c_str()) != FALSE;
+        index.RefreshConfiguration();
+        Check(removed && index.Roots().empty() && index.ConfigurationError().empty(),
+              L"removing the configuration leaves no stale roots");
     }
     SetNetworkIndexHooks(nullptr);
     std::error_code cleanup_error;

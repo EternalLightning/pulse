@@ -19,6 +19,8 @@ bool EnsureMenu(AppState& s);
 void CopySelectedPath(AppState& s);
 bool HandleCopyPathMenuCommand(int command, std::span<const app::CopyPathTarget> targets, HWND owner);
 void CreateNewItem(AppState& s, bool folder, bool arbitrary_file = false);
+void RetryItemName(AppState& s, ops::OpRequest request);
+std::wstring EditConflictingName(AppState& s, const ops::ConflictItemInfo& conflict);
 void QueueTagAds(AppState& s, std::vector<app::TagAdsUpdate> updates);
 std::vector<app::TagAdsUpdate> BuildTagAdsUpdates(
         const app::PlacesCatalog& places, const std::vector<std::wstring>& paths,

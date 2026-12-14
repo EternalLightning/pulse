@@ -434,7 +434,8 @@ private:
             : l10n::Get(l10n::StringId::OpConflictTitle).c_str();
     }
     int Width() const { return static_cast<int>(std::ceil(480.0f * scale_)); }
-    float RenameInset() const { return conflict_.rename ? 66.0f : 0.0f; }
+    bool CanEditName() const { return conflict_.rename && conflict_.name_input; }
+    float RenameInset() const { return conflict_.rename && !CanEditName() ? 66.0f : 0.0f; }
     int Height() const { return static_cast<int>(std::ceil(((details_ ? 538.0f : 428.0f) - RenameInset()) * scale_)); }
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -467,7 +468,7 @@ private:
     int Hit(float x, float y) const {
         if (pulse::ui::ContainsRect(CloseRect(), x, y)) return 7;
         for (int i = 0; i < 3; ++i)
-            if ((!conflict_.rename || i != 1) && pulse::ui::ContainsRect(CardRect(i), x, y)) return i + 1;
+            if ((!conflict_.rename || CanEditName() || i != 1) && pulse::ui::ContainsRect(CardRect(i), x, y)) return i + 1;
         if (conflict_.remaining > 1 && pulse::ui::ContainsRect(CheckRect(), x, y)) return 4;
         if (pulse::ui::ContainsRect(DetailRect(), x, y)) return 5;
         if (pulse::ui::ContainsRect(CancelRect(), x, y)) return 6;
@@ -520,13 +521,7 @@ private:
     }
 
     void Render(bool present = true) {
-        if (compositor_.NeedsRecovery()) {
-            if (!compositor_.Recover()) return;
-            compositor_.RecreateTextFormats(scale_);
-            painter_.SetCompositor(&compositor_);
-            painter_.SetScale(scale_);
-        }
-        if (!compositor_.Dc()) return;
+        if (!PrepareDialogSurface(compositor_, painter_, scale_)) return;
         const bool high_contrast = IsHighContrast();
         const Theme theme = high_contrast ? MakeHighContrastTheme() : MakeTheme(dark_, accent_);
         pulse::ui::BeginSurface(compositor_, painter_, theme, dark_, high_contrast, backdrop_enabled_,
@@ -548,7 +543,11 @@ private:
 
         DrawCard(theme, 0, l10n::Get(l10n::StringId::OpReplaceFile).c_str(), l10n::Get(l10n::StringId::OpReplaceDesc).c_str(),
                  L"\xE73E", HexColor(0x107C10), L"Alt+R");
-        if (!conflict_.rename)
+        if (CanEditName())
+            DrawCard(theme, 1, l10n::Pick(L"改名重试…", L"Try another name…"),
+                     l10n::Pick(L"修改刚才输入的名称", L"Edit the name you entered"),
+                     L"\xE8AC", HexColor(0x0078D4), L"Alt+N");
+        else if (!conflict_.rename)
             DrawCard(theme, 1, l10n::Get(l10n::StringId::OpSkipFile).c_str(), l10n::Get(l10n::StringId::OpSkipDesc).c_str(),
                      L"\xE72A", HexColor(0x0078D4), L"Alt+S");
         const auto keep_both = conflict_.rename ? l10n::Pick(L"为当前文件自动选择可用名称", L"Choose an available name for this file")
@@ -683,7 +682,7 @@ private:
                 if (hit >= 1 && hit <= 3) {
                     focus_ = hit - 1;
                     Complete(hit == 1 ? ops::ConflictChoice::Replace
-                             : hit == 2 ? ops::ConflictChoice::Skip
+                             : hit == 2 ? (CanEditName() ? ops::ConflictChoice::EditName : ops::ConflictChoice::Skip)
                                         : ops::ConflictChoice::KeepBoth);
                 } else if (hit == 4) apply_all_ = !apply_all_;
                 else if (hit == 5) ToggleDetails();
@@ -696,6 +695,7 @@ private:
             if (GetKeyState(VK_MENU) < 0) {
                 if (wparam == 'R') { Complete(ops::ConflictChoice::Replace); return 0; }
                 if (wparam == 'S' && !conflict_.rename) { Complete(ops::ConflictChoice::Skip); return 0; }
+                if (wparam == 'N' && CanEditName()) { Complete(ops::ConflictChoice::EditName); return 0; }
                 if (wparam == 'K') { Complete(ops::ConflictChoice::KeepBoth); return 0; }
             }
             if (wparam == VK_ESCAPE) { Complete(ops::ConflictChoice::Cancel); return 0; }
@@ -703,13 +703,13 @@ private:
                 const int count = conflict_.remaining > 1 ? 6 : 5;
                 const int step = GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1;
                 focus_ = (focus_ + step) % count;
-                if (conflict_.rename && focus_ == 1) focus_ = (focus_ + step) % count;
+                if (conflict_.rename && !CanEditName() && focus_ == 1) focus_ = (focus_ + step) % count;
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
             if (wparam == VK_RETURN || wparam == VK_SPACE) {
                 if (focus_ <= 2) Complete(focus_ == 0 ? ops::ConflictChoice::Replace
-                                         : focus_ == 1 ? ops::ConflictChoice::Skip
+                                         : focus_ == 1 ? (CanEditName() ? ops::ConflictChoice::EditName : ops::ConflictChoice::Skip)
                                                        : ops::ConflictChoice::KeepBoth);
                 else if (focus_ == 3 && conflict_.remaining > 1) apply_all_ = !apply_all_;
                 else if (focus_ == (conflict_.remaining > 1 ? 4 : 3)) ToggleDetails();
@@ -724,6 +724,7 @@ private:
         case WM_SYSKEYDOWN:
             if (wparam == 'R') { Complete(ops::ConflictChoice::Replace); return 0; }
             if (wparam == 'S' && !conflict_.rename) { Complete(ops::ConflictChoice::Skip); return 0; }
+            if (wparam == 'N' && CanEditName()) { Complete(ops::ConflictChoice::EditName); return 0; }
             if (wparam == 'K') { Complete(ops::ConflictChoice::KeepBoth); return 0; }
             break;
         case WM_CLOSE:
@@ -971,13 +972,7 @@ private:
     }
 
     void Render(bool present = true) {
-        if (compositor_.NeedsRecovery()) {
-            if (!compositor_.Recover()) return;
-            compositor_.RecreateTextFormats(scale_);
-            painter_.SetCompositor(&compositor_);
-            painter_.SetScale(scale_);
-        }
-        if (!compositor_.Dc()) return;
+        if (!PrepareDialogSurface(compositor_, painter_, scale_)) return;
         const bool high_contrast = IsHighContrast();
         const Theme theme = high_contrast ? MakeHighContrastTheme() : MakeTheme(dark_, accent_);
         pulse::ui::BeginSurface(compositor_, painter_, theme, dark_, high_contrast, backdrop_enabled_,
@@ -1494,13 +1489,7 @@ void FileOperationWindow::SyncRenderTimer() {
 }
 
 void FileOperationWindow::Render(bool present) {
-    if (compositor_.NeedsRecovery()) {
-        if (!compositor_.Recover()) return;
-        compositor_.RecreateTextFormats(scale_);
-        painter_.SetCompositor(&compositor_);
-        painter_.SetScale(scale_);
-    }
-    if (!compositor_.Dc()) return;
+    if (!PrepareDialogSurface(compositor_, painter_, scale_)) return;
     const bool high_contrast = IsHighContrast();
     const Theme theme = high_contrast ? MakeHighContrastTheme() : MakeTheme(dark_, accent_);
     pulse::ui::BeginSurface(compositor_, painter_, theme, dark_, high_contrast, backdrop_enabled_,

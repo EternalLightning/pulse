@@ -1220,9 +1220,13 @@ void FluentMenu::UpdateTooltip(int row, int depth) {
     const auto& model = child ? flyouts_[depth]->model : model_;
     const int choice = child ? flyouts_[depth]->hover_swatch : hover_swatch_;
     const auto* item = model.At(row);
-    const std::wstring text = item && item->choice_slider &&
-        choice >= 0 && choice < static_cast<int>(item->choices.size())
-        ? item->choices[choice].text : model.TooltipText(row);
+    std::wstring text = model.TooltipText(row);
+    if (item && choice >= 0) {
+        if (choice < static_cast<int>(item->quick_swatches.size()) && !item->quick_swatches[choice].tooltip.empty())
+            text = item->quick_swatches[choice].tooltip;
+        else if (item->choice_slider && choice < static_cast<int>(item->choices.size()))
+            text = item->choices[choice].text;
+    }
     if (text == tooltip_text_) return;
     if (!tooltip_ && !text.empty() && hwnd_) {
         tooltip_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW,
@@ -1604,6 +1608,18 @@ bool FluentMenu::HandleMenuKey(WPARAM key) {
     const int current_row = depth >= 0 ? flyouts_[depth]->hover : hover_row_;
     const int current_choice = depth >= 0 ? flyouts_[depth]->hover_swatch : hover_swatch_;
     const auto* group = current_model.At(current_row);
+    if (depth < 0 && group && group->enabled && SwatchStripHasGlyphs(*group) &&
+        (key == VK_LEFT || key == VK_RIGHT || (key == VK_RETURN && current_choice >= 0))) {
+        const int last = static_cast<int>(group->quick_swatches.size()) - 1;
+        if (key == VK_RETURN) {
+            if (current_choice <= last) InvokeCommand(group->quick_swatches[current_choice].command);
+        } else {
+            const int choice = current_choice < 0 ? 0 :
+                std::clamp(current_choice + (key == VK_RIGHT ? 1 : -1), 0, last);
+            UpdateHover(current_row, choice);
+        }
+        return true;
+    }
     if (group && group->enabled && !group->choices.empty() &&
         (key == VK_LEFT || key == VK_RIGHT || key == VK_RETURN ||
             (group->choice_slider && (key == VK_HOME || key == VK_END)))) {
@@ -1650,7 +1666,10 @@ bool FluentMenu::HandleMenuKey(WPARAM key) {
             flyouts_[depth]->hover_swatch = -1;
             RevealSubRow(depth);
             if (RenderSub(depth)) PresentSub(present_alpha_, depth);
-        } else UpdateHover(next);
+        } else {
+            const auto* row = model.At(next);
+            UpdateHover(next, row && SwatchStripHasGlyphs(*row) ? 0 : -1);
+        }
         return true;
     }
     if (key != VK_RIGHT && key != VK_RETURN) return false;

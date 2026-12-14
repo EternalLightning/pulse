@@ -285,6 +285,8 @@ int main(int argc, char** argv) {
         return RunNativeMaterialLayerCases();
     if (argc > 1 && std::string_view(argv[1]) == "--settings-input-only")
         return RunSettingsInputCases();
+    if (argc > 1 && std::string_view(argv[1]) == "--link-migration-only")
+        return RunSettingsInputCases(true);
     if (argc > 1 && std::string_view(argv[1]) == "--settings-transfer-only")
         return RunSettingsPageCases(true);
     if (argc > 1 && std::string_view(argv[1]) == "--settings-page-only")

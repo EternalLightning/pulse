@@ -140,18 +140,24 @@ LRESULT CALLBACK FixtureProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(window, message, wp, lp);
 }
 
+std::filesystem::path InputSnapshotPath(const wchar_t* filename) {
+    wchar_t fixture_root[32768]{};
+    GetEnvironmentVariableW(L"PULSE_TEST_FIXTURE_ROOT", fixture_root, ARRAYSIZE(fixture_root));
+    const auto folder = fixture_root[0] ? std::filesystem::path(fixture_root) : std::filesystem::path(L"bench_data/dialog_fade");
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    if (error) return {};
+    auto output = std::filesystem::absolute(folder / filename);
+    output.replace_extension(L".png");
+    return output;
+}
+
 // Read only the fixture's client DC; never capture the desktop or another window.
 bool CaptureFixture(HWND window, const wchar_t* filename) {
     pulse::ui::InputDialogInspection inspection;
     if (SendMessageW(window, pulse::ui::kInputDialogInspectMessage, 0, reinterpret_cast<LPARAM>(&inspection))) {
-        wchar_t fixture_root[32768]{};
-        GetEnvironmentVariableW(L"PULSE_TEST_FIXTURE_ROOT", fixture_root, ARRAYSIZE(fixture_root));
-        const auto folder = fixture_root[0] ? std::filesystem::path(fixture_root) : std::filesystem::path(L"bench_data/dialog_fade");
-        std::error_code error;
-        std::filesystem::create_directories(folder, error);
-        auto output = std::filesystem::absolute(folder / filename);
-        output.replace_extension(L".png");
-        return !error && SendMessageW(window, pulse::ui::kInputDialogSnapshotMessage, 0,
+        const auto output = InputSnapshotPath(filename);
+        return !output.empty() && SendMessageW(window, pulse::ui::kInputDialogSnapshotMessage, 0,
             reinterpret_cast<LPARAM>(output.c_str())) != 0;
     }
     RECT client{};
@@ -617,7 +623,7 @@ void RunPrompt(HWND owner, bool accept) {
     Check(IsWindowEnabled(owner) != FALSE, "new-item restores isolated owner after dismissal");
 }
 
-std::uint64_t ClientHash(HWND window, bool dark) {
+std::uint64_t ClientHash(HWND window, bool dark, std::vector<BYTE>* captured = nullptr) {
     RECT client{};
     GetClientRect(window, &client);
     BITMAPINFO info{};
@@ -644,6 +650,7 @@ std::uint64_t ClientHash(HWND window, bool dark) {
             GdiFlush();
             hash = 14695981039346656037ull;
             const auto* bytes = static_cast<const BYTE*>(pixels);
+            if (captured) captured->assign(bytes, bytes + static_cast<size_t>(client.right) * client.bottom * 4);
             for (size_t i = 0; i < static_cast<size_t>(client.right) * client.bottom * 4; ++i) {
                 if (i % 4 == 3) continue;
                 hash = (hash ^ bytes[i]) * 1099511628211ull;
@@ -655,6 +662,39 @@ std::uint64_t ClientHash(HWND window, bool dark) {
     if (memory) DeleteDC(memory);
     if (source) ReleaseDC(window, source);
     return hash;
+}
+
+// The edit is a separate composition visual. Paint its current native state with
+// the active backend into the fixture's unpresented frame, at its real client offset.
+bool CaptureRetryInput(HWND dialog, HWND edit, bool dark, const wchar_t* filename) {
+    const auto output = InputSnapshotPath(filename);
+    RECT rect{};
+    std::vector<BYTE> pixels;
+    if (output.empty() || !GetClientRect(edit, &rect) || rect.right <= 0 || rect.bottom <= 0 ||
+        !ClientHash(edit, dark, &pixels)) return false;
+    const auto size = D2D1::SizeU(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
+    if (pixels.size() != static_cast<size_t>(size.width) * size.height * 4) return false;
+    bool varied = false;
+    for (size_t i = 0; i < pixels.size(); i += 4) {
+        varied |= std::memcmp(pixels.data(), pixels.data() + i, 3) != 0;
+        pixels[i + 3] = 255;
+    }
+    MapWindowPoints(edit, dialog, reinterpret_cast<POINT*>(&rect), 2);
+    const auto info = Inspect(dialog, true);
+    if (!varied || !info.compositor || rect.left < 0 || rect.top < 0 || rect.right > info.compositor->Width() ||
+        rect.bottom > info.compositor->Height()) return false;
+    auto* dc = info.compositor->Dc();
+    pulse::ui::ComPtr<ID2D1Bitmap1> bitmap;
+    const auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (!dc || FAILED(dc->CreateBitmap(size, pixels.data(), size.width * 4, props, &bitmap))) return false;
+    const auto target = D2D1::RectF(static_cast<float>(rect.left), static_cast<float>(rect.top),
+        static_cast<float>(rect.right), static_cast<float>(rect.bottom));
+    dc->BeginDraw();
+    dc->DrawBitmap(bitmap.get(), &target, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr, nullptr);
+    const bool saved = SUCCEEDED(dc->EndDraw()) && pulse::bench::SaveSnapshot(*info.compositor, output);
+    Inspect(dialog, true); // Restore the normal, unpresented parent surface.
+    return saved;
 }
 
 struct InputCase {
@@ -782,6 +822,123 @@ void CALLBACK InputTimer(HWND owner, UINT, UINT_PTR, DWORD) {
         "capture new-item dialog after repeated input and validation changes");
     RemoveWindowSubclass(dialog, ObserveInput, 2);
     PostMessageW(edit, WM_KEYDOWN, test.dark ? VK_RETURN : VK_ESCAPE, 1);
+}
+
+void RunPastePrompt(HWND owner) {
+    using Kind = pulse::ops::ClipboardContentKind;
+    struct Case { Kind kind; bool cancel; };
+    for (const auto test : {Case{Kind::Text, false}, Case{Kind::Image, false}, Case{Kind::Text, true}}) {
+        const bool cancel = test.cancel;
+        const bool image = test.kind == Kind::Image;
+        SetWindowLongPtrW(owner, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&test));
+        pulse::l10n::Initialize(GetModuleHandleW(nullptr), cancel ? L"en-US" : L"zh-CN");
+        const auto timer = SetTimer(owner, kInputTimer, 30, [](HWND timer_owner, UINT, UINT_PTR id, DWORD) {
+            Search search{timer_owner};
+            EnumThreadWindows(GetCurrentThreadId(), FindPrompt, reinterpret_cast<LPARAM>(&search));
+            const HWND dialog = search.dialog;
+            if (!dialog || (GetWindowLongPtrW(dialog, GWL_EXSTYLE) & WS_EX_LAYERED)) return;
+            KillTimer(timer_owner, id);
+            const auto& current = *reinterpret_cast<const Case*>(GetWindowLongPtrW(timer_owner, GWLP_USERDATA));
+            const HWND edit = GetDlgItem(dialog, 100);
+            Check(edit && GetFocus() == edit && !Inspect(dialog).enabled, "paste name starts focused and empty");
+            SetWindowTextW(edit, L"NUL");
+            Check(!Inspect(dialog).enabled && !Inspect(dialog).error.empty(), "reserved names block Save");
+            if (current.kind == Kind::Image) {
+                RECT rect{};
+                GetWindowRect(dialog, &rect);
+                rect.right = rect.left + 525;
+                rect.bottom = rect.top + 336;
+                SendMessageW(dialog, WM_DPICHANGED, MAKELONG(144, 144), reinterpret_cast<LPARAM>(&rect));
+            }
+            SetWindowTextW(edit, L"");
+            const auto empty = ClientHash(edit, current.kind == Kind::Image);
+            SetWindowTextW(edit, L"工作记录");
+            const auto filled = ClientHash(edit, current.kind == Kind::Image);
+            Check(empty && filled && empty != filled, "the separate edit surface paints the entered name");
+            Check(Inspect(dialog).enabled && Inspect(dialog).error.empty(), "a valid name enables Save");
+            SendMessageW(edit, WM_IME_STARTCOMPOSITION, 0, 0);
+            SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+            SendMessageW(edit, WM_KEYDOWN, VK_ESCAPE, 0);
+            Check(IsWindow(dialog) && GetWindowTextLengthW(edit) == 4, "composition keys do not submit or discard the name");
+            SendMessageW(edit, WM_IME_ENDCOMPOSITION, 0, 0);
+            Check(CaptureFixture(dialog, current.kind == Kind::Image ? L"paste-image-dark.png" :
+                current.cancel ? L"paste-text-en.png" : L"paste-text-light.png"), "capture paste naming dialog");
+            PostMessageW(edit, WM_KEYDOWN, current.cancel ? VK_ESCAPE : VK_RETURN, 1);
+        });
+        Check(timer != 0, "schedule paste name fixture");
+        if (!timer) return;
+        const auto name = pulse::app::PromptPasteFileName(owner, test.kind, image, RGB(0, 120, 212));
+        SetWindowLongPtrW(owner, GWLP_USERDATA, 0);
+        KillTimer(owner, kInputTimer);
+        Check(name == (cancel ? L"" : image ? L"工作记录.png" : L"工作记录.txt") && IsWindowEnabled(owner),
+            "Enter infers the correct extension and Escape returns no name, restoring the owner");
+    }
+}
+
+void RunNameRetry(HWND owner) {
+    using namespace pulse;
+    using Kind = ops::ClipboardContentKind;
+    struct Case {
+        const wchar_t* initial;
+        const wchar_t* expected;
+        int selection;
+        Kind kind = Kind::None;
+        bool directory = false;
+        bool rename = false;
+        bool cancel = false;
+    };
+    for (const auto test : {Case{L"笔记", L"新名称.txt", 2, Kind::Text},
+                            Case{L"笔记.md", L"新名称.md", 2, Kind::Text},
+                            Case{L"截图.2", L"新名称.png", 4, Kind::Image},
+                            Case{L"截图.PNG", L"新名称.PNG", 2, Kind::Image},
+                            Case{L"目录.2", L"新名称", 4, Kind::None, true},
+                            Case{L"项目.md", L"新名称.md", 2},
+                            Case{L"项目.md", L"新名称.md", 2, Kind::None, false, true},
+                            Case{L"笔记", L"", 2, Kind::Text, false, false, true}}) {
+        SetWindowLongPtrW(owner, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&test));
+        l10n::Initialize(GetModuleHandleW(nullptr), test.rename ? L"en-US" : L"zh-CN");
+        const auto timer = SetTimer(owner, kInputTimer, 30, [](HWND timer_owner, UINT, UINT_PTR id, DWORD) {
+            Search search{timer_owner};
+            EnumThreadWindows(GetCurrentThreadId(), FindPrompt, reinterpret_cast<LPARAM>(&search));
+            const HWND dialog = search.dialog;
+            if (!dialog || (GetWindowLongPtrW(dialog, GWL_EXSTYLE) & WS_EX_LAYERED)) return;
+            KillTimer(timer_owner, id);
+            const auto& current = *reinterpret_cast<const Case*>(GetWindowLongPtrW(timer_owner, GWLP_USERDATA));
+            const HWND edit = GetDlgItem(dialog, 100);
+            wchar_t value[40]{};
+            GetWindowTextW(edit, value, ARRAYSIZE(value));
+            DWORD start = 0, end = 0;
+            SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+            Check(edit && GetFocus() == edit && !wcscmp(value, current.initial) &&
+                start == 0 && end == static_cast<DWORD>(current.selection),
+                "retry restores exact input, selecting the editable name without the explicit extension");
+            Check(!Inspect(dialog).enabled && Inspect(dialog).error == l10n::Get(l10n::StringId::RenameTargetExists),
+                "the conflicting name starts with an inline warning and cannot be resubmitted");
+            if (current.rename || current.directory)
+                Check(CaptureRetryInput(dialog, edit, current.rename, current.rename ? L"rename-retry-en.png" : L"folder-retry-zh.png"),
+                    "capture the prefilled name and inline correction");
+            SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+            Check(IsWindow(dialog), "a repeated Enter cannot submit the old name");
+            SendMessageW(edit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"新名称"));
+            Check(Inspect(dialog).enabled && Inspect(dialog).error.empty(), "editing the name clears the conflict");
+            PostMessageW(edit, WM_KEYDOWN, current.cancel ? VK_ESCAPE : VK_RETURN, 1);
+        });
+        Check(timer != 0, "arm the name conflict fixture");
+        if (!timer) return;
+        std::wstring entered = test.initial, result;
+        if (test.kind != Kind::None) {
+            result = app::PromptPasteFileName(owner, test.kind, test.cancel, RGB(0, 120, 212), &entered);
+            if (test.cancel) Check(entered == test.initial, "cancel leaves the original input intact");
+        } else if (test.rename) {
+            result = app::PromptRenameRetry(owner, entered, false, true, RGB(0, 120, 212));
+        } else {
+            app::PromptNewItemName(owner, l10n::Get(test.directory ? l10n::StringId::NewFolder : l10n::StringId::NewFile),
+                false, RGB(0, 120, 212), result, 255, entered, test.directory);
+        }
+        KillTimer(owner, kInputTimer);
+        SetWindowLongPtrW(owner, GWLP_USERDATA, 0);
+        Check(result == test.expected && IsWindowEnabled(owner), "retry returns only the edited name and restores owner state");
+    }
 }
 
 void RunInput(HWND owner, bool dark) {
@@ -943,7 +1100,12 @@ int main(int argc, char** argv) {
     if (!owner) return 1;
     Check(SetWindowSubclass(owner, UiTestProc, 9, 0) != FALSE, "install UI-thread readback dispatch");
     const bool animations = AnimationsEnabled();
-    if (surface_sync_only) {
+    if (argc == 2 && std::strcmp(argv[1], "--name-retry") == 0) {
+        RunNameRetry(owner);
+        std::printf("[INFO] Retry PNGs combine the unpresented dialog frame with the EDIT backend's client pixels. Screen presentation was not captured.\n");
+    } else if (argc == 2 && std::strcmp(argv[1], "--paste-as-file") == 0) {
+        RunPastePrompt(owner);
+    } else if (surface_sync_only) {
         RunSurfaceSync(animations);
     } else if (style_only) {
         prompt_accent = RGB(0, 120, 212);

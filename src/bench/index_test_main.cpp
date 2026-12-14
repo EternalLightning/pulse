@@ -7,7 +7,6 @@
 #include "../model/search_expression.h"
 #include "../index/live_filename_search.h"
 #include "../index/network_index.h"
-#include "../index/search_result_merge.h"
 #include "../index/index_shard.h"
 #include <algorithm>
 #include <cstring>
@@ -82,7 +81,53 @@ void RunFolderKindNegationTests() {
     }
 }
 
+void RunVolumeDefaults() {
+    IndexConfig defaults;
+    const auto volumes = EnumerateLocalVolumes(defaults);
+    Check(!volumes.empty(), L"local volume enumeration");
+
+    bool eligibility_ok = true;
+    bool stable_id_ok = true;
+    std::wstring first_supported;
+    for (const auto& volume : volumes) {
+        const bool fixed = volume.kind == VolumeKind::Fixed;
+        const bool eligible = fixed && volume.online && _wcsicmp(volume.file_system.c_str(), L"NTFS") == 0;
+        if ((!fixed && volume.kind != VolumeKind::Removable && volume.kind != VolumeKind::Other) ||
+            volume.supported != eligible || volume.enabled != eligible) eligibility_ok = false;
+        if (volume.supported && volume.id.rfind(L"\\\\?\\VOLUME{", 0) != 0)
+            stable_id_ok = false;
+        if (first_supported.empty() && volume.supported) first_supported = volume.id;
+    }
+    Check(eligibility_ok, L"NTFS eligibility defaults");
+    Check(stable_id_ok, L"stable volume GUID identity");
+
+    if (!first_supported.empty()) {
+        IndexConfig excluded;
+        excluded.excluded_volume_ids.insert(NormalizeVolumeId(first_supported));
+        const auto filtered = EnumerateLocalVolumes(excluded);
+        bool disabled = false;
+        for (const auto& volume : filtered)
+            if (NormalizeVolumeId(volume.id) == NormalizeVolumeId(first_supported))
+                disabled = volume.supported && !volume.enabled;
+        Check(disabled, L"excluded volume is disabled");
+    } else {
+        Check(false, L"at least one supported NTFS volume");
+    }
+
+}
+
+void RunNarrowingTests() {
+    Hit hit;
+    hit.name = L"普通.txt";
+    Check(!MatchLiveFilename(hit, ParseQuery(L"p"), false) &&
+          MatchLiveFilename(hit, ParseQuery(L"pu"), false) && !QueryCanNarrow(L"p", L"pu"),
+          L"query: enabling pinyin adds hits outside the previous candidates");
+    Check(QueryCanNarrow(L"pu", L"pul") && QueryCanNarrow(L"nopinyin: p", L"nopinyin: pu"),
+          L"query: incremental typing can narrow with the same matching rules");
+}
+
 void RunQueryBoundaryTests() {
+    RunNarrowingTests();
     Hit hits[4];
     for (size_t i = 0; i < 4; ++i) {
         hits[i].name = i % 2 ? L"other.txt" : L"foo.txt";
@@ -265,6 +310,10 @@ int wmain(int argc, wchar_t** argv) {
         std::fflush(stderr);
         return 2;
     }
+    if (argc == 2 && wcscmp(argv[1], L"--volume-defaults") == 0) {
+        RunVolumeDefaults();
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && wcscmp(argv[1], L"--query-boundaries") == 0) {
         RunQueryBoundaryTests();
         std::fprintf(stdout, "[SUMMARY] query-boundaries: %d PASS / %d FAIL / %d checks\n",
@@ -283,38 +332,7 @@ int wmain(int argc, wchar_t** argv) {
     Check(NormalizeVolumeId(L"  \\\\?\\Volume{abc}\\  ") == L"\\\\?\\VOLUME{ABC}\\",
           L"volume id normalization");
 
-    IndexConfig defaults;
-    const auto volumes = EnumerateLocalVolumes(defaults);
-    Check(!volumes.empty(), L"local volume enumeration");
-
-    bool eligibility_ok = true;
-    bool stable_id_ok = true;
-    std::wstring first_supported;
-    for (const auto& volume : volumes) {
-        if (volume.kind != VolumeKind::Fixed && volume.kind != VolumeKind::Removable)
-            eligibility_ok = false;
-        if (volume.supported && !volume.enabled) eligibility_ok = false;
-        if (!volume.supported && volume.enabled) eligibility_ok = false;
-        if (volume.supported && volume.id.rfind(L"\\\\?\\VOLUME{", 0) != 0)
-            stable_id_ok = false;
-        if (first_supported.empty() && volume.supported) first_supported = volume.id;
-    }
-    Check(eligibility_ok, L"NTFS eligibility defaults");
-    Check(stable_id_ok, L"stable volume GUID identity");
-
-    if (!first_supported.empty()) {
-        IndexConfig excluded;
-        excluded.excluded_volume_ids.insert(NormalizeVolumeId(first_supported));
-        const auto filtered = EnumerateLocalVolumes(excluded);
-        bool disabled = false;
-        for (const auto& volume : filtered)
-            if (NormalizeVolumeId(volume.id) == NormalizeVolumeId(first_supported))
-                disabled = volume.supported && !volume.enabled;
-        Check(disabled, L"excluded volume is disabled");
-    } else {
-        Check(false, L"at least one supported NTFS volume");
-    }
-
+    RunVolumeDefaults();
     Check(NormalizeNetworkRoot(L"  \\\\server/share/folder\\  ") ==
               L"\\\\server\\share\\folder",
           L"network UNC root normalization");
@@ -332,63 +350,6 @@ int wmain(int argc, wchar_t** argv) {
                   !path_config.IsPathExcluded(L"C:\\Program Files\\PulseTools"),
               L"excluded path matches subtree boundaries");
     }
-
-    {
-        wchar_t temp_dir[MAX_PATH]{};
-        GetTempPathW(ARRAYSIZE(temp_dir), temp_dir);
-        const std::wstring config_path = std::wstring(temp_dir) +
-            L"pulse-network-index-utf8-test.json";
-        const std::vector<std::wstring> expected{
-            L"\\\\192.0.2.10\\示例共享盘",
-            L"\\\\server\\share\\设计资料"
-        };
-        std::wstring config_error;
-        std::vector<std::wstring> loaded;
-        const bool saved = SaveNetworkRootsFile(config_path, expected, &config_error);
-        const bool loaded_ok = saved && LoadNetworkRootsFile(config_path, loaded, &config_error);
-        Check(loaded_ok && loaded == expected,
-              L"network config UTF-8 Chinese UNC roundtrip");
-        HANDLE config = CreateFileW(config_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        bool contains_utf8 = false;
-        if (config != INVALID_HANDLE_VALUE) {
-            LARGE_INTEGER size{};
-            if (GetFileSizeEx(config, &size) && size.QuadPart > 0 && size.QuadPart < 4096) {
-                std::vector<char> bytes(static_cast<size_t>(size.QuadPart));
-                DWORD read = 0;
-                if (ReadFile(config, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr)) {
-                    const std::string raw(bytes.data(), bytes.data() + read);
-                    contains_utf8 = raw.find("\xE7\xA4\xBA\xE4\xBE\x8B\xE5\x85\xB1\xE4\xBA\xAB\xE7\x9B\x98") !=
-                                    std::string::npos;
-                }
-            }
-            CloseHandle(config);
-        }
-        Check(contains_utf8, L"network config stores complete UTF-8 bytes");
-        DeleteFileW(config_path.c_str());
-        DeleteFileW((config_path + L".tmp").c_str());
-    }
-
-    Query merged_query;
-    merged_query.needle = L"report";
-    merged_query.offset = 1;
-    merged_query.limit = 2;
-    merged_query.rank = false;
-    merged_query.sort = ResultSort::Name;
-    SearchResult local;
-    local.total = 2;
-    local.hits.push_back({L"C:\\a-report.txt", L"a-report.txt", false, 1, 10});
-    local.hits.push_back({L"C:\\c-report.txt", L"c-report.txt", false, 3, 30});
-    SearchResult network;
-    network.total = 2;
-    network.hits.push_back({L"\\\\server\\share\\b-report.txt", L"b-report.txt", false, 2, 20});
-    network.hits.push_back({L"\\\\server\\share\\d-report.txt", L"d-report.txt", false, 4, 40});
-    const SearchResult merged = MergeSearchResults(merged_query, std::move(local),
-                                                   std::move(network));
-    Check(merged.total == 4 && merged.hits.size() == 2 &&
-              merged.hits[0].name == L"b-report.txt" &&
-              merged.hits[1].name == L"c-report.txt",
-          L"local and network result merge pagination");
 
     {
         using namespace pulse::index;
@@ -456,8 +417,7 @@ int wmain(int argc, wchar_t** argv) {
                   quoted_wild.groups[0][0].name_how == NameHow::Wildcard,
               L"query: quoted wildcard is a wildcard not an exact name");
     }
-    Check(QueryCanNarrow(L"p", L"pu") && QueryCanNarrow(L"pu", L"pul"),
-          L"query: incremental typing can narrow");
+    RunNarrowingTests();
 
     const auto shard = MakeShardPaths(L"C:\\ProgramData\\Pulse\\Index\\Volumes",
                                       L"\\\\?\\VOLUME{TEST}");

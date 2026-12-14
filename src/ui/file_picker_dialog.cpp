@@ -4,6 +4,7 @@
 #include "animation_clock.h"
 #include "breadcrumb_layout.h"
 #include "dialog_keyboard.h"
+#include "details_column_menu.h"
 #include "dialog_style.h"
 #include "edit_host.h"
 #include "file_name_edit_paste.h"
@@ -14,6 +15,7 @@
 #include "file_picker_commands.h"
 #include "file_picker_listing.h"
 #include "file_picker_tree.h"
+#include "file_row_tooltip.h"
 #include "file_view_menu.h"
 #include "fluent_menu.h"
 #include "typography.h"
@@ -43,6 +45,7 @@
 #include <cwctype>
 #include <memory>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -56,6 +59,7 @@ constexpr wchar_t kPickerSizeKey[] = L"Software\\Pulse";
 constexpr wchar_t kOpenPickerSizeValue[] = L"OpenFilePickerSizeDip";
 constexpr UINT_PTR kWatchTimer = 1;
 constexpr UINT_PTR kFrameTimer = 2;
+constexpr UINT_PTR kFileTooltipTimer = 3;
 constexpr UINT kPublishSnapshot = WM_APP + 0x3A;
 constexpr float kMinimumWidth = 500.0f, kMinimumHeight = 372.0f;
 
@@ -182,7 +186,6 @@ public:
         windows_label_ = Get(StringId::PickerWindowsDialog);
         name_label_ = spec.file_name_label.empty() ? Get(StringId::PickerFileName) : spec.file_name_label;
         file_view_.show_item_actions = false;
-        file_view_.curated_order = true;
         file_view_.embedded_picker = true;
         file_view_.selected_indices = &selection_;
         if (has_name_ && !spec.filters.empty())
@@ -287,6 +290,12 @@ private:
         hovered_basket_chip_ = chip;
         hover_started_ = GetTickCount64();
         tooltip_painted_ = false;
+    }
+    void ClearHover() {
+        ClearFileTooltip();
+        hover_ = None;
+        hovered_basket_chip_ = -1;
+        pointer_.reset();
     }
     size_t Size() const { return file_view_.EntryCount(); }
     const fs::DirEntry& SourceEntry(int index) const {
@@ -434,6 +443,8 @@ private:
                    std::wstring reveal = {}, bool reselect = false,
                    bool approved = false, bool reproject_view = false) {
         if (waiting_ || file_operation_ || (folder_change_ && !approved)) return;
+        CancelColumnPress();
+        ClearFileTooltip();
         if (ready_ && !approved && directory != directory_ && !fs::IsVirtualPath(directory) && spec_.begin_folder_change) {
             if (!spec_.begin_folder_change(Snapshot(), directory)) return;
             folder_change_ = FolderChange{std::move(directory), std::move(reveal), navigation, reselect};
@@ -592,13 +603,25 @@ private:
             order_.sort_direction = view->sort_direction;
             file_view_.group_mode = order_.group_mode = view->group_mode;
             file_view_.group_direction = order_.group_direction = view->group_direction;
-            file_view_.details_column_dividers = view->column_dividers;
-            file_view_.details_columns = std::move(view->columns);
             if (file_view_.view_mode != view->mode) {
                 file_view_.view_mode = view->mode;
                 file_view_.view_mode_direct = false;
                 ++file_view_.view_mode_revision;
                 Layout();
+            }
+        }
+        if (!same_directory) {
+            // Takeover hosts read the app's preferences, but must not write a stale copy back.
+            const auto saved = folder_columns_.find(directory_);
+            if (saved != folder_columns_.end()) {
+                file_view_.details_column_dividers = saved->second.dividers;
+                file_view_.details_columns = saved->second.columns;
+            } else if (auto& view = request->folder_view; view) {
+                file_view_.details_column_dividers = view->column_dividers;
+                file_view_.details_columns = std::move(view->columns);
+            } else {
+                file_view_.details_column_dividers = {};
+                file_view_.details_columns = {};
             }
         }
         prefix_.clear();
@@ -999,6 +1022,8 @@ private:
     void ShowFileMenu(POINT point) {
         rename_click_due_ = 0;
         if (!CommandState().ready) return;
+        ClearFileTooltip();
+        Invalidate();
         bool item_menu = false;
         if (point.x == -1 && point.y == -1) {
             if (focus_ != Files && ToolbarCommand(focus_) == PickerCommand::None) return;
@@ -1011,8 +1036,22 @@ private:
             POINT client = point;
             ScreenToClient(window_, &client);
             const auto x = static_cast<float>(client.x), y = static_cast<float>(client.y);
-            if (!ContainsRect(Bounds(Files), x, y) || OnScrollbar(x, y)) return;
-            const int row = HitRow(x, y);
+            if (!ContainsRect(Bounds(Files), x, y)) return;
+            const auto header = HitHeader(x, y);
+            if (header.region == HitTestResult::ColumnHeader || header.region == HitTestResult::ColumnDivider) {
+                if (!menu_.Create(window_, &compositor_, scale_)) return;
+                menu_.SetTheme(dark_, accent_);
+                const auto generation = file_view_.view_generation;
+                auto columns = TrackDetailsColumnMenu(menu_, point, file_view_.details_columns, file_view_.ShowStatusColumn());
+                if (!columns || done_ || generation != file_view_.view_generation) return;
+                FileColumnWidths().ApplyLayout(std::move(*columns));
+                RememberColumns();
+                Invalidate();
+                return;
+            }
+            const auto file = HitFile(x, y);
+            if (file.scrollbar) return;
+            const int row = file_view_.ViewIndex(file.source);
             item_menu = row >= 0;
             if (item_menu && !selection_.contains(file_view_.SourceIndex(row))) {
                 const bool has_draft = spec_.mode == PickerMode::Save &&
@@ -1417,6 +1456,8 @@ private:
 
     void SetViewMode(ViewMode mode, bool direct) {
         if (mode == file_view_.view_mode) return;
+        CancelColumnPress();
+        ClearFileTooltip();
         const auto previous_grouping = ActiveGrouping();
         const auto previous = FileLayout(offset_).Metrics();
         const int first = previous.column_major
@@ -1518,13 +1559,13 @@ private:
     }
 
     void StopFrame() {
+        CancelColumnPress();
+        ClearHover();
+        file_renderer_.ResetTooltip();
         scroll_.Reset();
         file_surface_.Reset();
         TickQuery(AnimationTimeMs(), false);
         tree_.Stop();
-        pointer_.reset();
-        hover_ = None;
-        hovered_basket_chip_ = -1;
         last_clicked_row_ = -1;
         control_hover_ = {};
         file_scrollbar_hover_ = tooltip_hover_ = {};
@@ -1536,6 +1577,7 @@ private:
     }
 
     void ScrollBy(float delta) {
+        ClearFileTooltip();
         FinishRename(true);
         rename_click_due_ = 0;
         scroll_.ScrollBy(offset_, delta, Maximum(), ScrollExtent(), AnimationTimeMs(), Animate());
@@ -1546,7 +1588,8 @@ private:
     void RevealCursor(bool animate = true) {
         animate = animate && Animate();
         const auto now = AnimationTimeMs();
-        scroll_.Tick(offset_, Maximum(), now, animate);
+        const float maximum = Maximum();
+        scroll_.Tick(offset_, maximum, now, animate);
         scroll_.Reset();
         const auto item = FileLayout(offset_).ItemRect(cursor_);
         const bool horizontal = HorizontalList();
@@ -1555,7 +1598,7 @@ private:
         const float extent = ScrollExtent();
         const float length = horizontal ? item.right - item.left : item.bottom - item.top;
         const float delta = start < 0.0f || length > extent ? start : std::max(0.0f, end);
-        scroll_.ScrollBy(offset_, delta, Maximum(), extent, now, animate && std::abs(delta) <= extent);
+        scroll_.ScrollBy(offset_, delta, maximum, extent, now, animate && std::abs(delta) <= extent);
         ScheduleFrame();
         Invalidate();
     }
@@ -1594,20 +1637,9 @@ private:
         }
         if (key == VK_SPACE) { Select(cursor_, false, ctrl); return; }
         const auto layout = FileLayout(offset_);
-        const int page = layout.PageDelta();
-        int next = cursor_;
-        switch (key) {
-        case VK_LEFT: if (layout.Metrics().columns > 1) next = layout.MoveIndex(next, -1, 0); else return; break;
-        case VK_RIGHT: if (layout.Metrics().columns > 1) next = cursor_ < 0 ? 0 : layout.MoveIndex(next, 1, 0); else return; break;
-        case VK_UP: next = layout.MoveIndex(next, 0, -1); break;
-        case VK_DOWN: next = cursor_ < 0 ? 0 : layout.MoveIndex(next, 0, 1); break;
-        case VK_PRIOR: next -= page; break;
-        case VK_NEXT: next += page; break;
-        case VK_HOME: next = 0; break;
-        case VK_END: next = static_cast<int>(Size()) - 1; break;
-        default: return;
-        }
-        next = std::clamp(next, 0, static_cast<int>(Size()) - 1);
+        if ((key == VK_LEFT || key == VK_RIGHT) && layout.Metrics().columns <= 1) return;
+        const int next = layout.IndexForKey(cursor_, key);
+        if (next < 0) return;
         if (ctrl && CanSelectMultiple() && !shift) cursor_ = next;
         else Select(next, shift, ctrl && shift);
         RevealCursor();
@@ -1934,6 +1966,41 @@ private:
         return D2D1::RectF(frame.left + 1, frame.top + 1, frame.right - 1, frame.bottom - 1);
     }
 
+    void ClearFileTooltip() {
+        if (file_tooltip_due_) KillTimer(window_, kFileTooltipTimer);
+        file_tooltip_due_ = 0;
+        file_tooltip_source_ = -1;
+        file_tooltip_.clear();
+    }
+
+    void DrawFileTooltip(const Theme& theme) {
+        const bool eligible = file_view_.hover_index >= 0 && pressed_ == None && !menu_.IsOpen() &&
+            CanPick() && !folder_change_ && file_view_.rename_index < 0 && !scroll_.Pending() &&
+            !file_surface_.pending && !file_renderer_.EmbeddedFileItemsMoving();
+        const int source = eligible ? file_view_.hover_index : -1;
+        if (source != file_tooltip_source_) {
+            ClearFileTooltip();
+            if (source >= 0) {
+                file_tooltip_source_ = source;
+                file_tooltip_due_ = GetTickCount64() + kTooltipDelayMs;
+                SetTimer(window_, kFileTooltipTimer, kTooltipDelayMs, nullptr);
+            }
+        }
+        // The painted name and visible columns determine whether a hint is needed.
+        if (file_tooltip_due_ && GetTickCount64() >= file_tooltip_due_) {
+            KillTimer(window_, kFileTooltipTimer);
+            file_tooltip_due_ = 0;
+            file_tooltip_ = FileRowTooltip(file_renderer_, SourceEntry(source),
+                {directory_, file_view_.view_mode, tree_.Catalog().get(), spec_.is_cloud_path});
+        }
+        // Long names can wrap beyond the list in a narrow dialog. Keep the
+        // overlay between the native edits so no child window obscures it.
+        const auto area = D2D1::RectF(0, query_opacity_ > 0.0f ? Bounds(Query).bottom : Bounds(Address).bottom,
+            static_cast<float>(compositor_.Width()), has_name_ ? Bounds(Name).top : footer_top_);
+        file_renderer_.DrawTooltip({file_tooltip_, pointer_.value_or(D2D1_POINT_2F{}), HitTestResult::Row, source},
+            area, theme, frame_now_, frame_animate_);
+    }
+
     void DrawRows(const Theme& theme, bool high_contrast) {
         const auto frame = Bounds(Files);
         const float radius = Px(theme.radius_control);
@@ -1946,10 +2013,18 @@ private:
         file_view_.scroll_x = HorizontalList() ? offset_ : 0.0f;
         file_view_.scroll_y = HorizontalList() ? 0.0f : offset_;
         file_view_.selected_count = static_cast<int>(selection_.size());
-        file_view_.hover_index = waiting_ || dragging_ || !pointer_ ? -1 : HitSource(pointer_->x, pointer_->y);
+        const bool resizing = column_resize_.Active();
+        const auto file = !waiting_ && !dragging_ && !resizing && pointer_
+            ? HitFile(pointer_->x, pointer_->y) : FileHit{};
+        file_view_.hover_index = file.source;
+        int divider = column_resize_.divider;
+        if (!resizing && pointer_ && pressed_ == None) {
+            const auto hit = HitHeader(pointer_->x, pointer_->y);
+            if (hit.region == HitTestResult::ColumnDivider) divider = hit.index;
+        }
         const float scrollbar_hover = HoverOpacity(file_scrollbar_hover_, !file_view_.loading && !waiting_ &&
-            (dragging_ || (pointer_ && OnScrollbar(pointer_->x, pointer_->y))));
-        file_renderer_.DrawEmbeddedFileView(file_view_, FileFrame(), theme, focused, scrollbar_hover,
+            !resizing && (dragging_ || file.scrollbar));
+        file_renderer_.DrawEmbeddedFileView(file_view_, FileFrame(), theme, focused, scrollbar_hover, divider, resizing,
             file_surface_, navigation_target_ ? *navigation_target_ : directory_,
             frame_animate_ && file_view_.rename_index < 0, [&] {
                 DrawRowFeedback(radius, theme, focused, high_contrast);
@@ -2101,6 +2176,7 @@ private:
         }
         painter_.DrawButton({Bounds(Cancel), cancel_label_, {}, fluent::ButtonKind::Standard, State(Cancel)});
         painter_.DrawButton({Bounds(Primary), primary_label_, {}, fluent::ButtonKind::Primary, State(Primary)});
+        DrawFileTooltip(theme);
         const bool show_tooltip = HasToolTip(hover_) &&
             pressed_ == None && !menu_.IsOpen() && GetTickCount64() - hover_started_ >= 500;
         if (show_tooltip) tooltip_control_ = hover_;
@@ -2223,19 +2299,54 @@ private:
         return None;
     }
 
-    bool OnScrollbar(float x, float y) const {
+    HitTestResult HitHeader(float x, float y) const {
+        HitTestResult hit;
+        if (y < rows_.top && ContainsRect(FileFrame(), x, y) &&
+            ShowsColumnHeader(file_view_.view_mode) && Enabled(Sort))
+            file_renderer_.HitTestColumnHeader(file_view_, FileFrame(), x, hit);
+        return hit;
+    }
+
+    void RememberColumns() {
+        folder_columns_[directory_] = {file_view_.details_column_dividers, file_view_.details_columns};
+    }
+
+    MainRenderer::ColumnWidths FileColumnWidths() {
+        return {file_view_.details_column_dividers, file_view_.search_column_dividers, file_view_.details_columns};
+    }
+
+    void CancelColumnPress() {
+        if (!column_resize_.Active() && !pressed_column_) return;
+        if (column_resize_.moved) RememberColumns();
+        column_resize_ = {};
+        pressed_column_.reset();
+        pressed_ = None;
+        if (GetCapture() == window_) ReleaseCapture();
+    }
+
+    void AutoFitColumn(int index) {
+        file_renderer_.AutoFitColumn(FileFrame(), file_view_, index, FileColumnWidths());
+        RememberColumns();
+        Invalidate();
+    }
+
+    struct FileHit {
+        int source = -1;
+        bool scrollbar = false;
+    };
+
+    FileHit HitFile(float x, float y) const {
+        if (request_ || !ContainsRect(rows_, x, y)) return {};
+        const auto layout = FileLayout(offset_);
         D2D1_RECT_F track{}, thumb{};
-        return !request_ && file_renderer_.FileScrollbarGeometry(FileLayout(0), rows_, offset_, track, thumb) &&
-            ContainsRect(track, x, y);
-    }
-
-    int HitSource(float x, float y) const {
-        if (request_ || !ContainsRect(rows_, x, y) || OnScrollbar(x, y)) return -1;
+        if (file_renderer_.FileScrollbarGeometry(layout, rows_, offset_, track, thumb) &&
+            ContainsRect(track, x, y)) return {-1, true};
         const auto offset = file_surface_.IncomingOffset(directory_);
-        return offset ? file_renderer_.FileItemFromPoint(file_view_, FileLayout(offset_), rows_, x - *offset, y) : -1;
+        if (!offset) return {};
+        return {file_renderer_.FileItemFromPoint(file_view_, layout, rows_, x - *offset, y)};
     }
 
-    int HitRow(float x, float y) const { return file_view_.ViewIndex(HitSource(x, y)); }
+    int HitRow(float x, float y) const { return file_view_.ViewIndex(HitFile(x, y).source); }
 
     bool HitName(int row, float x, float y) const {
         const auto offset = file_surface_.IncomingOffset(directory_);
@@ -2259,13 +2370,14 @@ private:
     }
 
     void MouseDown(float x, float y) {
+        ClearFileTooltip();
         rename_click_due_ = 0;
         pressed_rename_ = false;
         keyboard_file_focus_ = false;
         last_clicked_row_ = -1;
         clicked_filtered_basket_row_ = false;
         UpdateHover(x, y);
-        const auto id = Hit(x, y);
+        const auto id = hover_;
         if (id == Address && Enabled(Address)) {
             const int crumb = HitBreadcrumb(x, y);
             if (crumb < 0) { BeginAddressEdit(); return; }
@@ -2300,6 +2412,15 @@ private:
         }
         SetFocus(window_);
         SetCapture(window_);
+        if (id == Files) {
+            const auto hit = HitHeader(x, y);
+            if (hit.region == HitTestResult::ColumnDivider) {
+                column_resize_ = file_renderer_.BeginColumnResize(FileFrame(), file_view_, hit.index, x);
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+            } else if (hit.region == HitTestResult::ColumnHeader) {
+                pressed_column_ = hit.column;
+            }
+        }
         D2D1_RECT_F track{}, thumb{};
         if (id == Files && !request_ && file_renderer_.FileScrollbarGeometry(FileLayout(0), rows_, offset_, track, thumb) &&
             ContainsRect(track, x, y)) {
@@ -2315,6 +2436,22 @@ private:
     }
 
     void MouseUp(float x, float y) {
+        if (column_resize_.Active() || pressed_column_) {
+            file_renderer_.ResizeColumn(column_resize_, x, FileColumnWidths());
+            const auto column = pressed_column_;
+            CancelColumnPress();
+            UpdateHover(x, y);
+            if (column) {
+                const auto hit = HitHeader(x, y);
+                if (hit.region == HitTestResult::ColumnHeader && hit.column == *column) {
+                    order_.sort_direction = HeaderSortDirection(order_.sort_column, order_.sort_direction, *column);
+                    order_.sort_column = *column;
+                    RefreshProjection();
+                }
+            }
+            Invalidate();
+            return;
+        }
         const auto picked = std::exchange(pressed_basket_path_, std::nullopt);
         const Control down = pressed_;
         const int row = pressed_row_;
@@ -2474,6 +2611,8 @@ private:
         }
         case WM_SIZE:
             if (wparam == SIZE_MINIMIZED) { StopFrame(); return 0; }
+            CancelColumnPress();
+            ClearFileTooltip();
             if (compositor_.Dc()) { compositor_.Resize(LOWORD(lparam), HIWORD(lparam)); Layout(); }
             Invalidate();
             return 0;
@@ -2498,6 +2637,8 @@ private:
             menu_.SetScale(scale_);
             return 0;
         case WM_DPICHANGED: {
+            CancelColumnPress();
+            ClearFileTooltip();
             scale_ = HIWORD(wparam) / 96.0f;
             const auto& rect = *reinterpret_cast<const RECT*>(lparam);
             compositor_.RecreateTextFormats(scale_);
@@ -2565,6 +2706,9 @@ private:
                     GetTickCount64() - hover_started_ >= 500) { tooltip_painted_ = true; Invalidate(); }
             }
             else if (wparam == kFrameTimer) TickFrame();
+            // The watch timer also covers a failed or delayed hover timer.
+            if ((wparam == kWatchTimer || wparam == kFileTooltipTimer) && window_ &&
+                file_tooltip_due_ && GetTickCount64() >= file_tooltip_due_) Invalidate();
             return 0;
         case kPublishSnapshot:
             if (snapshot_queued_) PublishSnapshot();
@@ -2574,7 +2718,11 @@ private:
             else ApplyTreeListing(wparam);
             return 0;
         case WM_ACTIVATE:
-            if (LOWORD(wparam) == WA_INACTIVE) menu_.DismissForDeactivation(reinterpret_cast<HWND>(lparam));
+            if (LOWORD(wparam) == WA_INACTIVE) {
+                CancelColumnPress();
+                ClearHover();
+                menu_.DismissForDeactivation(reinterpret_cast<HWND>(lparam));
+            }
             else if (ready_ && !done_) FocusInitialControl();
             Invalidate();
             return 0;
@@ -2626,11 +2774,9 @@ private:
                 (message == WM_MOUSEHWHEEL && !HorizontalList())) return 0;
             if (message == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(wparam) & (MK_CONTROL | MK_SHIFT))) {
                 if (Enabled(View)) {
-                    const int accumulated = view_wheel_accum_ + GET_WHEEL_DELTA_WPARAM(wparam);
-                    const int steps = accumulated / WHEEL_DELTA;
-                    view_wheel_accum_ = accumulated % WHEEL_DELTA;
-                    if (steps) SetViewMode(ViewModeFromIndex(
-                        std::clamp(ViewModeIndex(file_view_.view_mode) - steps, 0, 7)), true);
+                    const int delta = GET_WHEEL_DELTA_WPARAM(wparam);
+                    if (auto mode = ViewModeForWheel(file_view_.view_mode, delta, view_wheel_accum_))
+                        SetViewMode(*mode, true);
                 }
                 return 0;
             }
@@ -2641,20 +2787,30 @@ private:
             if (step > 0.0f) ScrollBy(wheel * step);
             return 0;
         }
+        case WM_SETCURSOR:
+            if (LOWORD(lparam) == HTCLIENT && reinterpret_cast<HWND>(wparam) == window_) {
+                POINT point{};
+                if (column_resize_.Active() || (GetCursorPos(&point) && ScreenToClient(window_, &point) &&
+                    HitHeader(static_cast<float>(point.x), static_cast<float>(point.y)).region == HitTestResult::ColumnDivider)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+            }
+            break;
         case WM_MOUSEMOVE: {
             const float x = static_cast<float>(GET_X_LPARAM(lparam)), y = static_cast<float>(GET_Y_LPARAM(lparam));
             UpdateHover(x, y);
             tree_.MouseMove(y, IsHighContrast());
-            if (dragging_) DragScrollbar(x, y);
+            if ((column_resize_.Active() || pressed_column_) && !(wparam & MK_LBUTTON)) CancelColumnPress();
+            else if (column_resize_.Active()) file_renderer_.ResizeColumn(column_resize_, x, FileColumnWidths());
+            else if (dragging_) DragScrollbar(x, y);
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
             TrackMouseEvent(&track);
             Invalidate();
             return 0;
         }
         case WM_MOUSELEAVE:
-            hover_ = None;
-            hovered_basket_chip_ = -1;
-            pointer_.reset();
+            ClearHover();
             Invalidate();
             return 0;
         case WM_CLIPBOARDUPDATE: UpdateClipboard(); return 0;
@@ -2670,6 +2826,10 @@ private:
         case WM_LBUTTONDBLCLK: {
             rename_click_due_ = 0;
             const float x = static_cast<float>(GET_X_LPARAM(lparam)), y = static_cast<float>(GET_Y_LPARAM(lparam));
+            if (const auto hit = HitHeader(x, y); hit.region == HitTestResult::ColumnDivider) {
+                AutoFitColumn(hit.index);
+                return 0;
+            }
             const int row = HitRow(x, y);
             const int previous = std::exchange(last_clicked_row_, -1);
             if (std::exchange(clicked_filtered_basket_row_, false) && ContainsRect(rows_, x, y)) Submit();
@@ -2679,6 +2839,7 @@ private:
         }
         case WM_CAPTURECHANGED:
         case WM_CANCELMODE:
+            CancelColumnPress();
             pressed_rename_ = false;
             pressed_ = None;
             pressed_breadcrumb_.reset();
@@ -2755,6 +2916,16 @@ private:
     FilePickerResult result_;
     PaneViewModel file_view_;
     PickerFolderView order_;
+    struct FolderColumns {
+        std::array<float, 4> dividers{};
+        model::DetailsColumnPrefs columns;
+    };
+    std::unordered_map<std::wstring, FolderColumns> folder_columns_;
+    MainRenderer::ColumnResize column_resize_;
+    std::optional<SortColumn> pressed_column_;
+    int file_tooltip_source_ = -1;
+    uint64_t file_tooltip_due_ = 0;
+    std::wstring file_tooltip_;
     FilePickerBasket basket_;
     std::unordered_set<int> basket_sources_;
     std::vector<D2D1_RECT_F> basket_chips_;

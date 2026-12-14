@@ -35,6 +35,11 @@ inline void Escape(const std::wstring& input, std::wstring& output) {
         } else output += c;
     }
 }
+inline void AppendQuoted(const std::wstring& input, std::wstring& output) {
+    output += L'"';
+    Escape(input, output);
+    output += L'"';
+}
 namespace detail {
 inline int Hex(wchar_t c) {
     if (c >= L'0' && c <= L'9') return c - L'0';
@@ -202,10 +207,10 @@ private:
     bool legacy_rgb_hex_ = false, valid_ = false;
     Value root_;
 };
-inline size_t ValuePosition(const Document& doc, const std::wstring& key) {
+inline size_t ValuePosition(const Document& doc, std::wstring_view key) {
     const auto* value = doc.Find(key); return value ? value->begin : std::wstring::npos;
 }
-inline size_t ValuePosition(const std::wstring& input, const std::wstring& key) { return ValuePosition(Document(input), key); }
+inline size_t ValuePosition(const std::wstring& input, std::wstring_view key) { return ValuePosition(Document(input), key); }
 // Historical callers pass a position immediately after the opening quote.
 inline std::wstring UnescapeString(const std::wstring& input, size_t& pos) {
     if (!pos || pos > input.size()) return {};
@@ -249,24 +254,24 @@ inline std::vector<std::wstring> Strings(const Value* value) {
     for (const auto& item : value->children) { if (item.kind != Kind::String) return {}; output.push_back(item.text); }
     return output;
 }
-inline std::wstring ExtractString(const Document& doc, const std::wstring& key, std::wstring fallback = {}) { return String(doc.Find(key), std::move(fallback)); }
-inline std::wstring ExtractString(const std::wstring& input, const std::wstring& key, std::wstring fallback = {}) { return ExtractString(Document(input), key, std::move(fallback)); }
-inline int ExtractInt(const Document& doc, const std::wstring& key, int fallback = 0) { return Int(doc.Find(key), fallback); }
-inline int ExtractInt(const std::wstring& input, const std::wstring& key, int fallback = 0) { return ExtractInt(Document(input), key, fallback); }
-inline bool ExtractBool(const Document& doc, const std::wstring& key, bool fallback = false) { return Bool(doc.Find(key), fallback); }
-inline bool ExtractBool(const std::wstring& input, const std::wstring& key, bool fallback = false) { return ExtractBool(Document(input), key, fallback); }
-inline std::vector<std::wstring> ExtractStringArray(const Document& doc, const std::wstring& key) { return Strings(doc.Find(key)); }
-inline std::vector<std::wstring> ExtractStringArray(const std::wstring& input, const std::wstring& key) { return ExtractStringArray(Document(input), key); }
-inline std::wstring ExtractRaw(const Document& doc, const std::wstring& key, Kind kind) {
+inline std::wstring ExtractString(const Document& doc, std::wstring_view key, std::wstring fallback = {}) { return String(doc.Find(key), std::move(fallback)); }
+inline std::wstring ExtractString(const std::wstring& input, std::wstring_view key, std::wstring fallback = {}) { return ExtractString(Document(input), key, std::move(fallback)); }
+inline int ExtractInt(const Document& doc, std::wstring_view key, int fallback = 0) { return Int(doc.Find(key), fallback); }
+inline int ExtractInt(const std::wstring& input, std::wstring_view key, int fallback = 0) { return ExtractInt(Document(input), key, fallback); }
+inline bool ExtractBool(const Document& doc, std::wstring_view key, bool fallback = false) { return Bool(doc.Find(key), fallback); }
+inline bool ExtractBool(const std::wstring& input, std::wstring_view key, bool fallback = false) { return ExtractBool(Document(input), key, fallback); }
+inline std::vector<std::wstring> ExtractStringArray(const Document& doc, std::wstring_view key) { return Strings(doc.Find(key)); }
+inline std::vector<std::wstring> ExtractStringArray(const std::wstring& input, std::wstring_view key) { return ExtractStringArray(Document(input), key); }
+inline std::wstring ExtractRaw(const Document& doc, std::wstring_view key, Kind kind) {
     const auto* value = doc.Find(key); return value && value->kind == kind ? doc.Raw(*value) : std::wstring{};
 }
-inline std::wstring ExtractRaw(const std::wstring& input, const std::wstring& key, Kind kind) { return ExtractRaw(Document(input), key, kind); }
+inline std::wstring ExtractRaw(const std::wstring& input, std::wstring_view key, Kind kind) { return ExtractRaw(Document(input), key, kind); }
 inline std::vector<std::wstring> Objects(const Document& doc, const Value* array) {
     std::vector<std::wstring> output;
     if (!doc.Valid() || !array || array->kind != Kind::Array) return output;
     for (const auto& value : array->children) { if (value.kind != Kind::Object) return {}; output.push_back(doc.Raw(value)); }
     return output;
 }
-inline std::vector<std::wstring> ExtractObjectArray(const Document& doc, const std::wstring& key) { return Objects(doc, doc.Find(key)); }
-inline std::vector<std::wstring> ExtractObjectArray(const std::wstring& input, const std::wstring& key) { return ExtractObjectArray(Document(input), key); }
+inline std::vector<std::wstring> ExtractObjectArray(const Document& doc, std::wstring_view key) { return Objects(doc, doc.Find(key)); }
+inline std::vector<std::wstring> ExtractObjectArray(const std::wstring& input, std::wstring_view key) { return ExtractObjectArray(Document(input), key); }
 } // namespace pulse::json

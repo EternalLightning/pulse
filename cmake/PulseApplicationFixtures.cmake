@@ -56,6 +56,8 @@ if(PULSE_BUILD_ARCHITECTURE_FIXTURES)
     add_executable(pulse_virtual_location_navigation_test src/bench/virtual_location_navigation_test.cpp)
     add_executable(pulse_file_picker_commands_test src/bench/file_picker_commands_fixture_test.cpp)
     add_executable(pulse_file_picker_size_test src/bench/file_picker_size_fixture_test.cpp)
+    add_executable(pulse_file_picker_tree_motion_test src/bench/file_picker_tree_motion_test.cpp)
+    pulse_use_application_objects(pulse_file_picker_tree_motion_test)
     add_executable(pulse_terminal_appearance_test src/bench/terminal_appearance_test.cpp)
     add_executable(pulse_file_dialog_takeover_test
         src/bench/file_dialog_takeover_test.cpp

@@ -25,6 +25,7 @@ bool ApplyBackdrop(HWND hwnd, bool dark);
 void CenterOwnedWindow(HWND hwnd, HWND owner, int width, int height,
                        bool clamp_to_work_area = true);
 
+bool PrepareDialogSurface(Compositor& compositor, fluent::Painter& painter, float scale);
 void BeginSurface(Compositor& compositor, fluent::Painter& painter,
                   const Theme& theme, bool dark, bool high_contrast,
                   bool backdrop_enabled, float scale);

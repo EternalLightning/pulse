@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -24,7 +25,9 @@ struct DestinationLinkImpact {
     DWORD link_count = 0;
 };
 
-enum class ConflictChoice { Cancel, Replace, Skip, KeepBoth, Continue };
+enum class ConflictChoice { Cancel, Replace, Skip, KeepBoth, Continue, EditName };
+
+struct NameInput;
 
 struct ConflictRowInfo {
     uint64_t row_id = 0; // stable within this task's immutable transfer plan
@@ -76,6 +79,7 @@ struct ConflictItemInfo {
     std::vector<ConflictRowInfo> rows; // ordinary conflicts only; worker-created immutable snapshot
     DestinationLinkImpact link_impact;
     std::function<bool()> still_valid; // status/token only; never filesystem work
+    std::shared_ptr<const NameInput> name_input; // Only a user-initiated, single-item rename.
 };
 
 } // namespace pulse::ops

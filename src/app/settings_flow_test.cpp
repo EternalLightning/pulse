@@ -257,16 +257,13 @@ int RunAdaptiveColumnsTest(AppState& s, const wchar_t* output) {
             check(hit.region == ui::HitTestResult::ColumnDivider && hit.pane_index == static_cast<int>(i),
                 "double-click fixture hits the active tab's actual column divider");
             if (hit.region != ui::HitTestResult::ColumnDivider) break;
-            s.columnResizing = true;
-            s.columnResizeIndex = hit.index;
-            s.columnResizePane = hit.pane_index;
-            SetCapture(s.hwnd);
-            check(GetCapture() == s.hwnd, "double-click fixture begins with mouse capture");
+            HandleLButtonDown(&s, s.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+            check(s.columnResize.drag.Active() && GetCapture() == s.hwnd, "double-click fixture begins with mouse capture");
             HandleLButtonDblClk(&s, s.hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(x, y));
             check(tab->details_column_dividers[0] == 0.0f &&
                   tab->search_column_dividers == std::array<float, 5>{0.28f, 0.48f, 0.70f, 0.86f},
                 "actual divider double-click refits adjacent columns without changing the other layout");
-            check(!s.columnResizing && s.columnResizeIndex == -1 && s.columnResizePane == -1 &&
+            check(!s.columnResize.drag.Active() && s.columnResize.pane == -1 &&
                   GetCapture() != s.hwnd,
                 "actual divider double-click stops resizing and releases mouse capture");
             exercised = true;
@@ -274,9 +271,7 @@ int RunAdaptiveColumnsTest(AppState& s, const wchar_t* output) {
         }
         check(exercised, "actual divider double-click regression was exercised");
         if (GetCapture() == s.hwnd) ReleaseCapture();
-        s.columnResizing = false;
-        s.columnResizeIndex = -1;
-        s.columnResizePane = -1;
+        s.columnResize = {};
         tab->current_path = saved_path;
         tab->view_mode = saved_view;
         tab->details_column_dividers = saved_details;

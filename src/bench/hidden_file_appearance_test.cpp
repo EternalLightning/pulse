@@ -136,8 +136,9 @@ int main() {
                 const auto capture = [&](DWORD attrs, const wchar_t* label, bool cut = false) {
                     view.pane.entries.front().attrs = attrs;
                     column_entries->front().attrs = attrs;
-                    view.pane.cut_names.clear();
-                    if (cut) view.pane.cut_names.insert(entry.name);
+                    view.pane.cut_names = cut
+                        ? std::make_shared<const std::unordered_set<std::wstring>>(std::unordered_set{entry.name})
+                        : nullptr;
                     dc->BeginDraw();
                     dc->Clear(theme.bg);
                     renderer.Render(vm, bounds, theme);

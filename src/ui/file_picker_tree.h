@@ -38,8 +38,8 @@ public:
     void CancelPointer();
     void Scroll(float wheel_steps, UINT lines, bool animate);
     bool Tick(uint64_t now, bool animate);
-    bool Pending() const { return scroll_.Pending(); }
-    void Stop() { scroll_.Reset(); scrollbar_hover_ = {}; ++draw_frame_; CancelPointer(); }
+    bool Pending() const { return scroll_.Pending() || !moving_branches_.empty(); }
+    void Stop();
 
 private:
     enum Group { OneDrive, OpenTabs, QuickAccess, Devices, GroupCount };
@@ -53,17 +53,24 @@ private:
         Node* parent = nullptr;
         std::vector<std::unique_ptr<Node>> children;
         Listing listing;
-        BinaryTransition hover, disclosure;
+        BinaryTransition hover, disclosure, branch;
         uint64_t draw_frame = 0;
-        float top = 0.0f;
         bool divider = false;
         bool pinned = false;
         bool shortcut = false;
         bool expanded = false;
         bool loaded = false;
         bool failed = false;
+        bool reveal_on_load = false;
 
         bool Expandable() const { return !target.pulse_folder && !target.native_folder && !pinned && !shortcut && (!loaded || !children.empty()); }
+    };
+
+    struct Row {
+        Node* node;
+        float top;
+        float bottom;
+        bool interactive;
     };
 
     Node& AddRoot(Group group, PickerPlace place);
@@ -71,22 +78,28 @@ private:
     float Viewport() const;
     float Maximum() const;
     size_t FirstRowEndingAfter(float y) const;
-    D2D1_RECT_F RowBounds(size_t row) const;
-    D2D1_RECT_F DisclosureBounds(const Node& node, size_t row) const;
+    D2D1_RECT_F RowBounds(const Row& row) const;
+    D2D1_RECT_F DisclosureBounds(const Row& row) const;
     fluent::ScrollbarSpec Scrollbar() const;
     Node* Hit(float x, float y, bool* disclosure = nullptr) const;
     bool OnScrollbar(float x, float y) const;
     void DragScrollbar(float y, bool high_contrast);
     void Fetch(Node& node);
     void Toggle(Node& node, bool animate);
+    void StartBranchMotion(Node& node, uint64_t now);
     Target Activate(Node& node);
     void RebuildRows(bool animate);
     void AppendRows(Node& node);
+    void LayoutRows(uint64_t now, bool animate);
+    float AppendPaintedRows(Node& node, float top, bool interactive);
     void SyncPath(bool animate);
     void Reveal(Node* node, bool animate);
+    void ScrollToRow(Node* node, uint64_t now, bool animate);
 
     std::array<std::vector<std::unique_ptr<Node>>, GroupCount> roots_;
     std::vector<Node*> rows_;
+    std::vector<Row> painted_rows_;
+    std::vector<Node*> moving_branches_;
     std::vector<Node*> pending_;
     Listing places_request_;
     std::shared_ptr<const model::PlacesCatalog> catalog_;
@@ -94,6 +107,7 @@ private:
     Node* selected_ = nullptr;
     Node* cursor_ = nullptr;
     Node* pressed_ = nullptr;
+    Node* reveal_after_motion_ = nullptr;
     HWND window_ = nullptr;
     D2D1_RECT_F bounds_{};
     SmoothScroll scroll_;

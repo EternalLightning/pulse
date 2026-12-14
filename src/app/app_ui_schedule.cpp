@@ -89,6 +89,12 @@ void StopUiScheduling(AppState& s) {
     s.ui_schedule.maintenance_ms = 0;
 }
 
+static uint64_t HoverTooltipDeadline(const AppState& s) {
+    if (!s.hoverRegion || !s.tooltipText.empty() || !s.hoverSince ||
+        s.ui_schedule.tooltip_checked_since == s.hoverSince) return 0;
+    return s.hoverSince + ui::kTooltipDelayMs;
+}
+
 void SyncUiScheduling(AppState& s) {
     if (s.ui_schedule.stopped || !s.hwnd || !IsWindow(s.hwnd)) return;
     const bool visible = IsWindowVisible(s.hwnd) && !IsIconic(s.hwnd);
@@ -116,9 +122,7 @@ void SyncUiScheduling(AppState& s) {
             plan.Include(s.folder_size_sort_due ? s.folder_size_sort_due : now);
         plan.Include(s.ui_schedule.operation_window_due);
         if (visible) {
-            if (s.hoverRegion && s.tooltipText.empty() && s.hoverSince &&
-                s.ui_schedule.tooltip_checked_since != s.hoverSince)
-                plan.Include(s.hoverSince + 150);
+            plan.Include(HoverTooltipDeadline(s));
             plan.Include(s.renderer.DetailsPreviewDeadline());
             plan.Include(EmbeddedTerminalCaretDeadline(s));
             plan.Include(s.sidebarFadeDeadline);
@@ -162,8 +166,7 @@ bool RunUiDeadlines(AppState& s, uint64_t now) {
         if (valid) ShowRenameOverlay(s);
     }
     if (IsWindowVisible(s.hwnd) && !IsIconic(s.hwnd)) {
-        if (s.hoverRegion && s.tooltipText.empty() && s.hoverSince && now >= s.hoverSince + 150 &&
-            s.ui_schedule.tooltip_checked_since != s.hoverSince) {
+        if (const auto due = HoverTooltipDeadline(s); due && due <= now) {
             s.ui_schedule.tooltip_checked_since = s.hoverSince;
             s.tooltipText = TooltipForHover(s);
             dirty |= !s.tooltipText.empty();

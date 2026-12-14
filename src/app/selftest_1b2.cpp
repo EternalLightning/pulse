@@ -1867,10 +1867,10 @@ void TestMenuModel() {
     Check(!items.empty() && items[0].quick_swatches.size() == 4 &&
           items[0].quick_swatches[0].command == CmdCut &&
           items[0].quick_swatches[1].command == CmdCopy &&
-          items[0].quick_swatches[2].command == CmdDelete &&
-          items[0].quick_swatches[3].command == CmdRename &&
+          items[0].quick_swatches[2].command == CmdRename &&
+          items[0].quick_swatches[3].command == CmdDelete &&
           !items[0].quick_swatches[0].glyph.empty(),
-          L"menu: icon strip carries 剪切/复制/删除/重命名");
+          L"menu: icon strip carries 剪切/复制/重命名/删除");
     Check(items.size() > 3 && !items[3].children.empty() &&
           items[3].children[0].command == CmdCopyFullPath &&
           items[3].children[0].shortcut == L"Ctrl+Shift+C",
@@ -2005,30 +2005,26 @@ void TestMenuModel() {
 
     // Background menu + new dropdown (toolbar reuses the same component).
     auto bg = BuildBackgroundMenu(true, true, L"撤销移动 a.txt");
-    Check(!bg.empty() && bg[0].command == CmdNewFolder, L"menu: background menu starts with 新建文件夹");
-    bool has_invert = false, has_wildcard = false, has_select_all = false;
-    for (const auto& it : bg) {
-        if (it.command == CmdInvertSelection) has_invert = true;
-        if (it.command == CmdSelectWildcard) has_wildcard = true;
-        if (it.command == CmdSelectAll) has_select_all = true;
-    }
-    Check(has_select_all && has_invert && has_wildcard,
+    Check(!bg.empty() && bg[0].command == CmdNewMenu && !bg[0].children.empty() &&
+          bg[0].children[0].command == CmdNewFolder, L"menu: background menu starts with 新建 > 文件夹");
+    Check(bg.size() > 3 && bg[3].children.size() == 3 && bg[3].children[0].command == CmdSelectAll &&
+          bg[3].children[1].command == CmdInvertSelection && bg[3].children[2].command == CmdSelectWildcard,
           L"menu: background has 全选 / 反选 / 通配选择");
     BackgroundViewOptions options;
     options.view_mode = ui::ViewMode::LargeIcons;
     options.sort_column = ui::SortColumn::Size;
     options.sort_direction = ui::SortDirection::Desc;
     AppendBackgroundViewCommands(bg, options);
-    Check(bg[0].children.size() == 2 && bg[0].children[0].selected_choice == 3 &&
-          bg[0].children[1].choices.size() == 4 && bg[0].children[1].selected_choice == 2,
+    Check(bg[3].children.size() == 2 && bg[3].children[0].selected_choice == 3 &&
+          bg[3].children[1].choices.size() == 4 && bg[3].children[1].selected_choice == 2,
           L"menu: background reflects the active grid and its slider value");
-    const auto& sort = bg[1].children;
+    const auto& sort = bg[4].children;
     Check(sort.size() == 9 && sort[3].command == CmdSortSize && sort[3].radio &&
           !sort[4].radio && sort[5].radio && sort[5].separator_after &&
           sort[6].command == CmdFolderSortTop && sort[6].radio &&
           !sort[7].radio && !sort[8].radio,
           L"menu: background reflects size descending with separate radio groups");
-    Check(bg[2].command == CmdRefresh && bg[2].shortcut == L"F5" &&
+    Check(bg[6].command == CmdRefresh && bg[6].shortcut == L"F5" &&
           bg.back().command == CmdFolderProperties,
           L"menu: background refresh and explicit folder properties");
     options.filesystem = false;
@@ -2036,7 +2032,7 @@ void TestMenuModel() {
     options.sort_column = ui::SortColumn::Path;
     auto virtual_bg = BuildBackgroundMenu(false, false, L"");
     AppendBackgroundViewCommands(virtual_bg, options);
-    Check(virtual_bg[1].children.size() == 10 && virtual_bg[1].children[4].radio &&
+    Check(virtual_bg[4].children.size() == 10 && virtual_bg[4].children[4].radio &&
           virtual_bg.back().command != CmdFolderProperties,
           L"menu: search offers path sorting without folder properties");
     options.indexed_search = true;

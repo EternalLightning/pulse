@@ -51,8 +51,14 @@ public:
         SetForegroundWindow(hwnd_);
         if (!edits_.empty()) {
             SetFocus(edits_.front());
-            if (spec.select_all) SendMessageW(edits_.front(), EM_SETSEL, 0, -1);
+            if (spec.select_all) {
+                const auto dot = spec.fields.front().text.rfind(L'.');
+                const auto end = spec.select_stem && dot != std::wstring::npos && dot > 0
+                    ? static_cast<LPARAM>(dot) : -1;
+                SendMessageW(edits_.front(), EM_SETSEL, 0, end);
+            }
         }
+        if (spec_.still_valid) SetTimer(hwnd_, 1, 100, nullptr);
         MSG message{};
         while (!done_ && GetModalMessage(message)) {
             TranslateMessage(&message);
@@ -147,7 +153,7 @@ private:
     }
     void Complete(bool accepted) {
         if (done_) return;
-        if (accepted) {
+        if (accepted && (!spec_.still_valid || spec_.still_valid())) {
             SyncValidation();
             if (!validation_.enabled) return;
             result_ = {true, Values(), checked_};
@@ -349,6 +355,9 @@ private:
         case WM_CAPTURECHANGED:
         case WM_CANCELMODE:
             pressed_ = 0; if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); return 0;
+        case WM_TIMER:
+            if (wparam == 1 && spec_.still_valid && !spec_.still_valid()) Complete(false);
+            return 0;
         case WM_CLOSE: Complete(false); return 0;
         case WM_PAINT: {
             PAINTSTRUCT paint{}; BeginPaint(hwnd_, &paint); Render(); EndPaint(hwnd_, &paint); return 0;
@@ -411,12 +420,14 @@ InputDialogResult ShowInputDialog(HWND owner, const InputDialogSpec& spec, bool 
 }
 
 std::wstring PromptFileName(HWND owner, InputDialogSpec spec, std::wstring initial, size_t limit,
-                            bool dark, D2D1_COLOR_F accent) {
+                            bool dark, D2D1_COLOR_F accent, bool conflict) {
     using I = l10n::StringId;
     const auto prompt = l10n::Get(I::CreateItemNamePrompt);
     spec.select_all = !initial.empty();
     spec.fields.push_back({100, prompt, std::move(initial), prompt, 100, limit});
-    spec.validate = [](const std::vector<std::wstring>& values) {
+    spec.validate = [taken = conflict ? spec.fields.front().text : std::wstring{}](const std::vector<std::wstring>& values) {
+        if (!taken.empty() && values.front() == taken)
+            return InputDialogValidation{false, l10n::Get(I::RenameTargetExists)};
         const bool valid = path::IsValidFileName(values.front());
         return InputDialogValidation{valid, !valid && !values.front().empty() ?
             l10n::Get(I::InvalidName) : std::wstring{}};

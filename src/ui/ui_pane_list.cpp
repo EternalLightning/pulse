@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "search_banner_layout.h"
+#include "listing_recovery.h"
 #include "banner_reveal.h"
 #include "animation_clock.h"
 // ui_pane_list.cpp — Pane, list, empty states, columns, and icons.
@@ -34,6 +35,7 @@
 #include <cmath>
 #include <cwchar>
 #include <cwctype>
+#include <span>
 #include <string_view>
 
 namespace pulse::ui {
@@ -358,14 +360,27 @@ D2D1_RECT_F MainRenderer::FilterEditRect(const D2D1_RECT_F& pane_bounds, float e
     return rc;
 }
 
+namespace {
+MainRenderer::DetailsColumnLayout ColumnArea(const D2D1_RECT_F& bounds, float scale, float margin) {
+    const auto content = DetailsContentRect(bounds, scale);
+    MainRenderer::DetailsColumnLayout columns;
+    columns.left = content.left + margin;
+    columns.right = std::max(columns.left, content.right - margin * 3.0f);
+    return columns;
+}
+
+// Fit both renderers so the last glyph is visible with either text backend.
+float ColumnTextWidth(Compositor* compositor, IDWriteTextFormat* format, const std::wstring& text) {
+    float luma = 0.0f;
+    compositor->MeasureLumaText(text, format, luma);
+    return std::max(luma, MeasureTextWidth(compositor->DwriteFactory(), format, text));
+}
+}
+
 MainRenderer::DetailsColumnLayout MainRenderer::DetailsColumns(
     const D2D1_RECT_F& pane_bounds, const PaneViewModel& vm) const {
-    auto columns = DetailsColumns(pane_bounds, vm.details_column_dividers, vm.HasPathColumn(),
-                                  vm.search_column_dividers, vm.ShowStatusColumn());
-    if (!vm.HasPathColumn() && vm.details_columns.configured && model::ValidDetailsColumns(vm.details_columns)) {
-        DetailsColumnLayout configured;
-        configured.left = columns.left;
-        configured.right = columns.right;
+    if (vm.UsesConfiguredColumns()) {
+        auto configured = ColumnArea(pane_bounds, scale_, margin_);
         configured.count = 1;
         configured.kinds[0] = ColumnKind::Name;
         const auto automatic = AutoColumnWidths();
@@ -402,6 +417,8 @@ MainRenderer::DetailsColumnLayout MainRenderer::DetailsColumns(
         configured.cloud_left = configured.Left(ColumnKind::Cloud);
         return configured;
     }
+    auto columns = DetailsColumns(pane_bounds, vm.details_column_dividers, vm.HasPathColumn(),
+                                  vm.search_column_dividers, vm.ShowStatusColumn());
     // Explicit divider positions remain a manual override. A drag starts by
     // capturing this measured layout, so the first movement does not jump.
     const bool manual = vm.HasPathColumn()
@@ -410,22 +427,16 @@ MainRenderer::DetailsColumnLayout MainRenderer::DetailsColumns(
     if (manual || !columns.Has(ColumnKind::Date) || !columns.Has(ColumnKind::Type) ||
         !columns.Has(ColumnKind::Size) || vm.view_mode != ViewMode::Details ||
         !compositor_ || !compositor_->TextFormat()) return columns;
-    const std::array<std::wstring, 3> labels{
-        vm.date_column_label.empty() ? l10n::Get(l10n::StringId::ColumnModified)
-                                     : vm.date_column_label,
-        l10n::Get(l10n::StringId::ColumnType), l10n::Get(l10n::StringId::ColumnSize)};
-    auto measure = [&](const std::wstring& text, IDWriteTextFormat* format) {
-        float luma = 0.0f;
-        compositor_->MeasureLumaText(text, format, luma);
-        return std::max(luma, MeasureTextWidth(compositor_->DwriteFactory(), format, text));
-    };
     const auto automatic = AutoColumnWidths();
-    std::array<float, 3> measured{automatic.date * scale_, automatic.type * scale_, automatic.size * scale_};
-    for (size_t i = 0; i < measured.size(); ++i) {
-        // Include both cell insets, ink overhang and a sort indicator. Reserving
-        // the indicator for every header avoids widths jumping when sorting.
-        measured[i] = std::max(measured[i], measure(labels[i], compositor_->HeaderFormat()) + 35.0f * scale_);
-    }
+    // Reserve the sort indicator on every header to keep widths stable when sorting.
+    const auto initial_width = [&](float dip, const std::wstring& label) {
+        return std::max(dip * scale_, ColumnTextWidth(compositor_, compositor_->HeaderFormat(), label) + 35.0f * scale_);
+    };
+    std::array<float, 3> measured{
+        initial_width(automatic.date, vm.date_column_label.empty() ? l10n::Get(l10n::StringId::ColumnModified)
+                                                                  : vm.date_column_label),
+        initial_width(automatic.type, l10n::Get(l10n::StringId::ColumnType)),
+        initial_width(automatic.size, l10n::Get(l10n::StringId::ColumnSize))};
     // Bound work for very large directories and paged searches. Only resident
     // rows near the viewport are inspected; sizing must never fetch disk data.
     const size_t start = static_cast<size_t>(std::max(0.0f, vm.scroll_y) /
@@ -435,12 +446,10 @@ MainRenderer::DetailsColumnLayout MainRenderer::DetailsColumns(
         const int source = vm.SourceIndex(static_cast<int>(row));
         if (source < 0 || (vm.content_results && !vm.content_results->Ready(source))) continue;
         const auto& entry = MakeVisibleEntry(vm, static_cast<size_t>(source));
-        const std::wstring* values[] = { &entry.date_text, &entry.type_text, &entry.size_text };
-        for (size_t i = 0; i < measured.size(); ++i)
-            measured[i] = std::max(measured[i],
-                CellTextWidth(*values[i]) + 20.0f * scale_);
+        measured[0] = std::max(measured[0], CellTextWidth(entry.date_text) + 20.0f * scale_);
         measured[1] = std::max(measured[1], CellTextWidth(entry.type_text) +
             (20.0f + TypeChipWidthDip(TypeChipLabel(entry.name, entry.is_dir))) * scale_);
+        measured[2] = std::max(measured[2], CellTextWidth(entry.size_text) + 20.0f * scale_);
     }
     FitDetailsMetadata(columns.widths, columns.count, measured, scale_, columns.cloud_width);
     columns.cloud_left = columns.Left(ColumnKind::Cloud);
@@ -452,36 +461,27 @@ float MainRenderer::ConfiguredColumnMinimumWidth(ColumnKind kind) const {
         std::max(24.0f * scale_, CellTextWidth(DetailsColumnLabel(kind)) + 20.0f * scale_);
 }
 
-void MainRenderer::ResizeConfiguredColumn(const D2D1_RECT_F& pane_bounds, PaneViewModel& vm,
-                                          int divider_index, float cursor_x) const {
-    const auto columns = DetailsColumns(pane_bounds, vm);
-    if (!vm.details_columns.configured || vm.HasPathColumn() || divider_index < 0 ||
-        divider_index + 1 >= columns.count || scale_ <= 0.0f) return;
-    const size_t left = static_cast<size_t>(divider_index);
-    const size_t right = left + 1;
-    const float x0 = left ? columns.DividerX(divider_index - 1) : columns.left;
-    const float x2 = columns.DividerX(divider_index + 1);
-    const float first = x0 + ConfiguredColumnMinimumWidth(columns.kinds[left]);
-    const float last = x2 - ConfiguredColumnMinimumWidth(columns.kinds[right]);
-    if (first > last) return;
-    const float edge = std::clamp(cursor_x, first, last);
-    if (columns.kinds[left] != ColumnKind::Name)
-        vm.details_columns.widths[static_cast<size_t>(columns.kinds[left])] = std::clamp((edge - x0) / scale_, 24.0f, 4096.0f);
-    vm.details_columns.widths[static_cast<size_t>(columns.kinds[right])] = std::clamp((x2 - edge) / scale_, 24.0f, 4096.0f);
+void MainRenderer::ColumnWidths::ApplyLayout(model::DetailsColumnPrefs layout) {
+    if (!layout.configured) details = {};
+    configured = std::move(layout);
 }
 
-void MainRenderer::AutoFitConfiguredColumn(PaneViewModel& vm, const D2D1_RECT_F& pane_bounds,
-                                           int divider_index) const {
+void MainRenderer::AutoFitColumn(const D2D1_RECT_F& pane_bounds, const PaneViewModel& vm,
+                                 int divider_index, ColumnWidths widths) const {
+    if (!vm.UsesConfiguredColumns()) {
+        AutoFitColumnDivider(pane_bounds, widths.details, vm.HasPathColumn(), widths.paths,
+                             divider_index, vm.ShowStatusColumn());
+        return;
+    }
     const auto columns = DetailsColumns(pane_bounds, vm);
-    if (!vm.details_columns.configured || divider_index < 0 || divider_index >= columns.count) return;
+    if (divider_index < 0 || divider_index >= columns.count) return;
     for (int side = divider_index; side <= std::min(divider_index + 1, columns.count - 1); ++side)
-        vm.details_columns.widths[static_cast<size_t>(columns.kinds[static_cast<size_t>(side)])] = 0.0f;
+        widths.configured.widths[static_cast<size_t>(columns.kinds[static_cast<size_t>(side)])] = 0.0f;
 }
 
 MainRenderer::ColumnAutoWidths MainRenderer::AutoColumnWidths() const {
     using pulse::l10n::StringId;
-    const std::wstring language = pulse::l10n::Get(StringId::TypeFolder) +
-        pulse::l10n::Get(StringId::DateToday);
+    const auto* language = pulse::l10n::LocaleName();
     if (auto_widths_scale_ == scale_ && auto_widths_language_ == language)
         return auto_widths_;
     ColumnAutoWidths out;
@@ -489,11 +489,8 @@ MainRenderer::ColumnAutoWidths MainRenderer::AutoColumnWidths() const {
     IDWriteTextFormat* fmt = compositor_ ? compositor_->TextFormat() : nullptr;
     IDWriteTextFormat* header = compositor_ ? compositor_->HeaderFormat() : nullptr;
     if (factory && fmt && header && scale_ > 0.0f) {
-        // LumaText and DWrite advances differ slightly; fit the wider one.
         auto measure = [&](IDWriteTextFormat* format, const std::wstring& text) {
-            float luma = 0.0f;
-            compositor_->MeasureLumaText(text, format, luma);
-            return std::max(MeasureTextWidth(factory, format, text), luma) / scale_;
+            return ColumnTextWidth(compositor_, format, text) / scale_;
         };
         const float pad = 16.0f + 4.0f;   // 8 DIP inset per side + rounding slack
         const float sort_icon = 15.0f;    // header chevron when the column is sorted
@@ -542,19 +539,14 @@ float MainRenderer::CellTextWidth(const std::wstring& text, bool small_text) con
     if (text.empty() || !compositor_) return 0.0f;
     IDWriteTextFormat* fmt = small_text ? compositor_->SmallFormat() : compositor_->TextFormat();
     if (!fmt) return 0.0f;
-    if (cell_text_widths_scale_ != scale_ || cell_text_widths_.size() > 8192) {
-        cell_text_widths_.clear();
+    if (cell_text_widths_scale_ != scale_ || cell_text_widths_[0].size() + cell_text_widths_[1].size() > 8192) {
+        for (auto& cache : cell_text_widths_) cache.clear();
         cell_text_widths_scale_ = scale_;
     }
-    std::wstring key;
-    key.reserve(text.size() + 1);
-    key.push_back(small_text ? L's' : L'n');
-    key += text;
-    if (const auto it = cell_text_widths_.find(key); it != cell_text_widths_.end()) return it->second;
-    float luma = 0.0f;
-    compositor_->MeasureLumaText(text, fmt, luma);
-    const float width = std::max(luma, MeasureTextWidth(compositor_->DwriteFactory(), fmt, text));
-    cell_text_widths_.emplace(std::move(key), width);
+    auto& cache = cell_text_widths_[small_text ? 1 : 0];
+    if (const auto it = cache.find(text); it != cache.end()) return it->second;
+    const float width = ColumnTextWidth(compositor_, fmt, text);
+    cache.emplace(text, width);
     return width;
 }
 
@@ -568,10 +560,7 @@ MainRenderer::DetailsColumnLayout MainRenderer::DetailsColumns(
     const std::array<float, 4>& dividers,
     bool search_view,
     const std::array<float, 5>& search_dividers, bool cloud_status) const {
-    DetailsColumnLayout out;
-    const auto content = DetailsContentRect(pane_bounds, scale_);
-    out.left = content.left + margin_;
-    out.right = std::max(out.left, content.right - margin_ * 3.0f);
+    auto out = ColumnArea(pane_bounds, scale_, margin_);
     out.cloud_width = cloud_status ? CloudStatusColumnWidth(out.right - out.left, scale_) : 0.0f;
     if (out.cloud_width > 0.0f) {
         const float manual_cloud = ManualWidthDip(search_view ? search_dividers[4] : dividers[3]);
@@ -590,17 +579,13 @@ MainRenderer::DetailsColumnLayout MainRenderer::DetailsColumns(
     const float manual_type = ManualWidthDip(search_view ? search_dividers[2] : dividers[1]);
     const float manual_size = ManualWidthDip(search_view ? search_dividers[3] : dividers[2]);
     struct Meta { ColumnKind kind; float width; float automatic; };
-    std::vector<Meta> meta{
+    std::array<Meta, 3> metadata{{
         {ColumnKind::Date, (manual_date > 0.0f ? manual_date : fitted.date) * scale_, fitted.date * scale_},
         {ColumnKind::Type, (manual_type > 0.0f ? manual_type : fitted.type) * scale_, fitted.type * scale_},
-        {ColumnKind::Size, (manual_size > 0.0f ? manual_size : fitted.size) * scale_, fitted.size * scale_}};
+        {ColumnKind::Size, (manual_size > 0.0f ? manual_size : fitted.size) * scale_, fitted.size * scale_}}};
+    std::span<Meta> meta = metadata;
     auto meta_sum = [&] { float sum = 0.0f; for (const auto& m : meta) sum += m.width; return sum; };
     auto automatic_sum = [&] { float sum = 0.0f; for (const auto& m : meta) sum += m.automatic; return sum; };
-    auto drop = [&](ColumnKind kind) {
-        for (auto it = meta.begin(); it != meta.end(); ++it)
-            if (it->kind == kind) { meta.erase(it); return true; }
-        return false;
-    };
     // Column visibility depends on the viewport, never on a divider drag.
     // Otherwise captured widths can reveal a hidden column on mouse-down,
     // or a growing column can remove the divider currently being dragged.
@@ -613,9 +598,12 @@ MainRenderer::DetailsColumnLayout MainRenderer::DetailsColumns(
         path_column = false;
         out.two_line = true;
     }
-    // Low-value columns go first when the name would get too narrow.
-    while (automatic_total - automatic_sum() < min_name + (path_column ? min_path : 0.0f) && meta.size() > 1) {
-        if (!drop(ColumnKind::Type)) drop(ColumnKind::Date);
+    // Drop Type first, then Date. Size always remains visible.
+    const float min_flexible = min_name + (path_column ? min_path : 0.0f);
+    if (automatic_total - automatic_sum() < min_flexible) {
+        meta[1] = meta[2];
+        meta = meta.first(2);
+        if (automatic_total - automatic_sum() < min_flexible) meta = meta.last(1);
     }
     const float floor_flex = (kDetailsMinNameDip + (path_column ? kDetailsMinPathDip : 0.0f)) * scale_;
     const float available = std::max(0.0f, total - floor_flex);
@@ -676,6 +664,16 @@ int ManualSlot(MainRenderer::ColumnKind kind, bool search_view) {
 }
 }
 
+MainRenderer::ColumnResize MainRenderer::BeginColumnResize(const D2D1_RECT_F& bounds,
+    const PaneViewModel& pane, int divider, float x) const {
+    const auto columns = DetailsColumns(bounds, pane);
+    if (divider < 0 || divider >= columns.count - 1 || scale_ <= 0.0f) return {};
+    using Mode = ColumnResize::Mode;
+    const auto mode = pane.HasPathColumn() ? Mode::Paths :
+        pane.UsesConfiguredColumns() ? Mode::Configured : Mode::Details;
+    return {columns, mode, divider, x};
+}
+
 void MainRenderer::AutoFitColumnDivider(const D2D1_RECT_F& pane_bounds,
                                         std::array<float, 4>& dividers, bool search_view,
                                         std::array<float, 5>& search_dividers, int divider_index, bool cloud_status) const {
@@ -731,6 +729,42 @@ std::array<float, N> ResizeColumns(const MainRenderer::DetailsColumnLayout& layo
     }
     return stored;
 }
+}
+
+void MainRenderer::ResizeColumn(ColumnResize& drag, float x, ColumnWidths widths) const {
+    if (!drag.Active() || x == drag.last_x || scale_ <= 0.0f) return;
+    const auto& columns = drag.layout;
+    if (drag.mode == ColumnResize::Mode::Configured) {
+        const size_t left = static_cast<size_t>(drag.divider);
+        const size_t right = left + 1;
+        const float x0 = left ? columns.DividerX(drag.divider - 1) : columns.left;
+        const float x2 = columns.DividerX(drag.divider + 1);
+        const float first = x0 + ConfiguredColumnMinimumWidth(columns.kinds[left]);
+        const float last = x2 - ConfiguredColumnMinimumWidth(columns.kinds[right]);
+        if (first > last) return;
+        const float edge = std::clamp(x, first, last);
+        auto& stored = widths.configured.widths;
+        if (columns.kinds[left] != ColumnKind::Name)
+            stored[static_cast<size_t>(columns.kinds[left])] = std::clamp((edge - x0) / scale_, 24.0f, 4096.0f);
+        stored[static_cast<size_t>(columns.kinds[right])] = std::clamp((x2 - edge) / scale_, 24.0f, 4096.0f);
+    } else {
+        const bool paths = drag.mode == ColumnResize::Mode::Paths;
+        // Only a real drag opts out of automatic sizing. Freeze the other measured columns once.
+        if (!drag.moved) {
+            for (int i = 0; i < columns.count; ++i) {
+                const auto kind = columns.kinds[i];
+                const int slot = ManualSlot(kind, paths);
+                if (slot < 0 || (kind == ColumnKind::Name && !columns.Has(ColumnKind::Path))) continue;
+                const float width = columns.widths[i] / scale_;
+                if (paths) widths.paths[slot] = width;
+                else widths.details[slot] = width;
+            }
+        }
+        if (paths) widths.paths = ResizeColumns(columns, widths.paths, true, drag.divider, x, scale_);
+        else widths.details = ResizeColumns(columns, widths.details, false, drag.divider, x, scale_);
+    }
+    drag.last_x = x;
+    drag.moved = true;
 }
 
 std::array<float, 4> MainRenderer::ResizeDetailsColumnDivider(
@@ -853,7 +887,7 @@ void MainRenderer::DrawFileIcon(float x, float y, float size, const Theme& theme
 }
 
 void MainRenderer::DrawEntryIcon(const ListEntryView& entry, float x, float y, float size,
-                                 const Theme& theme) {
+                                 const Theme& theme, bool shell_icon_pending) {
     const auto dest = D2D1::RectF(x, y, x + size, y + size);
     if (entry.pc_device) {
         DrawIconText(x, y, size, size, L"\xE8EA", L"MTP", theme.accent_ink, 0.9f);
@@ -875,7 +909,7 @@ void MainRenderer::DrawEntryIcon(const ListEntryView& entry, float x, float y, f
             {x + size * 0.64f, y + size * 0.5f}, brTextSecondary_.get(), std::max(1.0f, size * 0.045f));
         return;
     }
-    if (compositor_ && compositor_->Dc() &&
+    if (!shell_icon_pending && compositor_ && compositor_->Dc() &&
         icon_cache_.Draw(compositor_->Dc(), dest, entry.path, entry.name, entry.is_dir, entry.attrs)) {
         return;
     }
@@ -970,9 +1004,11 @@ void MainRenderer::DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewM
     }
     if (pane.listing_failed || !pane.filter_text.empty()) {
         const bool failed = pane.listing_failed;
-        const PaneEmptyLayout layout = MakePaneEmptyLayout(bounds, scale_, true);
+        const PaneEmptyLayout layout = failed ? MakeListingFailureLayout(bounds, scale_) :
+            MakePaneEmptyLayout(bounds, scale_, true);
         if (failed) {
-            if (!DrawNoSelectionSvg(layout.art, theme.bg.r > 0.5f ? 0.68f : 1.0f))
+            if (layout.art.right > layout.art.left &&
+                (IsHighContrast() || !DrawNoSelectionSvg(layout.art, theme.bg.r > 0.5f ? 0.68f : 1.0f)))
                 DrawIconText(layout.art.left, layout.art.top, layout.art.right - layout.art.left,
                     layout.art.bottom - layout.art.top, L"\xE783", L"!", theme.text_secondary, 2.6f);
         } else {
@@ -1002,21 +1038,25 @@ void MainRenderer::DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewM
                     IsHighContrast() ? theme.text : theme.text_secondary, 1.8f);
             }
         }
-        painter_.DrawText(pulse::l10n::Get(failed ? pulse::l10n::StringId::CannotOpen :
-            pane.filter_error.empty() ? pulse::l10n::StringId::NoMatches :
-                                       pulse::l10n::StringId::ItemFilterInvalid),
+        const std::wstring_view title = failed ? ListingFailureTitle(pane) :
+            l10n::Get(pane.filter_error.empty() ? l10n::StringId::NoMatches : l10n::StringId::ItemFilterInvalid);
+        painter_.DrawText(title,
             layout.title, compositor_->HeaderFormat(), theme.text, fluent::HorizontalAlignment::Center);
-        if (!failed && layout.show_message && !pane.filter_error.empty())
+        if (failed && pane.is_file_system && layout.show_message) {
+            const auto path = ListingFailurePath(pane.path, layout.message.right - layout.message.left,
+                [&](const std::wstring& text) { return CellTextWidth(text, true); });
+            painter_.DrawText(path, layout.message, compositor_->SmallFormat(),
+                              theme.text_secondary, fluent::HorizontalAlignment::Center);
+        } else if (!failed && layout.show_message && !pane.filter_error.empty()) {
             painter_.DrawText(pane.filter_error, layout.message, compositor_->SmallFormat(),
                               theme.text_secondary, fluent::HorizontalAlignment::Center);
+        }
         if (layout.show_action) {
+            const auto region = failed ? ListingPrimaryAction(pane) : HitTestResult::FilterClear;
             fluent::ButtonSpec action;
             action.bounds = layout.action;
-            action.text = pulse::l10n::Get(failed ? pulse::l10n::StringId::LockedItemRetry :
-                                                  pulse::l10n::StringId::ClearFilter);
-            action.state.hovered = vm.hover_region == static_cast<int>(failed ?
-                HitTestResult::PaneEmptyRetry : HitTestResult::FilterClear) &&
-                vm.hover_control_index == pane_index;
+            action.text = failed ? ListingActionLabel(region) : l10n::Get(l10n::StringId::ClearFilter);
+            action.state.hovered = IsHovered(vm, region, pane_index);
             painter_.DrawButton(action);
         }
         return;
@@ -1104,9 +1144,9 @@ void MainRenderer::DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewM
     }
 }
 
-void MainRenderer::DrawFileColumnHeader(const PaneViewModel& pane, const D2D1_RECT_F& bounds,
-                                        const Theme& theme, std::wstring_view header_key, int pane_index,
-                                        bool divider_active, bool resizing, int hover_divider) {
+MainRenderer::DetailsColumnLayout MainRenderer::DrawFileColumnHeader(
+    const PaneViewModel& pane, const D2D1_RECT_F& bounds, const Theme& theme, std::wstring_view header_key,
+    int pane_index, bool divider_active, bool resizing, int hover_divider) {
     auto* dc = compositor_->Dc();
     const float x = bounds.left, y = bounds.top, w = bounds.right - bounds.left;
     // Re-set the brush: earlier drawing (tray deck pills, toolbar) may
@@ -1132,15 +1172,7 @@ void MainRenderer::DrawFileColumnHeader(const PaneViewModel& pane, const D2D1_RE
         const float iconW = active ? 12.0f * scale_ : 0.0f;
         const float iconGap = active ? 3.0f * scale_ : 0.0f;
         const float labelAvailable = std::max(0.0f, availableW - iconW - iconGap);
-        // LumaText clips to the supplied surface bounds.  DWrite's
-        // measured width can differ slightly from LumaText's raster
-        // advance (the final stem of a lowercase 'd' is a common case),
-        // so use both measurements and retain a small trailing allowance.
-        const float dwriteLabelW = MeasureTextWidth(
-            compositor_->DwriteFactory(), fmt, label);
-        float lumaLabelW = 0.0f;
-        compositor_->MeasureLumaText(label, fmt, lumaLabelW);
-        const float measuredLabelW = std::max(dwriteLabelW, lumaLabelW);
+        const float measuredLabelW = ColumnTextWidth(compositor_, fmt, label);
         const float labelW = std::min(labelAvailable,
                                       measuredLabelW + 4.0f * scale_);
         const float groupW = labelW + iconGap + iconW;
@@ -1223,6 +1255,7 @@ void MainRenderer::DrawFileColumnHeader(const PaneViewModel& pane, const D2D1_RE
                      2.0f * scale_, column_header_height_ - 8.0f * scale_);
         }
     }
+    return columns;
 }
 
 void MainRenderer::DrawSinglePane(const WindowViewModel& vm, const PaneViewModel& pane,
@@ -1368,7 +1401,24 @@ void MainRenderer::DrawSinglePane(const WindowViewModel& vm, const PaneViewModel
             bar.message = pane.banner_message;
             bar.kind = static_cast<fluent::InfoBarKind>(std::clamp(pane.banner_kind, 0, 3));
             bar.show_close = false;
-            if (pane.is_content_search || !pane.network_search_root.empty()) {
+            const auto recovery = pane.listing_failed ? MakeListingBannerAction(pane,
+                PaneListRect(pane, pane_rect), y, bannerH, scale_) : ListingBannerAction{};
+            if (recovery.region != HitTestResult::None) {
+                FitListingBanner(bar, pane, recovery, scale_, [&](std::wstring_view text) {
+                    return typography::MeasureLine(compositor_, compositor_->TextFormat(), text);
+                });
+                painter_.DrawInfoBar(bar);
+                fluent::ButtonSpec action;
+                action.bounds = recovery.bounds;
+                action.kind = fluent::ButtonKind::Transparent;
+                if (recovery.icon_only) {
+                    action.icon_only = true;
+                    action.glyph = recovery.region == HitTestResult::PaneErrorCopyDetails ? kIconCopy :
+                        recovery.region == HitTestResult::PaneErrorGoUp ? kIconUp : kIconRefresh;
+                } else action.text = ListingActionLabel(recovery.region);
+                action.state.hovered = IsHovered(vm, recovery.region, pane_index);
+                painter_.DrawButton(action);
+            } else if (pane.is_content_search || !pane.network_search_root.empty()) {
                 const auto action_bounds = bar.bounds;
                 const float action_width = SearchBannerActionWidth(action_bounds.right - action_bounds.left, scale_, !pane.network_search_root.empty());
                 bar.trailing_width = action_width / scale_;
@@ -1463,11 +1513,12 @@ void MainRenderer::DrawSinglePane(const WindowViewModel& vm, const PaneViewModel
         motion_enabled_ && !IsHighContrast() && (pane.is_file_system || pane.is_query_search) &&
         (!pane.loading || pane.search_retaining_results) && !pane.is_recent && !pane.is_changes &&
         pane.rename_index < 0 && !pane.marquee_active && pane.EntryCount() > 0;
+    DetailsColumnLayout columns;
     if (ShowsColumnHeader(pane.view_mode)) {
         const bool divider_active =
             (vm.hover_region == static_cast<int>(HitTestResult::ColumnDivider) ||
              vm.column_resize_pressed) && vm.hover_pane_index == pane_index;
-        DrawFileColumnHeader(pane, D2D1::RectF(x, y, x + w, bottom), theme, header_key,
+        columns = DrawFileColumnHeader(pane, D2D1::RectF(x, y, x + w, bottom), theme, header_key,
             pane_index, divider_active, vm.column_resize_pressed, vm.hover_control_index);
         y += column_header_height_;
     }
@@ -1486,13 +1537,14 @@ void MainRenderer::DrawSinglePane(const WindowViewModel& vm, const PaneViewModel
                     if (view_transition.Pending()) item_reflow_surfaces_[painting_pane_].Reset();
                     const int hover_group = vm.hover_region == HitTestResult::FileGroupHeader && vm.hover_pane_index == pane_index
                         ? vm.hover_control_index : -1;
-                    DrawListItems(pane, x, y, w, listH, theme, vm.hover_region, vm.hover_control_index, focused || !split, hover_group);
+                    DrawListItems(pane, x, y, w, listH, theme, columns, vm.hover_region, vm.hover_control_index,
+                        focused || !split, hover_group);
                     if ((!pane.loading || pane.is_changes) && pane.EntryCount() == 0 && !pane.date_groups &&
                         !item_reflow_surfaces_[painting_pane_].Pending())
                         DrawPaneEmptyState(vm, pane, rows_viewport, pane_index, theme);
                     dc->PopAxisAlignedClip();
                 }, pane.view_mode_revision, ViewModeFrameSignature(pane, theme, focused || !split,
-                    vm.hover_region, vm.hover_control_index));
+                    vm.hover_region, vm.hover_control_index, surface.pending), true, surface.pending);
             RetainViewModeFrame(pane, view_transition);
             surface_animating_ |= view_transition.Pending();
     }, pane.is_file_system || pane.is_query_search ? L"items" :
@@ -1709,10 +1761,11 @@ ViewLayout MainRenderer::MakeFileLayout(const PaneViewModel& vm, const D2D1_RECT
 
 void MainRenderer::DrawEmbeddedFileView(const PaneViewModel& vm, const D2D1_RECT_F& bounds,
                                         const Theme& theme, bool focused, float scrollbar_hover,
+                                        int hover_divider, bool resizing,
                                         SurfaceTransition& navigation, const std::wstring& navigation_key,
                                         bool animate, const std::function<void()>& draw_feedback) {
     surface_animating_ = false;
-    std::erase_if(hover_tracks_, [&](const auto& entry) { return entry.second.frame != settings_switch_frame_; });
+    PruneHoverTracks();
     ++settings_switch_frame_;
     settings_switch_now_ = AnimationTimeMs();
     ThumbnailCache::FrameScope thumbnails(thumbnail_cache_);
@@ -1721,14 +1774,15 @@ void MainRenderer::DrawEmbeddedFileView(const PaneViewModel& vm, const D2D1_RECT
     UpdateBrushes(theme);
     text_background_ = theme.bg;
     painter_.BeginFrame(theme, IsHighContrast());
+    DetailsColumnLayout columns;
     if (ShowsColumnHeader(vm.view_mode))
-        DrawFileColumnHeader(vm, bounds, theme, L"", 0, false, false, -1);
+        columns = DrawFileColumnHeader(vm, bounds, theme, L"", 0, hover_divider >= 0, resizing, hover_divider);
     const auto rows = FileRowsRect(bounds, vm.view_mode);
     auto* dc = compositor_->Dc();
     dc->PushAxisAlignedClip(rows, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     navigation.Paint(dc, bounds, navigation_key, !vm.loading, settings_switch_now_, animate,
         kFolderNavigationTravelDip * scale_, kFolderNavigationDurationMs, [&] {
-            DrawList(vm, rows.left, rows.top, rows.right - rows.left, rows.bottom - rows.top, theme, 0, -1, focused);
+            DrawList(vm, rows.left, rows.top, rows.right - rows.left, rows.bottom - rows.top, theme, 0, -1, focused, &columns);
             draw_feedback();
         }, {}, false, vm.navigation_motion, 0, 0, {vm.scroll_x, vm.scroll_y});
     surface_animating_ |= navigation.pending;
@@ -1738,7 +1792,7 @@ void MainRenderer::DrawEmbeddedFileView(const PaneViewModel& vm, const D2D1_RECT
 
 void MainRenderer::DrawList(const PaneViewModel& vm, float x, float y, float w, float h,
                             const Theme& theme, int hover_region, int hover_control_index,
-                            bool pane_focused) {
+                            bool pane_focused, const DetailsColumnLayout* columns) {
     auto& transition = view_mode_transitions_[painting_pane_];
     const bool animate = (!vm.file_group_positions || !vm.file_group_positions->animating) &&
         motion_enabled_ && vm.picker_animation_enabled && !IsHighContrast() && (vm.is_file_system || vm.is_query_search) &&
@@ -1748,7 +1802,9 @@ void MainRenderer::DrawList(const PaneViewModel& vm, float x, float y, float w, 
         D2D1::RectF(x, y, x + w, y + h), D2D1::Point2F(vm.scroll_x, vm.scroll_y),
         vm.view_generation, settings_switch_now_, animate, vm.view_mode_direct, [&] {
             if (transition.Pending()) item_reflow_surfaces_[painting_pane_].Reset();
-            DrawListItems(vm, x, y, w, h, theme, hover_region, hover_control_index, pane_focused);
+            DrawListItems(vm, x, y, w, h, theme,
+                columns ? *columns : DetailsColumns(D2D1::RectF(x, y, x + w, y + h), vm),
+                hover_region, hover_control_index, pane_focused);
         }, vm.view_mode_revision, ViewModeFrameSignature(vm, theme, pane_focused, hover_region, hover_control_index));
     RetainViewModeFrame(vm, transition);
     surface_animating_ |= transition.Pending();
@@ -1772,7 +1828,8 @@ private:
 }
 
 void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, float w, float h,
-                                const Theme& theme, int hover_region, int hover_control_index,
+                                const Theme& theme, const DetailsColumnLayout& detailsColumns,
+                                int hover_region, int hover_control_index,
                                 bool pane_focused, int hover_group) {
     painted_name_truncation_[painted_name_pane_].clear();
     profile::PaintProfileProbe paint_profile;
@@ -1826,9 +1883,11 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
     if (!animate_row_hover) hover_layout = {motion_context, viewport, scroll};
     const auto row_hover_opacity = [&](const std::wstring& key, bool hovered, float enter_ms, float exit_ms) {
         // Scrolling moves the rows under a stationary pointer; old highlights must not follow them.
-        if (!animate_row_hover)
-            hover_tracks_[key].animation.Tick(hovered, settings_switch_now_, false, enter_ms);
-        return HoverOpacity(key, hovered, enter_ms, exit_ms);
+        if (animate_row_hover) return HoverOpacity(key, hovered, enter_ms, exit_ms);
+        auto& track = hover_tracks_[key];
+        track.frame = settings_switch_frame_;
+        track.animation.Tick(hovered, settings_switch_now_, false, enter_ms);
+        return track.animation.value;
     };
     const uint64_t revision = vm.content_results ? vm.content_results->Revision() : vm.view_generation;
     const bool revision_changed = !reflow.SameRevision(vm.snapshot.get(), vm.filter_map.get(), visibleCount, revision);
@@ -1901,7 +1960,6 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
     if (reflow.Pending()) view_transition.SuppressCapture();
     surface_animating_ |= reflow.Pending();
     list_profile.Mark(profile::PaintPhase::ListMotion);
-    const DetailsColumnLayout detailsColumns = DetailsColumns(viewport, vm);
     const bool detailsView = vm.view_mode == ViewMode::Details;
     const bool iconGrid = vm.view_mode == ViewMode::ExtraLargeIcons ||
                           vm.view_mode == ViewMode::LargeIcons ||
@@ -2026,7 +2084,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
             const auto track = hover_tracks_.find(key);
             return track != hover_tracks_.end() && track->second.animation.value > 0;
         };
-        const bool cache_row = src != vm.hover_index && !vm.IsRowSelected(src) &&
+        const bool cache_row = reflow.Pending() && src != vm.hover_index && !vm.IsRowSelected(src) &&
             src != vm.drop_target_index && !fading(row_key) && !fading(L"selection:" + row_key);
         if (animate_items && !reflow.ShouldPaint(motion_key, cell)) continue;
         if (!animate_items && (cell.right < x || cell.left > x + w ||
@@ -2082,7 +2140,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         }
         const float hover_opacity = row_hover_opacity(row_key, hover, 180.0f, 180.0f);
         const float selection_opacity = SelectionOpacity(row_key, selected);
-        bool cut = e.record_only || vm.cut_names.contains(e.name);
+        const bool cut = e.record_only || (vm.cut_names && vm.cut_names->contains(e.name));
         const bool ghosted = (e.attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
 
         const float inset = 4.0f * scale_;
@@ -2151,6 +2209,18 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
             requestedPixels = std::max(256l, requestedPixels);
         else if (vm.view_mode == ViewMode::MediumIcons)
             requestedPixels = std::max(128l, requestedPixels);
+        // A square, unfaded Shell bitmap is the entire icon. Keep complex
+        // artwork, fitted images, and thumbnails on the normal drawing path.
+        ID2D1Bitmap* shell_icon = nullptr;
+        bool shell_icon_pending = false;
+        if (view_transition.Capturing() && !UsesThumbnails(vm.view_mode) && !ghosted &&
+            !e.pc_device && !e.record_only && e.shell_id.empty() && snappedIconW == snappedIconH) {
+            shell_icon = icon_cache_.BitmapFor(e.path, e.name, e.is_dir, e.attrs, renderedIconSize);
+            if (shell_icon) {
+                const auto extent = shell_icon->GetSize();
+                if (extent.width != extent.height) shell_icon = nullptr;
+            } else shell_icon_pending = true;
+        }
         view_transition.Icon(dc, motion_key, iconRect, src, [&] {
             if (ghosted) dc->PushLayer(D2D1::LayerParameters(iconRect, nullptr,
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.55f), nullptr);
@@ -2161,9 +2231,10 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
                     static_cast<uint32_t>(std::clamp(requestedPixels, 32l, 512l)),
                     vm.view_generation, e.modified_value, e.size_value)
                     == PreviewDrawResult::Bitmap;
-            if (!drewThumbnail) DrawEntryIcon(e, iconRect.left, iconRect.top, renderedIconSize, row_theme);
+            if (!drewThumbnail)
+                DrawEntryIcon(e, iconRect.left, iconRect.top, renderedIconSize, row_theme, shell_icon_pending);
             if (ghosted) dc->PopLayer();
-        });
+        }, shell_icon);
 
         float nameX = nameRc.left;
         float textY = nameRc.top;
@@ -2611,9 +2682,7 @@ bool MainRenderer::PaneScrollbarGeometry(const PaneViewModel& vm, const D2D1_REC
         thumb = D2D1::RectF(track.left, track.top + metrics.thumbY, track.right, track.top + metrics.thumbY + metrics.thumbH);
         return true;
     }
-    const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
-    const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
-    const auto list = PaneListRect(pane_bounds, extra, vm.view_mode);
+    const auto list = PaneListRect(vm, full_bounds);
     const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
     max_scroll = layout.MaxScrollY();
     const auto metrics = ComputeScrollbar(list.bottom - list.top, layout.ContentHeight(),
@@ -2625,59 +2694,27 @@ bool MainRenderer::PaneScrollbarGeometry(const PaneViewModel& vm, const D2D1_REC
     return true;
 }
 
-float MainRenderer::MaxScrollForPane(const PaneViewModel& vm, const D2D1_RECT_F& full_bounds) const {
-    if (vm.is_home) return std::max(0.0f, MakeHomeLayout(vm, full_bounds, scale_).height - (full_bounds.bottom - full_bounds.top));
-    const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
-    const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
-    D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
-    return layout.MaxScrollY();
+ViewLayout MainRenderer::MakePaneLayout(const PaneViewModel& vm, const D2D1_RECT_F& full_bounds) const {
+    return MakeFileLayout(vm, PaneListRect(vm, full_bounds), vm.scroll_x, vm.scroll_y);
 }
 
-float MainRenderer::MaxScrollXForPane(const PaneViewModel& vm,
-                                      const D2D1_RECT_F& full_bounds) const {
-    if (vm.is_home) return 0.0f;
-    const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
-    const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
-    D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
-    return layout.MaxScrollX();
+float MainRenderer::MaxScrollForPane(const PaneViewModel& vm, const D2D1_RECT_F& full_bounds) const {
+    if (vm.is_home) return std::max(0.0f, MakeHomeLayout(vm, full_bounds, scale_).height - (full_bounds.bottom - full_bounds.top));
+    return MakePaneLayout(vm, full_bounds).MaxScrollY();
+}
+
+float MainRenderer::MaxScrollXForPane(const PaneViewModel& vm, const D2D1_RECT_F& full_bounds) const {
+    return vm.is_home ? 0.0f : MakePaneLayout(vm, full_bounds).MaxScrollX();
 }
 
 D2D1_RECT_F MainRenderer::ItemRectInPane(const PaneViewModel& vm,
-                                         const D2D1_RECT_F& full_bounds,
-                                         int view_index) const {
-    const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
-    const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
-    D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
-    return layout.ClippedItemRect(view_index);
-}
-
-int MainRenderer::MoveViewIndex(const PaneViewModel& vm, const D2D1_RECT_F& full_bounds,
-                                int current, int dx, int dy) const {
-    const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
-    const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
-    D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
-    return layout.MoveIndex(current, dx, dy);
-}
-
-int MainRenderer::PageDelta(const PaneViewModel& vm, const D2D1_RECT_F& full_bounds) const {
-    const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
-    const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
-    D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
-    return layout.PageDelta();
+                                         const D2D1_RECT_F& full_bounds, int view_index) const {
+    return MakePaneLayout(vm, full_bounds).ClippedItemRect(view_index);
 }
 
 std::pair<int, int> MainRenderer::VisibleRangeInPane(
     const PaneViewModel& vm, const D2D1_RECT_F& full_bounds) const {
-    const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
-    const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
-    D2D1_RECT_F list = PaneListRect(pane_bounds, extra, vm.view_mode);
-    const auto layout = MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y);
-    return layout.VisibleRange();
+    return MakePaneLayout(vm, full_bounds).VisibleRange();
 }
 
 std::wstring MainRenderer::ItemReflowContext(const PaneViewModel& vm) {
@@ -2715,15 +2752,36 @@ std::wstring MainRenderer::ViewModeTransitionIdentity(const PaneViewModel& vm) c
 }
 
 uint64_t MainRenderer::ViewModeFrameSignature(const PaneViewModel& vm, const Theme& theme, bool focused,
-                                             int hover_region, int hover_control_index) const {
+                                             int hover_region, int hover_control_index, bool navigating) const {
     if (std::any_of(hover_tracks_.begin(), hover_tracks_.end(),
             [](const auto& item) { return item.second.animation.Pending(); })) return 0;
+    if (std::any_of(control_hover_tracks_.begin(), control_hover_tracks_.end(),
+            [](const auto& item) { return item.state.animation.Pending(); })) return 0;
     uint64_t value = 1469598103934665603ull;
     const auto mix = [&](uint64_t part) { value = (value ^ part) * 1099511628211ull; };
+    if (navigating) {
+        // The outer surface animates the entire list. Replay its existing
+        // vector frame only for a stable snapshot with no live cell providers.
+        if (!vm.snapshot || !vm.is_file_system || vm.view_mode != ViewMode::Details ||
+            vm.loading || vm.listing_failed || vm.projection_loading || vm.HasPathColumn() ||
+            vm.date_groups || vm.file_group_positions || vm.content_results ||
+            vm.ShowStatusColumn() || !vm.folder_size_labels.empty() || !vm.folder_size_actions.empty() ||
+            !vm.change_badges.empty() || std::any_of(vm.details_columns.order.begin(),
+                vm.details_columns.order.end(), model::IsMediaDetailsColumn)) return 0;
+        mix(vm.show_item_actions);
+        mix(reinterpret_cast<uintptr_t>(vm.filter_map.get()));
+        mix(reinterpret_cast<uintptr_t>(vm.display_aliases.get()));
+        mix(reinterpret_cast<uintptr_t>(vm.tag_dots.get()));
+        mix(vm.details_columns.configured);
+        for (const auto kind : vm.details_columns.order) mix(static_cast<uint64_t>(kind));
+        for (const auto width : vm.details_columns.widths) mix(std::hash<float>{}(width));
+        for (const auto width : vm.details_column_dividers) mix(std::hash<float>{}(width));
+    }
     mix(vm.selection_revision); mix(vm.view_generation); mix(static_cast<uint64_t>(vm.view_mode));
     mix(static_cast<uint64_t>(vm.selected_index)); mix(static_cast<uint64_t>(vm.selected_count));
     mix(vm.all_selected); mix(static_cast<uint64_t>(vm.hover_index)); mix(static_cast<uint64_t>(vm.drop_target_index));
-    mix(vm.row_action_mask); mix(vm.cut_names.size()); mix(vm.listing_failed);
+    mix(vm.row_action_mask); mix(reinterpret_cast<uintptr_t>(vm.cut_names.get())); mix(vm.listing_failed);
+    mix(static_cast<uint64_t>(vm.listing_error)); mix(vm.can_go_up);
     mix(icon_cache_.ContentRevision()); mix(thumbnail_cache_.ContentRevision());
     mix(vm.tag_catalog ? vm.tag_catalog->TagRevision() : 0); mix(focused);
     mix(static_cast<uint64_t>(hover_region)); mix(static_cast<uint64_t>(hover_control_index));
@@ -2738,6 +2796,7 @@ uint64_t MainRenderer::ViewModeFrameSignature(const PaneViewModel& vm, const The
 void MainRenderer::RetainViewModeFrame(const PaneViewModel& vm, const ViewModeTransition& transition) {
     if (!transition.ReusedFrame()) return;
     for (auto& [_, track] : hover_tracks_) track.frame = settings_switch_frame_;
+    for (auto& control : control_hover_tracks_) control.state.frame = settings_switch_frame_;
     if (!UsesThumbnails(vm.view_mode)) return;
     const size_t source_count = vm.content_results ? vm.content_results->Count() :
         vm.snapshot ? vm.snapshot->size() : vm.entries.size();
@@ -2769,9 +2828,7 @@ int MainRenderer::ViewModeIconFromPoint(const PaneViewModel& vm, D2D1_RECT_F vie
 int MainRenderer::ItemFromPointInPane(const PaneViewModel& vm,
                                       const D2D1_RECT_F& full_bounds,
                                       float x, float y) const {
-    const D2D1_RECT_F pane_bounds = PaneBodyBounds(vm, full_bounds);
-    const float extra = PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_);
-    const auto list = PaneListRect(pane_bounds, extra, vm.view_mode);
+    const auto list = PaneListRect(vm, full_bounds);
     return FileItemFromPoint(vm, MakeFileLayout(vm, list, vm.scroll_x, vm.scroll_y), list, x, y);
 }
 

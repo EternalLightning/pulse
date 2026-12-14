@@ -261,6 +261,12 @@ private:
         Attr attr{};
     };
 
+    const Patch* FindPatch(int32_t id) const {
+        if (patches_.empty()) return nullptr;
+        const auto it = patches_.find(id);
+        return it == patches_.end() ? nullptr : &it->second;
+    }
+
     struct MatchSet {
         std::vector<int32_t> ids;
         std::vector<uint64_t> bits;
@@ -271,28 +277,21 @@ private:
         void Begin(int32_t n);
         void Add(int32_t i);
         template <class Fn>
-        void ForEach(Fn fn) const {
+        void ForEachWhile(Fn fn, size_t skip = 0) const {
             if (!dense) {
-                for (int32_t id : ids) fn(id);
+                for (size_t i = skip; i < ids.size(); ++i) if (!fn(ids[i])) return;
                 return;
             }
             for (size_t w = 0; w < bits.size(); ++w) {
                 uint64_t x = bits[w];
-                while (x) {
-                    const unsigned b = static_cast<unsigned>(std::countr_zero(x));
-                    fn(static_cast<int32_t>(w * 64 + b));
-                    x &= x - 1;
+                if (skip) {
+                    const size_t count = std::popcount(x);
+                    if (skip >= count) {
+                        skip -= count;
+                        continue;
+                    }
+                    for (; skip; --skip) x &= x - 1;
                 }
-            }
-        }
-        template <class Fn>
-        void ForEachWhile(Fn fn) const {
-            if (!dense) {
-                for (int32_t id : ids) if (!fn(id)) return;
-                return;
-            }
-            for (size_t w = 0; w < bits.size(); ++w) {
-                uint64_t x = bits[w];
                 while (x) {
                     const unsigned b = static_cast<unsigned>(std::countr_zero(x));
                     if (!fn(static_cast<int32_t>(w * 64 + b))) return;
@@ -374,7 +373,6 @@ private:
                              bool folders_only, bool use_attrs,
                              const MatchSet& prev, MatchSet& out,
                              const std::atomic<uint32_t>* latest, uint32_t expected) const;
-    void SortIdsLocked(std::vector<int32_t>& ids, ResultSort sort, bool desc) const;
     bool SearchResultLessLocked(int32_t a, int32_t b, ResultSort sort, bool desc) const;
     void PartialSortPage(std::vector<int32_t>& ids, size_t offset, size_t limit,
                          ResultSort sort, bool desc) const;
@@ -393,6 +391,7 @@ private:
     void ResolveIndexDirFrn();
     bool InSubtreeLocked(int32_t node, int32_t ancestor) const;
     int32_t SubtreeEndLocked(int32_t node) const;
+    bool IsInactiveVolumeRootLocked(int32_t root) const;
     bool VolumeSpan(const VolState& v, int32_t& lo, int32_t& hi) const;
     int32_t FindByFrnLocked(const VolState& v, uint64_t frn) const;
     static void MapFrnLocked(VolState& v, uint64_t frn, int32_t idx);
@@ -405,7 +404,6 @@ private:
     int32_t EnsureChainLocked(Store& s, const std::wstring& path, bool leaf_is_dir,
                               bool index_live);
     std::wstring BuildPathLocked(int32_t node) const;
-    bool IsUnderLocked(int32_t node, int32_t ancestor) const;
     int32_t ResolvePathLocked(const std::wstring& path) const;
     bool MatchNodeLocked(int32_t i, const CompiledQuery& q, int32_t prefix_node,
                          bool folders_only, bool use_attrs) const;
@@ -423,7 +421,13 @@ private:
     bool IsTomb(int32_t i) const;
     Node NodeAt(int32_t i) const;
     Attr AttrAt(int32_t i) const;
+    void SetAttrLocked(int32_t id, Attr attr);
+    void SetMetaLocked(int32_t id, int32_t parent, uint8_t flags);
+    void SetNameLocked(int32_t id, std::wstring_view name);
     std::wstring_view NameOf(int32_t i) const;
+    void RenameNodeLocked(int32_t id, int32_t old_parent, int32_t parent,
+                          uint8_t flags, std::wstring_view name);
+    void MarkDeletedLocked(int32_t id);
     void ChildMapAdd(int32_t parent, std::wstring_view name, int32_t idx);
     void ChildMapRemove(int32_t parent, std::wstring_view name, int32_t idx);
 
@@ -500,12 +504,16 @@ private:
     mutable std::vector<int32_t> pinyin_chinese_ids_;
     mutable std::vector<std::vector<int32_t>> pinyin_pair_ids_;
     mutable uint64_t filter_epoch_ = 1;
-    mutable uint64_t cache_epoch_ = 0;
-    mutable std::wstring cache_raw_;
-    mutable std::wstring cache_path_prefix_;
-    mutable bool cache_folders_only_ = false;
-    // Shared with in-flight queries after query_mu_ is released. Authorization is per response.
-    mutable std::shared_ptr<const MatchSet> cache_set_;
+    // The filter and its raw candidates stay together after query_mu_ is released.
+    // Authorization is per response and must never be cached here.
+    struct SearchCache {
+        uint64_t epoch = 0;
+        std::wstring needle, path_prefix;
+        bool folders_only = false;
+        CompiledQuery query;
+        MatchSet matches;
+    };
+    mutable std::shared_ptr<const SearchCache> cache_;
 };
 
 } // namespace pulse::index

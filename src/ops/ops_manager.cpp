@@ -170,6 +170,7 @@ const std::wstring& OpVerb(OpType t) {
     case OpType::Rename: return l10n::Get(I::Rename);
     case OpType::CreateFolder: return l10n::Get(I::NewFolder);
     case OpType::CreateTextFile: return l10n::Get(I::NewTextDocument);
+    case OpType::PasteAsFile: return l10n::Get(I::PasteAsFile);
     case OpType::RestoreRecycle: return l10n::Get(I::Restore);
     case OpType::EmptyRecycle: return l10n::Get(I::EmptyRecycleBin);
     case OpType::BatchRename: return l10n::Get(I::BatchRename);
@@ -424,6 +425,7 @@ uint64_t OpsManager::Submit(OpRequest req) {
         seq = next_seq_++;
         item.seq = seq;
         if (item.req.type == OpType::CreateFolder && item.req.sources.size() == 1 &&
+            !(item.req.name_input && item.req.name_input->retry_anchor.Valid()) &&
             item.req.folder_action == FolderAction::None && !item.req.is_undo && !item.req.undo_group &&
             !item.req.folder_metadata && menu_running_ && !concurrent_folder_status_ && queue_.empty() &&
             active_item_ && active_item_->req.type == OpType::Copy && transfer_active_.load() &&
@@ -693,16 +695,32 @@ std::optional<ConflictItemInfo> OpsManager::PendingConflict() const {
     return pending_conflict_;
 }
 
-void OpsManager::ResolveConflict(uint64_t token, ConflictChoice choice, bool apply_to_all) {
+void OpsManager::ResolveConflict(uint64_t token, ConflictChoice choice, bool apply_to_all, std::wstring name) {
     {
         std::lock_guard<std::mutex> lock(transfer_control_mutex_);
         if (!pending_conflict_ || pending_conflict_->token != token || resolved_conflict_token_ == token) return;
+        if (choice == ConflictChoice::EditName && (!pending_conflict_->rename ||
+            !pending_conflict_->name_input || !path::IsValidFileName(name))) choice = ConflictChoice::Cancel;
+        resolved_conflict_name_ = choice == ConflictChoice::EditName ? std::move(name) : std::wstring{};
         resolved_conflict_token_ = token;
         resolved_conflict_choice_ = choice;
         resolved_conflict_apply_all_ = apply_to_all;
         resolved_conflict_rows_.clear();
     }
     transfer_control_cv_.notify_all();
+}
+
+void OpsManager::CaptureNameConflictLocked(const OpRequest& req, uint64_t task_id, const NameRetryAnchor& anchor) {
+    if (!req.name_input || req.is_undo || req.sources.size() != 1 || !anchor.Valid()) return;
+    auto input = std::make_shared<NameInput>(*req.name_input);
+    input->retry_anchor = anchor;
+    name_conflict_ = NameConflict{task_id, req};
+    name_conflict_->request.name_input = std::move(input);
+}
+
+std::optional<NameConflict> OpsManager::TakeNameConflict() {
+    std::lock_guard lock(mutex_);
+    return std::exchange(name_conflict_, std::nullopt);
 }
 
 bool OpsManager::ResolveConflicts(uint64_t token, const std::vector<ConflictResolution>& rows) {
@@ -758,31 +776,38 @@ OpStatus OpsManager::Status() const {
 }
 
 std::vector<OpStatus> OpsManager::TaskStatuses() const {
-    std::lock_guard<std::mutex> lock(mutex_);
     std::vector<OpStatus> tasks;
-    tasks.reserve(finished_tasks_.size() + queue_.size() + 1);
-    const auto present_current = [&](const OpStatus& current) {
-        return PresentOperationStatus(active_item_ && active_item_->seq == current.task_id
-            ? TaskStatusWithPaths(current, active_item_->req) : current);
-    };
-    const bool continuing = false;
-    for (const auto& finished : finished_tasks_) {
-        const bool superseded = (finished.task_id == status_.task_id && (!IsFinishedTask(status_) || continuing)) ||
-            std::any_of(queue_.begin(), queue_.end(), [&](const auto& item) { return item.seq == finished.task_id; });
-        if (!superseded) tasks.push_back(PresentOperationStatus(finished));
-    }
-    if (dequeued_task_status_) {
-        const auto& current = status_.task_id == dequeued_task_status_->task_id ? status_ : *dequeued_task_status_;
-        if (!IsFinishedTask(current) || continuing) tasks.push_back(present_current(current));
-    } else if (status_.task_id && (!IsFinishedTask(status_) || continuing)) {
-        tasks.push_back(present_current(status_));
-    }
-    if (concurrent_folder_status_) tasks.push_back(PresentOperationStatus(*concurrent_folder_status_));
-    for (const auto& item : queue_) {
-        if (item.open_path.empty() && item.seq)
-            tasks.push_back(PresentOperationStatus(QueuedTaskStatus(item.req, item.seq)));
-    }
+    CollectTasks(&tasks);
     return tasks;
+}
+
+OpsManager::TaskActivity OpsManager::CollectTasks(std::vector<OpStatus>* tasks) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    TaskActivity activity;
+    if (tasks) tasks->reserve(finished_tasks_.size() + queue_.size() + 1);
+    // The toolbar counts the same visible tasks without formatting their cards.
+    const auto append = [&](const OpStatus& status, const OpRequest* request = nullptr) {
+        if (status.active || status.phase == OpPhase::Queued) ++activity.count;
+        else if (status.phase == OpPhase::Failed) activity.failed = true;
+        if (tasks) tasks->push_back(PresentOperationStatus(request ? TaskStatusWithPaths(status, *request) : status));
+    };
+    for (const auto& finished : finished_tasks_) {
+        const bool superseded = (finished.task_id == status_.task_id && !IsFinishedTask(status_)) ||
+            std::any_of(queue_.begin(), queue_.end(), [&](const auto& item) { return item.seq == finished.task_id; });
+        if (!superseded) append(finished);
+    }
+    const auto& current = dequeued_task_status_ && status_.task_id != dequeued_task_status_->task_id
+        ? *dequeued_task_status_ : status_;
+    if ((dequeued_task_status_ || current.task_id) && !IsFinishedTask(current)) {
+        append(current, active_item_ && active_item_->seq == current.task_id ? &active_item_->req : nullptr);
+    }
+    if (concurrent_folder_status_) append(*concurrent_folder_status_);
+    for (const auto& item : queue_) {
+        if (!item.open_path.empty() || !item.seq) continue;
+        ++activity.count;
+        if (tasks) tasks->push_back(PresentOperationStatus(QueuedTaskStatus(item.req, item.seq)));
+    }
+    return activity;
 }
 
 void OpsManager::ClearFinishedTasks() {
@@ -1466,6 +1491,7 @@ uint64_t OpsManager::Undo() {
         return Submit(std::move(inv));
     }
     case OpType::CreateFolder:
+    case OpType::PasteAsFile:
     case OpType::CreateTextFile: {
         // Undo create = recycle-delete the created item.
         OpRequest inv;
@@ -2188,6 +2214,11 @@ void OpsManager::RunShellOp(const OpRequest& req, uint64_t task_id, const FileId
 
     if (req.type == OpType::RestoreRecycle && !req.is_undo) {
         RunManualRecycleRestore(req, &IsCurrentUserRecyclePayload, continuation_guard);
+        return;
+    }
+
+    if (req.type == OpType::PasteAsFile) {
+        RunPasteAsFile(req, task_id);
         return;
     }
 

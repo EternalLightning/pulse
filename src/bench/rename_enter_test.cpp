@@ -7,7 +7,9 @@
 #include "../app/app_hosted_edit.h"
 #include "../common/localization.h"
 #include "../common/path_utils.h"
+#include "../ui/file_operation_dialog.h"
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 
 namespace {
@@ -75,9 +77,97 @@ bool WaitForRename(pulse::AppState& state) {
     if (!status.last_error.empty()) std::wcerr << L"rename error: " << status.last_error << L'\n';
     return status.last_error.empty();
 }
+
+struct RetryPrompt {
+    const wchar_t* expected;
+    const wchar_t* replacement;
+    bool opened = false;
+    bool matched = false;
+    ULONGLONG deadline = GetTickCount64() + 5000;
+};
+
+void CALLBACK FillNewName(HWND owner, UINT, UINT_PTR id, DWORD) {
+    auto* prompt = static_cast<RetryPrompt*>(GetPropW(owner, L"Pulse.Test.NameRetry"));
+    if (!prompt) return;
+    struct Search { HWND owner, dialog; } search{owner, nullptr};
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM data) -> BOOL {
+        auto& target = *reinterpret_cast<Search*>(data);
+        if (GetWindow(window, GW_OWNER) != target.owner || !IsWindowVisible(window)) return TRUE;
+        wchar_t name[64]{};
+        GetClassNameW(window, name, ARRAYSIZE(name));
+        if (wcscmp(name, L"PulseNewItemDialog") != 0) return TRUE;
+        target.dialog = window;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&search));
+    const auto dialog = search.dialog;
+    if (!dialog) return;
+    prompt->opened = true;
+    if (!prompt->replacement || GetTickCount64() >= prompt->deadline) {
+        KillTimer(owner, id);
+        PostMessageW(dialog, WM_CLOSE, 0, 0);
+        return;
+    }
+    if (prompt->matched || (GetWindowLongPtrW(dialog, GWL_EXSTYLE) & WS_EX_LAYERED)) return;
+    const HWND edit = GetDlgItem(dialog, 100);
+    wchar_t value[64]{};
+    GetWindowTextW(edit, value, ARRAYSIZE(value));
+    prompt->matched = edit && !wcscmp(value, prompt->expected);
+    if (!prompt->matched) { PostMessageW(dialog, WM_CLOSE, 0, 0); return; }
+    SetWindowTextW(edit, prompt->replacement);
+    PostMessageW(edit, WM_KEYDOWN, VK_RETURN, 1);
 }
 
-int main() {
+void CheckCreateRetry(pulse::AppState& state, const std::filesystem::path& fixture, const auto& check) {
+    using namespace pulse;
+    const auto first = fixture / L"first.txt", second = fixture / L"second.txt", final = fixture / L"final.txt";
+    std::ofstream(first) << "first";
+    std::ofstream(second) << "second";
+    const auto attempt = [&](const wchar_t* previous, const wchar_t* next, bool conflict) {
+        const auto before = state.ops.Status().completed_ops;
+        RetryPrompt prompt{previous, next};
+        if (!SetPropW(state.hwnd, L"Pulse.Test.NameRetry", &prompt)) return false;
+        const auto timer = SetTimer(state.hwnd, 0x7cc1, 25, FillNewName);
+        bool invoked = false;
+        if (timer) {
+            if (!*previous) CreateNewItem(state, false);
+            else if (state.notification_toast.HandleMessage(state.hwnd, WM_KEYDOWN, VK_F6, 0))
+                invoked = state.notification_toast.HandleMessage(state.hwnd, WM_KEYDOWN, VK_RETURN, 0);
+            KillTimer(state.hwnd, timer);
+        }
+        RemovePropW(state.hwnd, L"Pulse.Test.NameRetry");
+        if (!next) return invoked && !prompt.opened && state.notification_toast.IsVisible() &&
+            !state.ops.HasPendingFileOperations() && state.ops.Status().completed_ops == before;
+        if (!prompt.matched) return false;
+        const auto deadline = GetTickCount64() + 10000;
+        while (GetTickCount64() < deadline &&
+               (state.ops.HasPendingFileOperations() || state.ops.Status().completed_ops == before)) {
+            MsgWaitForMultipleObjectsEx(0, nullptr, 15, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            Pump();
+        }
+        const auto status = state.ops.Status();
+        if (status.completed_ops != before + 1 || status.active) return false;
+        UpdateOperationWindow(state, false);
+        UpdateOperationWindow(state, false);
+        return state.notification_toast.IsVisible() == conflict &&
+            (conflict ? ops::IsNameCollision(status.failure_hr) : status.phase == ops::OpPhase::Completed);
+    };
+    if (check(attempt(L"", L"first", true), "New text document routes a collision to its retry action") &&
+        check(attempt(L"first", L"second", true), "F6 and Enter restore the input, including a second collision"))
+        check(attempt(L"second", L"final", false), "the edited name completes without a stale failure notification");
+    const auto read = [](const auto& path) { std::string text; std::ifstream(path) >> text; return text; };
+    check(read(first) == "first" && read(second) == "second" && std::filesystem::exists(final) &&
+        std::filesystem::is_empty(final), "both conflicting files survive and the final file receives its inferred suffix");
+    if (check(attempt(L"", L"first", true), "prepare a retry before switching tabs")) {
+        state.pane = state.window_tabs.NewTab(fixture.wstring()).FocusedPane();
+        check(attempt(L"first", nullptr, false), "a different tab at the same path cannot replay the previous request");
+    }
+    state.operationWindow.reset();
+    std::error_code error;
+    for (const auto& path : {first, second, final}) std::filesystem::remove(path, error);
+}
+}
+
+int main(int argc, char** argv) {
     using namespace pulse;
     OleInitialize(nullptr);
     l10n::Initialize(GetModuleHandleW(nullptr), L"en-US");
@@ -109,7 +199,9 @@ int main() {
         auto& tab = *ActiveTab(state);
         ShowWindow(state.hwnd, SW_SHOWNOACTIVATE);
         state.ops.Start([] {});
-        for (bool native_fallback : {false, true}) {
+        if (argc == 2 && std::string_view(argv[1]) == "--name-retry") {
+            CheckCreateRetry(state, fixture, check);
+        } else for (bool native_fallback : {false, true}) {
             std::cout << "[INFO] " << (native_fallback ? "native fallback" : "default presentation") << std::endl;
             const std::wstring suffix = native_fallback ? L"native.txt" : L"default.txt";
             const auto source = fixture / (L"before-" + suffix);

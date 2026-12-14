@@ -11,6 +11,7 @@
 #include "../ui/file_picker_dialog.h"
 #include "../ui/file_picker_listing.h"
 #include "../ui/file_view_menu.h"
+#include "../ui/surface_transition.h"
 #include "../ui/view_mode_transition.h"
 
 #include <algorithm>
@@ -364,13 +365,16 @@ bool DoubleClickAfterRefresh(const std::filesystem::path& root) {
     const auto replacement = root / L"after.txt";
     std::ofstream(original) << "file";
     std::thread driver;
-    std::atomic_bool finish{false};
+    std::atomic_bool finish{false}, listed{false};
     std::atomic_int submissions{0};
     bool retained = false;
     pulse::ui::FilePickerSpec spec;
     spec.initial_path = root.wstring() + L"\\";
     spec.software_device = true;
     spec.should_close = [&] { return finish.load(); };
+    spec.on_snapshot = [&](const pulse::ui::FilePickerSnapshot& snapshot) {
+        if (snapshot.directory == root.wstring()) listed = true;
+    };
     spec.begin_submit = [&](const pulse::ui::FilePickerResult&) { return ++submissions == 1; };
     spec.on_ready = [&](HWND picker) {
         const int dpi = static_cast<int>(pulse::compat::WindowDpi(picker));
@@ -384,7 +388,12 @@ bool DoubleClickAfterRefresh(const std::filesystem::path& root) {
             const HWND filename = first_address ? second : first;
             const LPARAM row = MAKELPARAM(px(236), px(182));
             std::error_code error;
-            if (WaitFor([&] { return EditText(address) == root.wstring(); })) {
+            if (WaitFor([&] { return listed.load() && EditText(address) == root.wstring(); })) {
+                // The address precedes enumeration. The loading surface can still
+                // own the hit area until the first listing transition settles.
+                RedrawWindow(picker, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+                Sleep(static_cast<DWORD>(pulse::ui::kFolderNavigationDurationMs)); // driver thread only
+                RedrawWindow(picker, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
                 SendMessageW(picker, WM_LBUTTONDOWN, MK_LBUTTON, row);
                 SendMessageW(picker, WM_LBUTTONUP, 0, row);
                 if (EditText(filename) == original.filename().wstring()) {

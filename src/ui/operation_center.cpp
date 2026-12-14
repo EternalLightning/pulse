@@ -89,6 +89,7 @@ const wchar_t* TaskGlyph(const ops::OpStatus& task) {
     case ops::OpType::RecycleDelete: case ops::OpType::RealDelete: case ops::OpType::EmptyRecycle: return L"\xE74D";
     case ops::OpType::Rename: case ops::OpType::BatchRename: return L"\xE8AC";
     case ops::OpType::CreateFolder: return L"\xE8F4";
+    case ops::OpType::PasteAsFile:
     case ops::OpType::CreateTextFile: return L"\xE8A5";
     case ops::OpType::RestoreRecycle: return L"\xE7A7";
     }

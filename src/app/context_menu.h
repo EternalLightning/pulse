@@ -145,6 +145,7 @@ enum MenuCmd : int {
     CmdCollapseFileGroups = 5804,
     CmdFlatView = 5805,
     CmdEjectDrive = 5806,
+    CmdPasteAsFile = 5807,
     CmdArchiveAdd = 5810,
     CmdArchiveDelete,
     CmdArchiveOpen,
@@ -227,7 +228,8 @@ std::vector<ShellMenuEntry> ApplyExplorerPrefs(const ContextMenuPrefs& prefs,
 // Context menu for empty list space (creation / paste / terminal / undo).
 std::vector<ui::FluentMenuItem> BuildBackgroundMenu(bool can_paste, bool can_undo,
                                                     const std::wstring& undo_label,
-                                                    bool can_paste_shortcut = false);
+                                                    bool can_paste_shortcut = false,
+                                                    bool can_paste_as_file = false);
 std::vector<ui::FluentMenuItem> BuildHomeBackgroundMenu();
 enum class FileGroupsMenuState { Expanded, Collapsed, Mixed };
 

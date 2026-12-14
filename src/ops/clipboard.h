@@ -34,6 +34,7 @@ bool WriteClipboard(const std::vector<std::wstring>& paths, bool cut, HWND owner
 
 // Writes plain text (Ctrl+Shift+C "copy path").
 bool WriteClipboardText(const std::wstring& text, HWND owner = nullptr);
+bool TryWriteClipboardText(const std::wstring& text, HWND owner);
 
 // Reads an Explorer copy/cut (CF_HDROP). Returns false if no files present.
 bool ReadClipboard(ClipboardData& out);

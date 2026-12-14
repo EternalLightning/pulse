@@ -19,17 +19,11 @@ struct GitStatusRefresh {
 }
 
 bool TickGitStatus(AppState& s) {
-    std::vector<app::Pane*> panes;
-    if (const auto* layout = s.window_tabs.Active()) {
-        if (layout->root) layout->root->CollectPanes(panes);
-        else for (const auto& pane : layout->panes) if (pane) panes.push_back(pane.get());
-    }
     std::unordered_set<std::wstring> active_roots;
     bool dirty = false;
     const bool visible = IsWindowVisible(s.hwnd) && !IsIconic(s.hwnd);
-    for (auto* pane : panes) {
+    for (auto* pane : s.window_tabs.VisiblePanes()) {
         auto* tab = pane->ActiveTab();
-        if (!tab) continue;
         if (!visible || tab->view_mode != ui::ViewMode::Details || tab->git_root.empty() ||
             !tab->snapshot || tab->listing_failed || app::IsUnderCloudFilesRoot(tab->current_path) ||
             (tab->details_columns.configured &&

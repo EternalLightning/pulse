@@ -1591,8 +1591,12 @@ struct SettingsLayout {
     D2D1_RECT_F pulse_card{}, pulse_title{}, pulse_description{}, pulse_restore{}, pulse_preset[4]{}, pulse_preset_description{},
         pulse_tabs{}, pulse_tab[3]{}, pulse_fixed[2]{}, pulse_preview{}, pulse_order_reset{};
     D2D1_RECT_F duplicate_options{};
-    D2D1_RECT_F link_card{}, link_type_label{}, link_type{}, link_target_hint{}, link_action{}, link_status{};
-    D2D1_RECT_F link_path_label[2]{}, link_path[2]{}, link_browse[2]{};
+    struct LinkCard {
+        D2D1_RECT_F bounds{}, title{}, hint{}, action{}, status{};
+        D2D1_RECT_F path_label[2]{}, path[2]{}, browse[2]{};
+    };
+    std::array<LinkCard, LinkCardCount> link_cards{};
+    D2D1_RECT_F link_type_label{}, link_type{}, link_source_folder{};
     D2D1_RECT_F section[4]{}, group[4]{}, footer{};
     l10n::StringId section_title[4]{};
     int section_count = 0;
@@ -1737,20 +1741,27 @@ SettingsLayout MakeSettingsLayout(const WindowViewModel& vm, const D2D1_RECT_F& 
     l.content = D2D1::RectF(l.nav.right, l.body.top, l.body.right, l.body.bottom);
     const float nav_height = (l.nav.bottom-l.nav.top)/scale;
     const bool headings = nav_width >= 100*scale && nav_height >= 660;
+    // Keep the About divider clear. At minimum window height shrink the gaps
+    // as well as the rows so every category still has a visible hit target.
+    constexpr float rows = std::size(kSettingsNavOrder) + 1.0f;
+    constexpr float divider_gap = 12.0f;
     const float group_gap = headings ? 30.0f : 8.0f;
-    const float row_height = std::clamp((nav_height-76-5*group_gap)/(std::size(kSettingsNavOrder)+1), 24.0f, 40.0f);
-    float nav_y = l.nav.top + 12*scale;
+    const float gaps = 12 + 8 + (rows - 1) * 4 + std::size(kSettingsNavGroupStart) * group_gap;
+    const float available = std::max(0.0f, nav_height - divider_gap);
+    const float spacing = std::clamp((available - 22 * rows) / gaps, 0.0f, 1.0f);
+    const float row_height = std::min((available - gaps * spacing) / rows, 40.0f);
+    float nav_y = l.nav.top + 12 * spacing * scale;
     for (int position=0; position<static_cast<int>(std::size(kSettingsNavOrder)); ++position) {
-        for (int group=0; group<5; ++group) if (position==kSettingsNavGroupStart[group]) {
+        for (size_t group=0; group<std::size(kSettingsNavGroupStart); ++group) if (position==kSettingsNavGroupStart[group]) {
             if (headings) l.nav_group_label[group]=D2D1::RectF(l.nav.left+20*scale,nav_y,
                 l.nav.right-12*scale,nav_y+22*scale);
-            nav_y+=group_gap*scale;
+            nav_y += group_gap * spacing * scale;
         }
         const int page=kSettingsNavOrder[position];
         l.nav_row[page]=D2D1::RectF(l.nav.left+8*scale,nav_y,l.nav.right-8*scale,nav_y+row_height*scale);
-        nav_y+=(row_height+4)*scale;
+        nav_y += (row_height + 4 * spacing) * scale;
     }
-    const float about_top=std::max(nav_y+12*scale,l.nav.bottom-92*scale);
+    const float about_top = std::max(nav_y + divider_gap * scale, l.nav.bottom - 92 * scale);
     l.nav_row[3]=D2D1::RectF(l.nav.left+8*scale,about_top,l.nav.right-8*scale,about_top+row_height*scale);
     const float pad = 20.0f * scale;
     auto label_btn_w = [&](std::wstring_view label) {
@@ -1768,47 +1779,59 @@ SettingsLayout MakeSettingsLayout(const WindowViewModel& vm, const D2D1_RECT_F& 
     } else if (vm.settings_page == 11) {
         y = LayoutSettingsHomeQuickAccess(l, vm, scale, y, painter);
     } else if (vm.settings_page == 12) {
-        using I = l10n::StringId;
-        const float left = l.content.left + pad;
-        const float right = std::min(l.content.right - pad, left + 680 * scale);
-        const float inset = 16 * scale;
+        const float left = l.content.left + pad, right = l.content.right - pad;
+        const float inset = 16 * scale, gap = 8 * scale, height = 32 * scale;
         const float inner_left = left + inset, inner_right = right - inset;
-        const float top = y;
-        const auto label = [&] {
-            auto bounds = D2D1::RectF(inner_left, y, inner_right, y + 22 * scale);
-            y = bounds.bottom + 4 * scale;
+        const float browse_width = std::max({80 * scale, label_btn_w(l10n::Get(l10n::StringId::DupBrowse)),
+            label_btn_w(LinkBrowseFileTitle()), label_btn_w(LinkBrowseFolderTitle())});
+        const auto line = [&](float h, float spacing) {
+            const auto bounds = D2D1::RectF(inner_left, y, inner_right, y + h);
+            y = bounds.bottom + spacing;
             return bounds;
         };
-        const float control_height = 32 * scale;
-        const float browse_width = std::max(80 * scale, label_btn_w(l10n::Get(I::DupBrowse)));
-        y += inset;
-        l.link_type_label = label();
-        l.link_type = D2D1::RectF(inner_left, y, std::min(inner_right, inner_left + 336 * scale), y + control_height);
-        y = l.link_type.bottom + 14 * scale;
-        for (int path = 0; path < 2; ++path) {
-            l.link_path_label[path] = label();
-            l.link_browse[path] = D2D1::RectF(inner_right - browse_width, y, inner_right, y + control_height);
-            l.link_path[path] = D2D1::RectF(inner_left, y, l.link_browse[path].left - 8 * scale, y + control_height);
-            y = l.link_path[path].bottom;
-            if (path == 0) {
-                y += 4 * scale;
-                const float hint_height = SettingsCaptionHeight(LinkTargetPathHint(), inner_right - inner_left, scale, painter);
-                l.link_target_hint = D2D1::RectF(inner_left, y, inner_right, y + hint_height);
-                y = l.link_target_hint.bottom;
+        const auto caption = [&](std::wstring_view text) {
+            return line(SettingsCaptionHeight(text, inner_right - inner_left, scale, painter), 0);
+        };
+        for (int card = 0; card < LinkCardCount; ++card) {
+            const bool migrate = card == LinkMigrationCard;
+            const auto& form = vm.settings_link_creation[card];
+            auto& c = l.link_cards[card];
+            if (card) y += 12 * scale;
+            const float top = y;
+            y += inset;
+            c.title = line(22 * scale, 4 * scale);
+            if (migrate) c.hint = caption(LinkMigrationDescription());
+            y += 10 * scale;
+            if (!migrate) {
+                l.link_type_label = line(22 * scale, 4 * scale);
+                l.link_type = line(height, 14 * scale);
+                l.link_type.right = std::min(inner_right, inner_left + 336 * scale);
             }
-            y += 14 * scale;
+            for (int path = 0; path < 2; ++path) {
+                c.path_label[path] = line(22 * scale, 4 * scale);
+                const bool source = migrate && path == 0;
+                const float button_right = source ? inner_right - browse_width - gap : inner_right;
+                const bool stack = button_right - browse_width - gap < inner_left + 128 * scale;
+                c.path[path] = D2D1::RectF(inner_left, y, stack ? inner_right : button_right - browse_width - gap, y + height);
+                if (stack) y = c.path[path].bottom + gap;
+                c.browse[path] = D2D1::RectF(button_right - browse_width, y, button_right, y + height);
+                if (source) l.link_source_folder = D2D1::RectF(inner_right - browse_width, y, inner_right, y + height);
+                y += height;
+                if (!migrate && path == 0) {
+                    y += 4 * scale;
+                    c.hint = caption(LinkTargetPathHint());
+                }
+                y += 14 * scale;
+            }
+            c.action = line(height, 0);
+            c.action.left = inner_right - std::max(104 * scale, label_btn_w(LinkActionLabel(card)));
+            if (!form.status.empty()) {
+                y += gap;
+                c.status = caption(form.status);
+            }
+            y += inset;
+            c.bounds = D2D1::RectF(left, top, right, y);
         }
-        const float action_width = label_btn_w(l10n::Get(I::SettingsCreateLink));
-        l.link_action = D2D1::RectF(inner_right - action_width, y, inner_right, y + control_height);
-        y = l.link_action.bottom;
-        if (!vm.settings_link_creation.status.empty()) {
-            y += 8 * scale;
-            const float status_height = SettingsCaptionHeight(vm.settings_link_creation.status, inner_right - inner_left, scale, painter);
-            l.link_status = D2D1::RectF(inner_left, y, inner_right, y + status_height);
-            y = l.link_status.bottom;
-        }
-        y += inset;
-        l.link_card = D2D1::RectF(left, top, right, y);
     } else if (vm.settings_page == 1) {
         const float card_left = l.content.left + pad;
         const float card_right = l.content.right - pad;

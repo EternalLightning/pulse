@@ -10,7 +10,9 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
     using namespace pulse;
     using Clock = std::chrono::steady_clock;
     int failures = 0;
-    wchar_t fixed_option[2]{}, cache_option[2]{};
+    wchar_t fixed_option[2]{}, cache_option[2]{}, browse_option[2]{}, warp_option[2]{};
+    const bool browsing = GetEnvironmentVariableW(L"PULSE_PROFILE_BROWSING", browse_option, 2) == 1 && browse_option[0] == L'1';
+    const bool software = GetEnvironmentVariableW(L"PULSE_PROFILE_WARP", warp_option, 2) == 1 && warp_option[0] == L'1';
     const bool fixed_60 = GetEnvironmentVariableW(L"PULSE_PROFILE_FIXED_60", fixed_option, 2) == 1 && fixed_option[0] == L'1';
     const bool svg_cache = GetEnvironmentVariableW(L"PULSE_PROFILE_SVG_RASTER", cache_option, 2) != 1 || cache_option[0] != L'0';
     SetFluentSvgRasterCacheEnabledForTest(svg_cache);
@@ -23,7 +25,7 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
     s.hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"Pulse animation measurement",
         WS_POPUP, presented ? 30 : -30000, presented ? 30 : -30000, 1100, 820,
         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!s.hwnd || !s.compositor.Init(s.hwnd)) {
+    if (!s.hwnd || !s.compositor.Init(s.hwnd, software)) {
         std::printf("[FAIL] frame profile compositor initialization\n");
         if (s.hwnd) DestroyWindow(s.hwnd);
         s.hwnd = nullptr;
@@ -46,8 +48,20 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
         entries->push_back(std::move(entry));
     }
     tab.SetSnapshot(entries); tab.loading = false;
+    const auto parent_path = tab.current_path;
+    const auto child_path = parent_path + L"\\match document 1";
+    auto child_entries = std::make_shared<std::vector<fs::DirEntry>>();
+    if (browsing) {
+        *child_entries = *entries;
+        for (auto& entry : *child_entries) {
+            entry.name = L"Child " + entry.name;
+            entry.full_path = child_path + L"\\" + entry.name;
+        }
+    }
     bench::FillProfileSidebar(s, 24);
     bench::ProfileMemory memory;
+    Microsoft::WRL::ComPtr<IDXGIDevice2> software_device;
+    std::unique_ptr<void, decltype(&CloseHandle)> frame_done(nullptr, CloseHandle);
     {
         using Microsoft::WRL::ComPtr;
         ComPtr<ID2D1Image> image;
@@ -63,10 +77,19 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
             DXGI_ADAPTER_DESC1 description{};
             adapter1->GetDesc1(&description);
             adapter.As(&memory.adapter);
+            if (software && !presented && (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+                SUCCEEDED(device.As(&software_device)))
+                frame_done.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
             std::printf("[ADAPTER] %ls software=%d\n", description.Description,
                 (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0);
         } else std::printf("[ADAPTER] unavailable\n");
     }
+    if (software && !presented && !frame_done) {
+        std::printf("[FAIL] software rendering or completion event unavailable\n");
+        s.renderer.SetCompositor(nullptr); s.compositor.Shutdown(); DestroyWindow(s.hwnd); s.hwnd = nullptr;
+        return 1;
+    }
+    if (frame_done) std::printf("[FRAME_SYNC] WARP completion included in interval_ms only\n");
     MONITORINFOEXW monitor{}; monitor.cbSize = sizeof(monitor);
     DEVMODEW display{}; display.dmSize = sizeof(display);
     if (GetMonitorInfoW(MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST), &monitor) &&
@@ -101,7 +124,10 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
     };
     std::vector<Row> rows;
     rows.reserve(16000);
-    constexpr const char* scenarios[] = {"view", "filter", "scroll", "tabs", "tray"};
+    constexpr const char* scenarios[] = {"view", "filter", "scroll", "tabs", "tray", "navigation"};
+    const auto selected = [browsing](int scenario) {
+        return browsing ? scenario == 2 || scenario == 5 : scenario < 5;
+    };
     std::printf("[FRAME_WORKLOAD] warmup_ms=400 measurement_ms=2000 input_period_ms=240 repeats=2 pacing=%s\n",
         fixed_60 ? "fixed-60" : "natural-render");
     std::printf("[FRAME_LIMIT] Present duration is CPU call time; intervals are render-loop intervals, not display timestamps or GPU duration\n");
@@ -136,8 +162,16 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
     if (presentation_requested) presentation_profile.Start(s.compositor);
     int64_t render_id = 0;
     bool frame_permit = false;
-    for (int scenario = 0; scenario < 5; ++scenario) for (int repeat = 0; repeat < 2; ++repeat) {
+    for (int scenario = 0; scenario < static_cast<int>(std::size(scenarios)); ++scenario) for (int repeat = 0; repeat < 2; ++repeat) {
+        if (!selected(scenario)) continue;
         Reset(s.renderer);
+        if (browsing) {
+            CancelScrollAnimation(s);
+            tab.current_path = parent_path;
+            tab.SetSnapshot(entries);
+            tab.loading = false;
+            s.hitTestVmValid = false;
+        }
         tab.filter_text.clear(); tab.view_mode = ViewMode::Details;
         tab.scroll_x = tab.scroll_y = 0; tab.SelectOnly(-1); ++tab.view_generation;
         s.scrollTargetY = 0;
@@ -153,6 +187,8 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
         const auto until = started + std::chrono::milliseconds(2400);
         int changes = 0;
         int frame = 0;
+        int motion_frames = 0;
+        float previous_scroll = 0;
         auto next_frame = started;
         while (Clock::now() < until) {
             const auto waiting_begin = Clock::now();
@@ -200,6 +236,14 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
                         s.window_tabs.SwitchTab(0);
                     } else s.window_tabs.CloseTab(s.window_tabs.items.size() - 1);
                     s.hitTestVmValid = false;
+                } else if (scenario == 5) {
+                    // Swap two ready snapshots to measure navigation without filesystem latency.
+                    const bool forward = changes % 2 == 0;
+                    if (!tab.NavigateTo(forward ? child_path : parent_path,
+                            forward ? SurfaceMotion::Forward : SurfaceMotion::Backward)) ++failures;
+                    tab.SetSnapshot(forward ? child_entries : entries);
+                    tab.loading = false;
+                    s.hitTestVmValid = false;
                 } else {
                     if (s.trayDrag.active) ReleaseTrayDrag(s, true);
                     const auto top = TrayDeckEntries(s.tray, static_cast<size_t>(TrayStackTop(s)), 1);
@@ -231,6 +275,14 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
                 profile::ObserveFrameProfile observe(sample);
                 active = Render(s);
             }
+            // Hidden frames have no Present to limit in-flight work. WARP can
+            // otherwise queue several GB of unfinished draws in a short run.
+            if (frame_done && (FAILED(software_device->EnqueueSetEvent(frame_done.get())) ||
+                WaitForSingleObject(frame_done.get(), 5000) != WAIT_OBJECT_0)) {
+                std::printf("[FAIL] waiting for WARP to finish frame %d\n", frame);
+                ++failures;
+                break;
+            }
             if (presentation_requested) presentation_profile.Sample(s.compositor, "after-render", render_id++,
                 scenario, repeat, measurement ? frame : -1, measurement, sample.presented);
             frame_permit = false;
@@ -242,12 +294,23 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
             if (measurement) rows.push_back({scenario, repeat, frame++, active,
                 std::chrono::duration<double, std::milli>(began - previous).count(), input, waited, sample,
                 ViewTransition(s.renderer).ReusedFrame(), Surface(s.renderer).CachedPixelRows()});
+            if (browsing && measurement) {
+                motion_frames += scenario == 2 ? tab.scroll_y != previous_scroll : s.renderer.pane_surfaces_[0].pending;
+                previous_scroll = tab.scroll_y;
+            }
             previous = began;
             memory.Sample(scenarios[scenario], repeat);
             MSG message{};
             while (PeekMessageW(&message, s.hwnd, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&message); DispatchMessageW(&message);
             }
+        }
+        if (browsing) {
+            const auto reused = std::count_if(rows.end() - frame, rows.end(),
+                [](const auto& row) { return row.view_reused; });
+            std::printf("[BROWSING] scenario=%s repeat=%d inputs=%d moving=%d frames=%d reused=%zu\n",
+                scenarios[scenario], repeat, changes, motion_frames, frame, static_cast<size_t>(reused));
+            if (changes < 2 || motion_frames < 2) ++failures;
         }
     }
     if (presentation_requested) presentation_profile.Sample(s.compositor, "final", render_id - 1, -1, -1, -1, false, false);
@@ -261,7 +324,8 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
         bench::PrintPaintProfile(row.sample);
         std::printf("\n");
     }
-    for (int scenario = 0; scenario < 5; ++scenario) {
+    for (int scenario = 0; scenario < static_cast<int>(std::size(scenarios)); ++scenario) {
+        if (!selected(scenario)) continue;
         std::vector<double> work, interval, prepare, paint;
         size_t submitted = 0;
         size_t reused_frames = 0, pixel_frames = 0;

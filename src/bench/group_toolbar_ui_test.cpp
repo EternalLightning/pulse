@@ -4,6 +4,8 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../app/app_internal.h"
+#include "../app/app_commands.h"
+#include "../app/quick_access_menu.h"
 #include "../ui/ui_renderer_internal.h"
 #include "../ui/toolbar_layout.h"
 #include "../ui/address_search_layout.h"
@@ -242,6 +244,44 @@ int RunGroupToolbarUiTest(std::string_view test_mode) {
     s.pane = s.window_tabs.Active()->FocusedPane();
     auto* tab = ActiveTab(s);
     tab->SetSnapshot(std::make_shared<std::vector<fs::DirEntry>>());
+    if (test_mode == "--context-menus") {
+        const auto entries = std::make_shared<std::vector<fs::DirEntry>>(1);
+        entries->front().name = L"notes.txt";
+        tab->SetSnapshot(entries);
+        tab->SelectOnly(0);
+        for (const bool english : {false, true}) for (const bool dark : {false, true}) {
+            l10n::Initialize(GetModuleHandleW(nullptr), english ? L"en-US" : L"zh-CN");
+            const float scale = dark ? 1.5f : 1.0f;
+            s.compositor.RecreateTextFormats(scale);
+            ui::FluentMenu menu;
+            if (!menu.Create(s.hwnd, &s.compositor, scale)) { check(false, "create menu fixture"); break; }
+            menu.SetTheme(dark, s.accentColor);
+            const auto save = [&](std::wstring name, const auto& items, int hover) {
+                name += english ? L"-en" : L"-zh";
+                name += dark ? L"-dark.png" : L"-light.png";
+                check(menu.SaveDebugSnapshot((output / name).c_str(), items, hover), "capture context menu");
+            };
+            const auto item = BuildFinderItemMenu(s, false, {});
+            check(!item.empty() && item.back().command == app::CmdProperties &&
+                std::ranges::none_of(item, [](const auto& row) {
+                    return row.command == app::CmdPinNetwork || row.command == app::CmdPinWorkspace;
+                }), "a local file never offers pins for its parent and properties follows file tools");
+            save(L"item", item, 1);
+            auto background = app::BuildBackgroundMenu(false, false, {}, false, true);
+            app::AppendRecentChangesCommand(background, L"C:\\fixture", true);
+            app::AppendBackgroundViewCommands(background, {});
+            app::AppendQuickAccessMenuCommand(background, s.places, {L"C:\\fixture"});
+            background = app::FilterBuiltinMenuItems(std::move(background), app::BuiltinMenuBit(app::BuiltinMenuItem::PinNetwork));
+            save(L"background", background, 2);
+            save(L"selection", background.at(8).children, 1);
+            save(L"new", background.at(0).children, 0);
+        }
+        s.renderer.SetCompositor(nullptr);
+        s.compositor.Shutdown();
+        DestroyWindow(s.hwnd);
+        s.hwnd = nullptr;
+        return failures ? 1 : 0;
+    }
     if (test_mode == "--archive-toolbar-only") {
         constexpr float width = 1600;
         s.renderer.SetScale(1.0f);

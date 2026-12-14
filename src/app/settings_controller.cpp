@@ -21,6 +21,13 @@
 namespace pulse::app {
 
 namespace {
+
+constexpr std::wstring_view kPageNames[] = {
+    L"general", L"index", L"context", L"about", L"duplicates", L"system-menu", L"files",
+    L"tabs", L"startup", L"operations", L"shortcuts", L"quick-access", L"create-link"
+};
+constexpr int kPageCount = static_cast<int>(std::size(kPageNames));
+
 bool GlobalHotkeyAssignedToCommand(const AppPrefs& prefs, uint32_t key, uint32_t modifiers) {
     if (modifiers & MOD_WIN) return false;
     const CommandShortcut shortcut{key, (modifiers & MOD_CONTROL) != 0,
@@ -44,42 +51,21 @@ SettingsController::~SettingsController() {
 }
 
 int SettingsController::PageFromName(std::wstring_view name) noexcept {
-    if (name == L"index") return 1;
-    if (name == L"context") return 2;
-    if (name == L"about") return 3;
-    if (name == L"duplicates") return 4;
-    if (name == L"system-menu") return 5;
-    if (name == L"files") return 6;
-    if (name == L"tabs") return 7;
-    if (name == L"startup") return 8;
-    if (name == L"operations") return 9;
-    if (name == L"shortcuts") return 10;
-    if (name == L"quick-access") return 11;
-    if (name == L"create-link") return 12;
+    for (int page = 0; page < kPageCount; ++page) {
+        if (name == kPageNames[page]) return page;
+    }
     return 0;
 }
 
 const wchar_t* SettingsController::PageName(int page) noexcept {
-    if (page == 1) return L"index";
-    if (page == 2) return L"context";
-    if (page == 3) return L"about";
-    if (page == 4) return L"duplicates";
-    if (page == 5) return L"system-menu";
-    if (page == 6) return L"files";
-    if (page == 7) return L"tabs";
-    if (page == 8) return L"startup";
-    if (page == 9) return L"operations";
-    if (page == 10) return L"shortcuts";
-    if (page == 11) return L"quick-access";
-    if (page == 12) return L"create-link";
-    return L"general";
+    return kPageNames[page >= 0 && page < kPageCount ? page : 0].data();
 }
 
 void SettingsController::SelectPage(int page) noexcept {
     CancelGlobalSearchHotkeyCapture();
     EndMenuDrag();
     if (system_context_) system_context_->EndPreviewDrag();
-    page_ = std::clamp(page, 0, 12);
+    page_ = std::clamp(page, 0, kPageCount - 1);
     scroll_ = 0.0f;
 }
 

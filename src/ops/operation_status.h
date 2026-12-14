@@ -13,7 +13,10 @@
 
 namespace pulse::ops {
 
-enum class OpType { Copy, Move, RecycleDelete, RealDelete, Rename, CreateFolder, CreateTextFile, RestoreRecycle, EmptyRecycle, BatchRename, RemoveEmptyFolder };
+enum class OpType { Copy, Move, RecycleDelete, RealDelete, Rename, CreateFolder, CreateTextFile, RestoreRecycle, EmptyRecycle, BatchRename, RemoveEmptyFolder, PasteAsFile };
+inline bool IsCreateOperation(OpType type) noexcept {
+    return type == OpType::CreateFolder || type == OpType::CreateTextFile || type == OpType::PasteAsFile;
+}
 inline bool IsDeleteOperation(OpType type) noexcept {
     return type == OpType::RecycleDelete || type == OpType::RealDelete || type == OpType::EmptyRecycle;
 }

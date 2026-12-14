@@ -17,6 +17,7 @@
 #include "details_columns_ui.h"
 #include "../ui/toolbar_layout.h"
 #include "../ui/command_icons.h"
+#include "../ui/listing_recovery.h"
 #include "app_hover.h"
 #include "app_network_locations.h"
 #include "app_column_view.h"
@@ -83,13 +84,6 @@ bool EndDetailsPanelResize(AppState& s) {
         }
     }
     return true;
-}
-
-void SaveResizedColumns(AppState& s) {
-    if (!s.columnResizing) return;
-    const auto* pane = PaneAtSlot(s, s.columnResizePane);
-    const auto* tab = pane ? pane->ActiveTab() : nullptr;
-    if (tab) RememberFolderColumns(s, *tab);
 }
 
 DWORD FileDropEffect(const AppState& s, const std::vector<std::wstring>& sources,
@@ -434,8 +428,7 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
     // Tray zone: bottom card of the sidebar = staging, not a move.
     D2D1_RECT_F sb = s.renderer.SidebarRect(rect.right, rect.bottom);
     if (s.dropDestDir.empty() && pt.x < sb.right) {
-        ui::WindowViewModel trayVm = BuildVm(s);
-        D2D1_RECT_F trayRc = s.renderer.StagingTrayRect(trayVm, rect.right, rect.bottom);
+        const auto trayRc = s.renderer.StagingTrayRect(vm, rect.right, rect.bottom);
         if (pt.x >= trayRc.left && pt.x < trayRc.right &&
             pt.y >= trayRc.top && pt.y < trayRc.bottom) {
             s.dropTray = true;
@@ -651,13 +644,14 @@ void EnsureRowVisible(AppState& s, app::Tab& tab, int index, bool animate) {
         viewRow = pane.ViewIndex(index);
         if (viewRow < 0) return;
     }
-    const D2D1_RECT_F item = s.renderer.ItemRectInPane(pane, FocusedPaneRect(s), viewRow);
+    const auto layout = s.renderer.MakeFileLayout(pane, list, pane.scroll_x, pane.scroll_y);
+    const auto item = layout.ClippedItemRect(viewRow);
     float target_y = tab.scroll_y, target_x = tab.scroll_x;
     if (item.top < list.top) target_y += item.top - list.top;
     else if (item.bottom > list.bottom) target_y += item.bottom - list.bottom;
     if (item.left < list.left) target_x += item.left - list.left;
     else if (item.right > list.right) target_x += item.right - list.right;
-    const float maximum_x = s.renderer.MaxScrollXForPane(pane, FocusedPaneRect(s));
+    const float maximum_x = pane.is_home ? 0.0f : layout.MaxScrollX();
     target_y = std::clamp(target_y, 0.0f, maximum_y);
     target_x = std::clamp(target_x, 0.0f, maximum_x);
     if (animate && s.renderer.MotionEnabled() && !s.shot_high_contrast) {
@@ -846,6 +840,23 @@ void FinishListRowClick(AppState& s) {
     CancelPendingListRowClick(s);
 }
 
+namespace {
+
+void ResetPaneDrag(AppState& s) {
+    s.paneDragPending = false;
+    s.paneDragging = false;
+    s.paneDragLayoutIndex = s.paneDragPaneIndex = -1;
+}
+
+bool CancelWindowTransferDrag(AppState& s) {
+    if (!s.tabDrag.pending && !s.tabDrag.active && !s.paneDragPending && !s.paneDragging) return false;
+    ResetPaneDrag(s);
+    CancelTabDrag(s);
+    if (GetCapture() == s.hwnd) ReleaseCapture();
+    InvalidateRect(s.hwnd, nullptr, FALSE);
+    return true;
+}
+
 // ---- Sidebar section header drag: reorders the sections ---------------------
 // The order lives in AppState::sidebarOrder (logical ids); the masks stay keyed
 // by id, so a reorder never shuffles what is hidden or folded.
@@ -876,6 +887,29 @@ void ResetSidebarPinDrag(AppState& s) {
     s.pinGapLineY = 0.0f;
 }
 
+void ResetSidebarStarDrag(AppState& s) {
+    s.starDragPending = false;
+    s.starDragActive = false;
+    s.starDragPath.clear();
+    s.dropSidebar = -1;
+}
+
+void ResetSidebarTagDrag(AppState& s) {
+    s.tagDragPending = false;
+    s.tagDragActive = false;
+    s.tagDragTag = -1;
+    s.tagDragPath.clear();
+    s.tagOrder.clear();
+    s.tagGapVisible = false;
+    s.tagGapFrom = s.tagGapTo = s.tagGapLineY = 0.0f;
+}
+
+void CancelSidebarTagDrag(AppState& s) {
+    ResetSidebarTagDrag(s);
+    s.tagTracks.clear();
+    s.tagOffsets.clear();
+}
+
 bool CancelSidebarReorder(AppState& s) {
     const bool pending = s.groupDragPending || s.groupDragActive ||
         s.pinDragPending || s.pinDragActive || s.starDragPending || s.starDragActive ||
@@ -883,25 +917,14 @@ bool CancelSidebarReorder(AppState& s) {
     if (!pending) return false;
     ResetSidebarGroupDrag(s);
     ResetSidebarPinDrag(s);
-    s.starDragPending = false;
-    s.starDragActive = false;
-    s.starDragPath.clear();
-    s.dropSidebar = -1;
-    if (s.tagDragPending || s.tagDragActive) {
-        s.tagDragPending = false;
-        s.tagDragActive = false;
-        s.tagDragTag = -1;
-        s.tagDragPath.clear();
-        s.tagOrder.clear();
-        s.tagGapVisible = false;
-        s.tagGapFrom = s.tagGapTo = s.tagGapLineY = 0.0f;
-        s.tagTracks.clear();
-        s.tagOffsets.clear();
-    }
+    ResetSidebarStarDrag(s);
+    if (s.tagDragPending || s.tagDragActive) CancelSidebarTagDrag(s);
     if (GetCapture() == s.hwnd) ReleaseCapture();
     InvalidateRect(s.hwnd, nullptr, FALSE);
     return true;
 }
+
+} // namespace
 
 void QueueDetailsAttributeToggle(AppState& s, const std::wstring& path, DWORD flag) {
     const auto* tab = ActiveTab(s);
@@ -1220,59 +1243,9 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             return 0;
         }
 
-        if (s->columnResizing) {
-            if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
-                SaveResizedColumns(*s);
-                s->columnResizing = false;
-                s->columnResizeIndex = -1;
-                s->columnResizePane = -1;
-                if (GetCapture() == hwnd) ReleaseCapture();
-            } else {
-                ui::WindowViewModel resizeVm = BuildVm(*s);
-                D2D1_RECT_F paneRect = s->renderer.ContentRect(
-                    static_cast<float>(s->compositor.Width()),
-                    static_cast<float>(s->compositor.Height()));
-                if (s->columnResizePane >= 0 &&
-                    s->columnResizePane < static_cast<int>(resizeVm.pane_slots.size())) {
-                    const auto& resizeSlot = resizeVm.pane_slots[
-                        static_cast<size_t>(s->columnResizePane)];
-                    paneRect = s->renderer.PaneBodyBounds(resizeSlot.pane, resizeSlot.rect);
-                } else {
-                    paneRect = s->renderer.PaneBodyBounds(resizeVm.pane, paneRect);
-                }
-                app::Pane* resizePane = PaneAtSlot(*s, s->columnResizePane);
-                app::Tab* resizeTab = resizePane ? resizePane->ActiveTab() : nullptr;
-                if (resizeTab) {
-                    const auto& paneVm = s->columnResizePane >= 0 &&
-                        s->columnResizePane < static_cast<int>(resizeVm.pane_slots.size())
-                        ? resizeVm.pane_slots[static_cast<size_t>(s->columnResizePane)].pane : resizeVm.pane;
-                    const auto columns = s->renderer.DetailsColumns(paneRect, paneVm);
-                    const float cursor = s->columnResizeIndex == columns.count - 1
-                        ? columns.right + static_cast<float>(mx) - s->columnResizeLastX
-                        : static_cast<float>(mx);
-                    s->columnResizeLastX = static_cast<float>(mx);
-                    if (resizeTab->details_columns.configured && !paneVm.HasPathColumn()) {
-                        auto configured = paneVm;
-                        s->renderer.ResizeConfiguredColumn(paneRect, configured, s->columnResizeIndex, cursor);
-                        resizeTab->details_columns = std::move(configured.details_columns);
-                    } else if (paneVm.HasPathColumn()) {
-                        resizeTab->PathColumnDividers() =
-                            s->renderer.ResizeSearchColumnDivider(
-                                paneRect, resizeTab->PathColumnDividers(),
-                                s->columnResizeIndex, cursor, paneVm.ShowStatusColumn());
-                    } else {
-                        resizeTab->details_column_dividers =
-                            s->renderer.ResizeDetailsColumnDivider(
-                                paneRect, resizeTab->details_column_dividers,
-                                s->columnResizeIndex, cursor, paneVm.ShowStatusColumn());
-                    }
-                }
-                s->hoverRegion = static_cast<int>(ui::HitTestResult::ColumnDivider);
-                s->hoverControlIndex = s->columnResizeIndex;
-                s->hoverPaneIndex = s->columnResizePane;
-                if (s->renameIndex >= 0) LayoutRenameOverlay(*s);
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
+        if (s->columnResize.drag.Active()) {
+            if (wParam & MK_LBUTTON) MoveColumnResize(*s, static_cast<float>(mx));
+            else EndColumnResize(*s);
             return 0;
         }
 
@@ -1361,9 +1334,7 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
         if (s->paneDragPending || s->paneDragging) {
             if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
-                s->paneDragPending = false;
-                s->paneDragging = false;
-                s->paneDragLayoutIndex = s->paneDragPaneIndex = -1;
+                ResetPaneDrag(*s);
                 if (GetCapture() == hwnd) ReleaseCapture();
             } else {
                 if (!s->paneDragging && s->paneDragPaneIndex >= 0 &&
@@ -1378,536 +1349,13 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             }
         }
 
-        if (s->tabDragPending) {
+        if (s->tabDrag.pending) {
             if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
-                s->tabDragPending = false;
-                s->tabDragging = false;
-                s->tabDragIndex = -1;
-                s->tabDragRunPos = 0;
-                s->tabDragRunLen = 1;
-                s->tabDragFromChip = false;
-                s->tabDragGroupId = 0;
-                s->tabDragSlots = 1.0f;
-                s->tabOrder.clear();
+                s->tabDrag = {};
                 if (GetCapture() == hwnd) ReleaseCapture();
-            } else if (s->tabDragging ||
-                       (s->pane && !s->window_tabs.items.empty() &&
-                        (std::abs(mx - s->tabDragStartPt.x) >= 2 ||
-                         std::abs(my - s->tabDragStartPt.y) >= GetSystemMetrics(SM_CYDRAG)))) {
-                if (!s->tabDragging && s->pane &&
-                    s->tabDragIndex >= 0 &&
-                    s->tabDragIndex < static_cast<int>(s->window_tabs.items.size())) {
-                    ui::WindowViewModel vm0 = BuildVm(*s);
-                    const float w0 = static_cast<float>(s->compositor.Width());
-                    const int n0 = static_cast<int>(vm0.tabs.size());
-                    D2D1_RECT_F first{}, last{}, self{};
-                    bool haveEnds = false;
-                    for (int i = 0; i < n0; ++i) {
-                        D2D1_RECT_F rc{};
-                        if (!s->renderer.TabItemRect(vm0, w0, i, &rc)) continue; // hidden
-                        if (!haveEnds) first = rc;
-                        last = rc;
-                        haveEnds = true;
-                    }
-                    bool selfOk = s->renderer.TabItemRect(vm0, w0, s->tabDragIndex, &self);
-                    bool chipBlock = false;
-                    if (!selfOk && s->tabDragFromChip) {
-                        // Collapsed group: the chip itself is the drag block.
-                        for (int gi = 0; gi < static_cast<int>(vm0.tab_groups.size()); ++gi) {
-                            if (vm0.tab_groups[static_cast<size_t>(gi)].id == s->tabDragGroupId &&
-                                s->renderer.TabGroupChipRect(vm0, w0, gi, &self)) {
-                                selfOk = true;
-                                chipBlock = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (n0 >= 1 && n0 == static_cast<int>(s->window_tabs.items.size()) &&
-                        haveEnds && selfOk) {
-                        s->tabDragging = true;
-                        s->tabFlowLeft = first.left;
-                        s->tabFlowRight = last.right;
-                        s->tabSlotW = self.right - self.left;
-                        // Chrome ConstrainMoveIndex: pinned and unpinned tabs
-                        // each stay within their own region while dragging.
-                        {
-                            const bool dragPinned = s->tabDragFromChip
-                                ? false // groups never contain pinned tabs
-                                : s->window_tabs.items[static_cast<size_t>(s->tabDragIndex)]->pinned;
-                            int firstUnpinned = -1;
-                            for (int i = 0; i < n0; ++i)
-                                if (!s->window_tabs.items[static_cast<size_t>(i)]->pinned) {
-                                    firstUnpinned = i;
-                                    break;
-                                }
-                            if (firstUnpinned > 0) {
-                                D2D1_RECT_F b{};
-                                if (s->renderer.TabItemRect(vm0, w0, firstUnpinned, &b)) {
-                                    if (dragPinned) s->tabFlowRight = b.left;
-                                    else s->tabFlowLeft = b.left;
-                                }
-                            }
-                        }
-                        // Uniform pitch excludes group-chip offsets; rest
-                        // rects come from TabItemRect where chips matter.
-                        s->tabPitch = s->renderer.TabPitchPx(vm0, w0);
-                        s->tabDragPressLeft = self.left;
-                        s->tabDragFloatLeft = std::clamp(
-                            self.left + static_cast<float>(mx - s->tabDragStartPt.x),
-                            first.left, last.left);
-                        s->tabDragLastX = mx;
-                        s->tabTracks.clear();
-                        s->tabOffsets.clear();
-                        s->chipTracks.clear();
-                        s->chipOffsets.clear();
-                        s->tabOrder.resize(static_cast<size_t>(n0));
-                        for (int i = 0; i < n0; ++i) s->tabOrder[static_cast<size_t>(i)] = i;
-                        // Whole-group drags start from the chip; member tabs
-                        // always drag solo (Chromium semantics).
-                        s->tabDragRunPos = s->tabDragIndex;
-                        s->tabDragRunLen = 1;
-                        s->tabDragSlots = 1.0f;
-                        s->tabDragBlockW = 0.0f;
-                        if (s->tabDragFromChip) {
-                            const int dragGroup =
-                                s->window_tabs.items[static_cast<size_t>(s->tabDragIndex)]->tab_group;
-                            int pos = s->tabDragIndex;
-                            while (pos > 0 &&
-                                   s->window_tabs.items[static_cast<size_t>(pos - 1)]->tab_group == dragGroup)
-                                --pos;
-                            int end = s->tabDragIndex;
-                            while (end + 1 < n0 &&
-                                   s->window_tabs.items[static_cast<size_t>(end + 1)]->tab_group == dragGroup)
-                                ++end;
-                            s->tabDragRunPos = pos;
-                            s->tabDragRunLen = end - pos + 1;
-                            if (chipBlock) {
-                                s->tabDragSlots = s->tabPitch > 0.0f
-                                    ? (self.right - self.left) / s->tabPitch : 1.0f;
-                                // Collapsed group: the chip alone is the drag
-                                // block; its width is px, not slots.
-                                s->tabDragBlockW = app::CollapsedChipBlockW(
-                                    self.right - self.left, 4.0f * s->scale);
-                            } else {
-                                s->tabDragSlots = static_cast<float>(s->tabDragRunLen);
-                                if (s->tabDragRunLen > 1) {
-                                    D2D1_RECT_F runRc{};
-                                    if (s->renderer.TabItemRect(vm0, w0, pos, &runRc))
-                                        s->tabDragPressLeft = runRc.left;
-                                }
-                            }
-                        }
-                    } else {
-                        s->tabDragPending = false; // geometry unavailable: plain click
-                    }
-                }
-                if (s->tabDragging) {
-                    const int dx = mx - s->tabDragLastX;
-                    // Collapsed chip drags clamp by the px block width; slot
-                    // math only holds for tab-sized blocks.
-                    const float dragBlockW = s->tabDragBlockW > 0.0f
-                        ? s->tabDragBlockW : s->tabSlotW * s->tabDragSlots;
-                    s->tabDragFloatLeft = std::clamp(
-                        s->tabDragPressLeft + static_cast<float>(mx - s->tabDragStartPt.x),
-                        s->tabFlowLeft,
-                        std::max(s->tabFlowLeft, s->tabFlowRight - dragBlockW));
-                    if (std::abs(dx) >= 2 && s->tabDragFromChip) {
-                        // Whole-group drag: rotate the run as a block when its
-                        // leading/trailing edge crosses the neighbor's center.
-                        s->tabDragLastX = mx;
-                        const int n = static_cast<int>(s->tabOrder.size());
-                        const int runPos = s->tabDragRunPos;
-                        const int runLen = s->tabDragRunLen;
-                        int blockShift = 0; // -1 left, +1 right, 0 none
-                        int siblingPos = -1;
-                        if (dx < 0 && runPos > 0) siblingPos = runPos - 1;
-                        else if (dx > 0 && runPos + runLen < n) siblingPos = runPos + runLen;
-                        if (siblingPos >= 0 && s->tabDragBlockW > 0.0f) {
-                            // Collapsed group: the chip alone is the drag
-                            // block, so all geometry here is px-based (chips
-                            // don't occupy whole slots).
-                            const int adjIdx = s->tabOrder[static_cast<size_t>(siblingPos)];
-                            const app::LayoutTab* adjTab =
-                                (adjIdx >= 0 && adjIdx < static_cast<int>(s->window_tabs.items.size()))
-                                    ? s->window_tabs.items[static_cast<size_t>(adjIdx)].get() : nullptr;
-                            ui::WindowViewModel vmNow = BuildVm(*s);
-                            const float ww = static_cast<float>(s->compositor.Width());
-                            float adjRest = 0.0f; // neighbor rest left (px)
-                            float adjCur = 0.0f;  // neighbor slide offset (px)
-                            float adjW = 0.0f;    // neighbor visual width (px)
-                            int adjChipGi = -1;   // vm.tab_groups index when the
-                                                  // neighbor is another chip
-                            int adjChipGid = 0;   // app::TabGroup::id of it
-                            D2D1_RECT_F adjRc{};
-                            if (s->renderer.TabItemRect(vmNow, ww, siblingPos, &adjRc)) {
-                                adjRest = adjRc.left;
-                                adjW = adjRc.right - adjRc.left;
-                                if (adjTab) {
-                                    const auto oit = s->tabOffsets.find(adjTab);
-                                    if (oit != s->tabOffsets.end())
-                                        adjCur = oit->second * s->tabPitch;
-                                }
-                            } else if (adjTab && adjTab->tab_group != 0) {
-                                // Hidden member of another collapsed group:
-                                // measure and animate that group's chip.
-                                for (int gi = 0;
-                                     gi < static_cast<int>(vmNow.tab_groups.size()); ++gi) {
-                                    if (vmNow.tab_groups[static_cast<size_t>(gi)].id
-                                            != adjTab->tab_group)
-                                        continue;
-                                    D2D1_RECT_F chipRc{};
-                                    if (s->renderer.TabGroupChipRect(vmNow, ww, gi, &chipRc)) {
-                                        adjChipGi = gi;
-                                        adjChipGid = adjTab->tab_group;
-                                        adjRest = chipRc.left;
-                                        adjW = chipRc.right - chipRc.left;
-                                        const auto oit = s->chipOffsets.find(adjChipGid);
-                                        if (oit != s->chipOffsets.end()) adjCur = oit->second;
-                                    }
-                                    break;
-                                }
-                            }
-                            if (adjTab && adjW > 0.0f) {
-                                const float adjCenter = adjRest + adjCur + adjW * 0.5f;
-                                if (app::ChipBlockCrossed(s->tabDragFloatLeft,
-                                        s->tabDragBlockW, adjCenter, dx))
-                                    blockShift = dx < 0 ? -1 : 1;
-                            }
-                            if (blockShift != 0 && adjTab) {
-                                s->tabDragRunPos = app::MoveTabRun(
-                                    s->tabOrder, runPos, runLen, blockShift);
-                                // Measure the displaced unit's NEW rest with
-                                // the post-move order; the track covers the
-                                // difference from where it visibly sits now.
-                                ui::WindowViewModel vmAfter = BuildVm(*s);
-                                float newRest = 0.0f;
-                                bool haveNew = false;
-                                D2D1_RECT_F newRc{};
-                                if (adjChipGi >= 0) {
-                                    // Group index is stable: pane.tab_groups
-                                    // order does not change with tab order.
-                                    haveNew = s->renderer.TabGroupChipRect(
-                                        vmAfter, ww, adjChipGi, &newRc);
-                                } else {
-                                    haveNew = s->renderer.TabItemRect(vmAfter, ww,
-                                        siblingPos - blockShift * runLen, &newRc);
-                                }
-                                if (haveNew) newRest = newRc.left;
-                                if (haveNew) {
-                                    const float startPx = app::DisplacedRestDelta(
-                                        adjRest, adjCur, newRest);
-                                    if (adjChipGi >= 0) {
-                                        if (std::abs(startPx) >= 1.0f) {
-                                            s->chipTracks[adjChipGid] = AppState::TabTrack{
-                                                startPx, 150, std::chrono::steady_clock::now() };
-                                            s->chipOffsets[adjChipGid] = startPx;
-                                        }
-                                    } else if (s->tabPitch > 0.0f) {
-                                        const float start = startPx / s->tabPitch;
-                                        if (std::abs(start) >= 0.01f) {
-                                            s->tabTracks[adjTab] = AppState::TabTrack{
-                                                start, 150, std::chrono::steady_clock::now() };
-                                            s->tabOffsets[adjTab] = start;
-                                        }
-                                    }
-                                }
-                            }
-                        } else if (siblingPos >= 0) {
-                            const int adjIdx = s->tabOrder[static_cast<size_t>(siblingPos)];
-                            const app::LayoutTab* adjTab =
-                                (adjIdx >= 0 && adjIdx < static_cast<int>(s->window_tabs.items.size()))
-                                    ? s->window_tabs.items[static_cast<size_t>(adjIdx)].get() : nullptr;
-                            const float adjOff = [&]() {
-                                if (!adjTab) return 0.0f;
-                                const auto oit = s->tabOffsets.find(adjTab);
-                                return oit != s->tabOffsets.end() ? oit->second : 0.0f;
-                            }();
-                            float adjRest = s->tabFlowLeft
-                                + static_cast<float>(siblingPos) * s->tabPitch;
-                            {
-                                ui::WindowViewModel vmNow = BuildVm(*s);
-                                D2D1_RECT_F adjRc{};
-                                if (s->renderer.TabItemRect(vmNow,
-                                        static_cast<float>(s->compositor.Width()),
-                                        siblingPos, &adjRc))
-                                    adjRest = adjRc.left;
-                            }
-                            const float adjCenter = adjRest + adjOff * s->tabPitch
-                                + s->tabSlotW * 0.5f;
-                            if (dx < 0 && s->tabDragFloatLeft < adjCenter) blockShift = -1;
-                            else if (dx > 0 && s->tabDragFloatLeft
-                                     + s->tabDragSlots * s->tabSlotW > adjCenter)
-                                blockShift = 1;
-                            if (blockShift != 0 && adjTab) {
-                                s->tabDragRunPos = app::MoveTabRun(
-                                    s->tabOrder, runPos, runLen, blockShift);
-                                const float start = static_cast<float>(-blockShift * runLen)
-                                    + adjOff;
-                                if (std::abs(start) >= 0.01f) {
-                                    s->tabTracks[adjTab] = AppState::TabTrack{
-                                        start, 150, std::chrono::steady_clock::now() };
-                                    s->tabOffsets[adjTab] = start;
-                                }
-                            }
-                        }
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                        return 0;
-                    }
-                    if (std::abs(dx) >= 2) { // 2px deadzone against jitter, as in TabBar
-                        s->tabDragLastX = mx;
-                        int cur = -1;
-                        for (int p = 0; p < static_cast<int>(s->tabOrder.size()); ++p)
-                            if (s->tabOrder[p] == s->tabDragIndex) { cur = p; break; }
-                        const int n = static_cast<int>(s->tabOrder.size());
-                        const int adj = dx < 0 ? cur - 1 : cur + 1;
-                        int swapWith = -1;
-                        if (cur >= 0 && adj >= 0 && adj < n) {
-                            const int adjIdx = s->tabOrder[adj];
-                            const app::LayoutTab* adjTab =
-                                (adjIdx >= 0 && adjIdx < static_cast<int>(s->window_tabs.items.size()))
-                                    ? s->window_tabs.items[static_cast<size_t>(adjIdx)].get() : nullptr;
-                            const int dragGid =
-                                s->window_tabs.items[static_cast<size_t>(s->tabDragIndex)]->tab_group;
-                            const int adjGid = adjTab ? adjTab->tab_group : 0;
-                            if (dragGid != 0 && adjGid == 0) {
-                                // A group member crossing a free tab moves the
-                                // free tab across the whole group. This keeps
-                                // the group contiguous without silently
-                                // removing the dragged member from it.
-                                ui::WindowViewModel vmNow = BuildVm(*s);
-                                const float ww = static_cast<float>(s->compositor.Width());
-                                D2D1_RECT_F adjRc{};
-                                if (s->renderer.TabItemRect(vmNow, ww, adj, &adjRc)) {
-                                    const auto off = s->tabOffsets.find(adjTab);
-                                    const float adjOff = off != s->tabOffsets.end()
-                                        ? off->second : 0.0f;
-                                    const float adjCenter = adjRc.left + adjOff * s->tabPitch
-                                        + s->tabSlotW * 0.5f;
-                                    const bool crossed = dx < 0
-                                        ? s->tabDragFloatLeft < adjCenter
-                                        : s->tabDragFloatLeft + s->tabSlotW > adjCenter;
-                                    if (crossed) {
-                                        const std::vector<int> oldOrder = s->tabOrder;
-                                        std::vector<int> groupOf(s->window_tabs.items.size());
-                                        for (size_t i = 0; i < s->window_tabs.items.size(); ++i)
-                                            groupOf[i] = s->window_tabs.items[i]->tab_group;
-                                        D2D1_RECT_F oldChip{};
-                                        int chipIndex = -1;
-                                        for (int gi = 0;
-                                             gi < static_cast<int>(vmNow.tab_groups.size()); ++gi) {
-                                            if (vmNow.tab_groups[static_cast<size_t>(gi)].id == dragGid) {
-                                                if (s->renderer.TabGroupChipRect(
-                                                        vmNow, ww, gi, &oldChip))
-                                                    chipIndex = gi;
-                                                break;
-                                            }
-                                        }
-                                        if (app::MoveTabGroupAcrossFreeTab(
-                                                s->tabOrder, groupOf, cur, dx < 0 ? -1 : 1)) {
-                                            ui::WindowViewModel vmAfter = BuildVm(*s);
-                                            for (int newPos = 0; newPos < n; ++newPos) {
-                                                const int tabIndex = s->tabOrder[
-                                                    static_cast<size_t>(newPos)];
-                                                if (tabIndex == s->tabDragIndex) continue;
-                                                const auto old = std::find(oldOrder.begin(),
-                                                    oldOrder.end(), tabIndex);
-                                                if (old == oldOrder.end()) continue;
-                                                const int oldPos = static_cast<int>(
-                                                    std::distance(oldOrder.begin(), old));
-                                                if (oldPos == newPos) continue;
-                                                D2D1_RECT_F oldRc{}, newRc{};
-                                                if (!s->renderer.TabItemRect(vmNow, ww, oldPos, &oldRc) ||
-                                                    !s->renderer.TabItemRect(vmAfter, ww, newPos, &newRc))
-                                                    continue;
-                                                const app::LayoutTab* tab = s->window_tabs.items[
-                                                    static_cast<size_t>(tabIndex)].get();
-                                                const auto current = s->tabOffsets.find(tab);
-                                                const float currentPx = current != s->tabOffsets.end()
-                                                    ? current->second * s->tabPitch : 0.0f;
-                                                const float start = (oldRc.left + currentPx - newRc.left)
-                                                    / s->tabPitch;
-                                                s->tabTracks[tab] = AppState::TabTrack{
-                                                    start, 150, std::chrono::steady_clock::now()};
-                                                s->tabOffsets[tab] = start;
-                                            }
-                                            if (chipIndex >= 0) {
-                                                D2D1_RECT_F newChip{};
-                                                if (s->renderer.TabGroupChipRect(
-                                                        vmAfter, ww, chipIndex, &newChip)) {
-                                                    const auto current = s->chipOffsets.find(dragGid);
-                                                    const float currentPx = current != s->chipOffsets.end()
-                                                        ? current->second : 0.0f;
-                                                    const float start = oldChip.left + currentPx
-                                                        - newChip.left;
-                                                    s->chipTracks[dragGid] = AppState::TabTrack{
-                                                        start, 150,
-                                                        std::chrono::steady_clock::now()};
-                                                    s->chipOffsets[dragGid] = start;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if (adjGid != 0 && adjGid != dragGid) {
-                                // Group neighbor: hop the WHOLE run (expanded
-                                // or collapsed) past the dragged tab, so the
-                                // tab can never land between group members.
-                                std::vector<int> groupOf(s->window_tabs.items.size());
-                                for (size_t i = 0; i < s->window_tabs.items.size(); ++i)
-                                    groupOf[i] = s->window_tabs.items[i]->tab_group;
-                                const app::GroupRun run =
-                                    app::FindGroupRun(s->tabOrder, groupOf, adj, adjGid);
-                                if (run.len > 0) {
-                                    ui::WindowViewModel vmNow = BuildVm(*s);
-                                    const float ww = static_cast<float>(s->compositor.Width());
-                                    float blockLeft = 0.0f, blockRight = 0.0f, blockOff = 0.0f;
-                                    bool haveBlock = false;
-                                    int chipGi = -1; // collapsed: vm.tab_groups index
-                                    D2D1_RECT_F rcFirst{}, rcLast{};
-                                    if (s->renderer.TabItemRect(vmNow, ww, run.pos, &rcFirst) &&
-                                        s->renderer.TabItemRect(vmNow, ww,
-                                            run.pos + run.len - 1, &rcLast)) {
-                                        blockLeft = rcFirst.left;
-                                        blockRight = rcLast.right;
-                                        const int fIdx = s->tabOrder[static_cast<size_t>(run.pos)];
-                                        if (fIdx >= 0 &&
-                                            fIdx < static_cast<int>(s->window_tabs.items.size())) {
-                                            const auto oit = s->tabOffsets.find(
-                                                s->window_tabs.items[static_cast<size_t>(fIdx)].get());
-                                            if (oit != s->tabOffsets.end())
-                                                blockOff = oit->second * s->tabPitch;
-                                        }
-                                        haveBlock = true;
-                                    } else {
-                                        // Collapsed group: the chip is the block.
-                                        for (int gi = 0;
-                                             gi < static_cast<int>(vmNow.tab_groups.size()); ++gi) {
-                                            if (vmNow.tab_groups[static_cast<size_t>(gi)].id
-                                                    != adjGid)
-                                                continue;
-                                            D2D1_RECT_F chipRc{};
-                                            if (s->renderer.TabGroupChipRect(
-                                                    vmNow, ww, gi, &chipRc)) {
-                                                chipGi = gi;
-                                                blockLeft = chipRc.left;
-                                                blockRight = chipRc.right;
-                                                const auto oit = s->chipOffsets.find(adjGid);
-                                                if (oit != s->chipOffsets.end())
-                                                    blockOff = oit->second;
-                                                haveBlock = true;
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    if (haveBlock &&
-                                        app::ChipBlockCrossed(s->tabDragFloatLeft, s->tabSlotW,
-                                            (blockLeft + blockRight) * 0.5f + blockOff, dx)) {
-                                        // The run slides one slot against the
-                                        // drag direction (MoveTabRun keeps the
-                                        // group contiguous by construction).
-                                        const int dir = dx < 0 ? 1 : -1;
-                                        const int newRunPos = app::MoveTabRun(
-                                            s->tabOrder, run.pos, run.len, dir);
-                                        ui::WindowViewModel vmAfter = BuildVm(*s);
-                                        if (chipGi >= 0) {
-                                            D2D1_RECT_F newRc{};
-                                            if (s->renderer.TabGroupChipRect(
-                                                    vmAfter, ww, chipGi, &newRc)) {
-                                                const float startPx = app::DisplacedRestDelta(
-                                                    blockLeft, blockOff, newRc.left);
-                                                if (std::abs(startPx) >= 1.0f) {
-                                                    s->chipTracks[adjGid] = AppState::TabTrack{
-                                                        startPx, 150,
-                                                        std::chrono::steady_clock::now() };
-                                                    s->chipOffsets[adjGid] = startPx;
-                                                }
-                                            }
-                                        } else if (s->tabPitch > 0.0f) {
-                                            // Every visible member slides one
-                                            // slot; track each from where it
-                                            // visibly sits now.
-                                            for (int p = newRunPos;
-                                                 p < newRunPos + run.len && p < n; ++p) {
-                                                const int tIdx = s->tabOrder[static_cast<size_t>(p)];
-                                                if (tIdx < 0 ||
-                                                    tIdx >= static_cast<int>(s->window_tabs.items.size()))
-                                                    continue;
-                                                const app::LayoutTab* member =
-                                                    s->window_tabs.items[static_cast<size_t>(tIdx)].get();
-                                                float oldRest = s->tabFlowLeft
-                                                    + static_cast<float>(p - dir) * s->tabPitch;
-                                                D2D1_RECT_F oldRc{}, newRc{};
-                                                if (s->renderer.TabItemRect(
-                                                        vmNow, ww, p - dir, &oldRc))
-                                                    oldRest = oldRc.left;
-                                                if (!s->renderer.TabItemRect(
-                                                        vmAfter, ww, p, &newRc))
-                                                    continue; // hidden: no visual to animate
-                                                float memberOff = 0.0f;
-                                                const auto oit = s->tabOffsets.find(member);
-                                                if (oit != s->tabOffsets.end())
-                                                    memberOff = oit->second * s->tabPitch;
-                                                const float startPx = app::DisplacedRestDelta(
-                                                    oldRest, memberOff, newRc.left);
-                                                const float start = startPx / s->tabPitch;
-                                                if (std::abs(start) >= 0.01f) {
-                                                    s->tabTracks[member] = AppState::TabTrack{
-                                                        start, 150,
-                                                        std::chrono::steady_clock::now() };
-                                                    s->tabOffsets[member] = start;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                const float adjOff = [&]() {
-                                    if (!adjTab) return 0.0f;
-                                    const auto oit = s->tabOffsets.find(adjTab);
-                                    return oit != s->tabOffsets.end() ? oit->second : 0.0f;
-                                }();
-                                // Chip offsets make slots non-uniform: ask the
-                                // renderer for this slot's rest rect instead of
-                                // extrapolating from the pitch.
-                                float adjRest = s->tabFlowLeft
-                                    + static_cast<float>(adj) * s->tabPitch;
-                                {
-                                    ui::WindowViewModel vmNow = BuildVm(*s);
-                                    D2D1_RECT_F adjRc{};
-                                    if (s->renderer.TabItemRect(vmNow,
-                                            static_cast<float>(s->compositor.Width()),
-                                            adj, &adjRc))
-                                        adjRest = adjRc.left;
-                                }
-                                const float adjCenter = adjRest + adjOff * s->tabPitch
-                                    + s->tabSlotW * 0.5f;
-                                if ((dx < 0 && s->tabDragFloatLeft < adjCenter) ||
-                                    (dx > 0 && s->tabDragFloatLeft + s->tabSlotW > adjCenter))
-                                    swapWith = adj;
-                            }
-                        }
-                        if (swapWith >= 0) {
-                            const int siblingIdx = s->tabOrder[swapWith];
-                            std::swap(s->tabOrder[cur], s->tabOrder[swapWith]);
-                            const app::LayoutTab* sibling =
-                                (siblingIdx >= 0 && siblingIdx < static_cast<int>(s->window_tabs.items.size()))
-                                    ? s->window_tabs.items[static_cast<size_t>(siblingIdx)].get() : nullptr;
-                            if (sibling) {
-                                const auto off = s->tabOffsets.find(sibling);
-                                const float curOff = off != s->tabOffsets.end() ? off->second : 0.0f;
-                                const float start = static_cast<float>(swapWith) + curOff
-                                    - static_cast<float>(cur);
-                                if (std::abs(start) >= 0.01f) {
-                                    s->tabTracks[sibling] = AppState::TabTrack{
-                                        start, 150, std::chrono::steady_clock::now() };
-                                    s->tabOffsets[sibling] = start;
-                                }
-                            }
-                        }
-                    }
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
+            } else if (UpdateTabDrag(*s, mx, my)) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
             }
         }
 
@@ -1943,10 +1391,7 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
         if (s->starDragPending || s->starDragActive) {
             if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
-                s->starDragPending = false;
-                s->starDragActive = false;
-                s->starDragPath.clear();
-                s->dropSidebar = -1;
+                ResetSidebarStarDrag(*s);
             } else {
                 if (!s->starDragActive &&
                     (std::abs(mx - s->starDragStartPt.x) >= GetSystemMetrics(SM_CXDRAG) ||
@@ -1999,13 +1444,7 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         // cursor deltas 1:1 and swaps with a sibling on center crossing.
         if (s->tagDragPending || s->tagDragActive) {
             if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
-                s->tagDragPending = false;
-                s->tagDragActive = false;
-                s->tagDragTag = -1;
-                s->tagDragPath.clear();
-                s->tagOrder.clear();
-                s->tagGapVisible = false;
-                s->tagGapFrom = s->tagGapTo = s->tagGapLineY = 0.0f;
+                ResetSidebarTagDrag(*s);
             } else {
                 if (!s->tagDragActive &&
                     std::abs(my - s->tagDragStartPt.y) >= 2 && // TabBar starts on a 2px delta
@@ -2208,6 +1647,25 @@ LRESULT HandleMouseLeave(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
 }
 
+static void RecoverListing(AppState& s, ui::HitTestResult::Region action) {
+    auto* tab = ActiveTab(s);
+    if (!tab || !tab->listing_failed || tab->loading) return;
+    if (action == ui::HitTestResult::PaneEmptyRetry) {
+        RefreshActiveTab(s, RefreshReason::Explicit);
+    } else if (action == ui::HitTestResult::PaneErrorGoUp) {
+        if (tab->listing_error_path == tab->current_path && tab->ListingErrorKind() == fs::PathError::Missing)
+            GoUp(s);
+    } else if (action == ui::HitTestResult::PaneErrorCopyDetails) {
+        const auto details = tab->ListingFailureDetails();
+        if (details.empty()) return;
+        if (ops::TryWriteClipboardText(details, s.hwnd))
+            s.notification_toast.Show(s.hwnd, l10n::Pick(L"已复制路径和错误详情", L"Path and error details copied"), {}, false);
+        else
+            s.notification_toast.ShowError(s.hwnd, l10n::Get(l10n::StringId::OpCopyFailed),
+                l10n::Pick(L"无法写入剪贴板，请重试。", L"Could not write to the clipboard. Try again."));
+    }
+}
+
 LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!s) return DefWindowProcW(hwnd, msg, wParam, lParam);
         if (s->marqueeButton == MK_RBUTTON) return 0;
@@ -2333,34 +1791,7 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
         } else if (hit.region == ui::HitTestResult::ColumnDivider) {
             if (s->renameIndex >= 0) HideRenameOverlay(*s, true);
             s->dragPending = false;
-            s->columnResizing = true;
-            if (auto* resizePane = PaneAtSlot(*s, hit.pane_index)) {
-                if (auto* tab = resizePane->ActiveTab(); tab && hit.pane_index >= 0 &&
-                    hit.pane_index < static_cast<int>(vm.pane_slots.size())) {
-                    const auto& slot = vm.pane_slots[static_cast<size_t>(hit.pane_index)];
-                    const auto columns = s->renderer.DetailsColumns(
-                        s->renderer.PaneBodyBounds(slot.pane, slot.rect), slot.pane);
-                    using K = ui::MainRenderer::ColumnKind;
-                    for (int i = 0; i < columns.count; ++i) {
-                        const K kind = columns.kinds[i];
-                        const int stored = kind == K::Date ? 0 : kind == K::Type ? 1 : kind == K::Size ? 2 : kind == K::Cloud ? 3 : -1;
-                        if (stored >= 0) {
-                            if (slot.pane.HasPathColumn()) tab->PathColumnDividers()[stored + 1] = columns.widths[i] / s->scale;
-                            else tab->details_column_dividers[stored] = columns.widths[i] / s->scale;
-                        } else if (slot.pane.HasPathColumn() && kind == K::Name && columns.Has(K::Path)) {
-                            tab->PathColumnDividers()[0] = columns.widths[i] / s->scale;
-                        }
-                    }
-                }
-            }
-            s->columnResizeIndex = hit.index;
-            s->columnResizePane = hit.pane_index;
-            s->columnResizeLastX = static_cast<float>(mx);
-            s->hoverRegion = static_cast<int>(ui::HitTestResult::ColumnDivider);
-            s->hoverControlIndex = hit.index;
-            s->hoverPaneIndex = hit.pane_index;
-            SetCapture(hwnd);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            BeginColumnResize(*s, vm, hit, static_cast<float>(mx));
             return 0;
         } else if (hit.region == ui::HitTestResult::Splitter) {
             s->dragPending = false;
@@ -2454,29 +1885,18 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (hit.index >= 0 && hit.index < static_cast<int>(vm.tab_groups.size()) &&
                 s->pane) {
                 const int gid = vm.tab_groups[static_cast<size_t>(hit.index)].id;
-                int first = -1;
-                for (int i = 0; i < static_cast<int>(s->window_tabs.items.size()); ++i)
-                    if (s->window_tabs.items[static_cast<size_t>(i)]->tab_group == gid) {
-                        first = i;
-                        break;
-                    }
-                if (first >= 0) {
-                    s->tabDragPending = true;
-                    s->tabDragging = false;
-                    s->tabDragFromChip = true;
-                    s->tabDragGroupId = gid;
-                    s->tabDragIndex = first;
-                    s->tabDragStartPt = POINT{ mx, my };
+                const auto& items = s->window_tabs.items;
+                const auto first = std::find_if(items.begin(), items.end(),
+                    [gid](const auto& tab) { return tab->tab_group == gid; });
+                if (first != items.end()) {
+                    s->tabDrag = {.pending = true, .from_chip = true, .group_id = gid,
+                        .index = static_cast<int>(first - items.begin()), .press = {mx, my}};
                     SetCapture(hwnd);
                 }
             }
         } else if (hit.region == ui::HitTestResult::Tab && hit.index >= 0) {
             SwitchTab(*s, hit.index);
-            s->tabDragPending = true;
-            s->tabDragging = false;
-            s->tabDragFromChip = false;
-            s->tabDragIndex = hit.index;
-            s->tabDragStartPt = POINT{ mx, my };
+            s->tabDrag = {.pending = true, .index = hit.index, .press = {mx, my}};
             SetCapture(hwnd);
         } else if (hit.region == ui::HitTestResult::TabClose && hit.index >= 0) {
             CloseLayoutTab(*s, static_cast<size_t>(hit.index));
@@ -2620,8 +2040,10 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
         } else if (hit.region == ui::HitTestResult::PaneEmptyNewFolder) {
             CreateNewItem(*s, true);
-        } else if (hit.region == ui::HitTestResult::PaneEmptyRetry) {
-            RefreshActiveTab(*s, RefreshReason::Explicit);
+        } else if (hit.region == ui::HitTestResult::PaneEmptyRetry ||
+                   hit.region == ui::HitTestResult::PaneErrorGoUp ||
+                   hit.region == ui::HitTestResult::PaneErrorCopyDetails) {
+            RecoverListing(*s, hit.region);
         } else if (hit.region == ui::HitTestResult::DetailsOpen) {
             OpenSelected(*s);
         } else if (hit.region == ui::HitTestResult::DetailsStar) {
@@ -2806,7 +2228,7 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
         } else if (hit.region == ui::HitTestResult::ColumnHeader) {
-            if (hit.index != -2) SortBy(*s, hit.column);
+            if (hit.column) SortBy(*s, *hit.column);
         } else if (hit.region == ui::HitTestResult::SidebarHeaderAction) {
             if (hit.sidebar_action == ui::SidebarAddAction::AddNetwork) {
                 ShowConnectServer(*s);
@@ -2970,33 +2392,7 @@ LRESULT HandleLButtonDblClk(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
         if (hit.region == ui::HitTestResult::ColumnDivider) {
-            // Double-click a column divider: both neighbours return to their
-            // content-fitted widths.
-            s->columnResizing = false;
-            s->columnResizeIndex = -1;
-            s->columnResizePane = -1;
-            if (GetCapture() == hwnd) ReleaseCapture();
-            app::Pane* fitPane = PaneAtSlot(*s, hit.pane_index);
-            app::Tab* fitTab = fitPane ? fitPane->ActiveTab() : nullptr;
-            if (fitTab && hit.pane_index >= 0 &&
-                hit.pane_index < static_cast<int>(vm.pane_slots.size())) {
-                if (fitTab->details_columns.configured &&
-                    !vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane.HasPathColumn()) {
-                    auto configured = vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane;
-                    s->renderer.AutoFitConfiguredColumn(configured,
-                        s->renderer.PaneBodyBounds(configured, vm.pane_slots[static_cast<size_t>(hit.pane_index)].rect), hit.index);
-                    fitTab->details_columns = std::move(configured.details_columns);
-                } else s->renderer.AutoFitColumnDivider(
-                    s->renderer.PaneBodyBounds(vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane,
-                        vm.pane_slots[static_cast<size_t>(hit.pane_index)].rect),
-                    fitTab->details_column_dividers,
-                    vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane.HasPathColumn(),
-                    fitTab->PathColumnDividers(), hit.index,
-                    vm.pane_slots[static_cast<size_t>(hit.pane_index)].pane.ShowStatusColumn());
-                RememberFolderColumns(*s, *fitTab);
-                if (s->renameIndex >= 0) LayoutRenameOverlay(*s);
-            }
-            InvalidateRect(hwnd, nullptr, FALSE);
+            AutoFitColumn(*s, vm, hit);
             return 0;
         }
         if (hit.region == ui::HitTestResult::HomeCard && !hit.path.empty()) {
@@ -3027,6 +2423,12 @@ LRESULT HandleLButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         (void)msg;
         (void)wParam;
         if (s) {
+            if (s->columnResize.drag.Active()) {
+                // The release can arrive before the last mouse move.
+                MoveColumnResize(*s, static_cast<float>(GET_X_LPARAM(lParam)));
+                EndColumnResize(*s);
+                return 0;
+            }
             if (s->marqueeButton == MK_RBUTTON) return 0;
             if (EndSettingsPointer(*s, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
             if (SysCtxPreviewDragEnd(*s, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)) ||
@@ -3080,10 +2482,7 @@ LRESULT HandleLButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 const std::wstring path = s->starDragPath;
                 if (was_active && s->dropSidebar >= 0)
                     s->places.ReorderStarredFolder(path, s->starDragTarget);
-                s->starDragPending = false;
-                s->starDragActive = false;
-                s->starDragPath.clear();
-                s->dropSidebar = -1;
+                ResetSidebarStarDrag(*s);
                 if (GetCapture() == hwnd) ReleaseCapture();
                 if (!was_active && !path.empty()) NavigateTo(*s, path);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -3135,13 +2534,7 @@ LRESULT HandleLButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                         }
                     }
                 }
-                s->tagDragPending = false;
-                s->tagDragActive = false;
-                s->tagDragTag = -1;
-                s->tagDragPath.clear();
-                s->tagOrder.clear();
-                s->tagGapVisible = false;
-                s->tagGapFrom = s->tagGapTo = s->tagGapLineY = 0.0f;
+                ResetSidebarTagDrag(*s);
                 if (GetCapture() == hwnd) ReleaseCapture();
                 if (!wasActive && !path.empty()) NavigateTo(*s, path); // plain click
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -3168,146 +2561,23 @@ LRESULT HandleLButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                         }
                     }
                 }
-                s->paneDragPending = false;
-                s->paneDragging = false;
-                s->paneDragLayoutIndex = s->paneDragPaneIndex = -1;
+                ResetPaneDrag(*s);
                 if (GetCapture() == hwnd) ReleaseCapture();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            if (s->tabDragPending || s->tabDragging) {
-                const bool wasActive = s->tabDragging;
-                if (wasActive && !s->tabDragFromChip && s->tabDragIndex >= 0) {
+            const auto& drag = s->tabDrag;
+            if (drag.pending || drag.active) {
+                if (drag.active) {
                     POINT screen{};
-                    if (GetCursorPos(&screen) && TryTransferLayoutTabAtScreenPoint(
-                            *s, static_cast<size_t>(s->tabDragIndex), screen)) {
-                        s->tabDragPending = false;
-                        s->tabDragging = false;
-                        s->tabDragIndex = -1;
-                        s->tabOrder.clear();
-                        if (GetCapture() == hwnd) ReleaseCapture();
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                        return 0;
-                    }
-                }
-                if (wasActive && s->pane && s->tabDragIndex >= 0 &&
-                    s->tabDragIndex < static_cast<int>(s->window_tabs.items.size())) {
-                    int cur = -1;
-                    for (int p = 0; p < static_cast<int>(s->tabOrder.size()); ++p)
-                        if (s->tabOrder[p] == s->tabDragIndex) { cur = p; break; }
-                    if (cur >= 0 && s->tabPitch > 0.0f) {
-                        // Collapsed chip drag: the drop target is the chip's
-                        // new rest rect, and the settle animation runs on the
-                        // px chip channel (hidden members can't carry it).
-                        const bool chipDrop = s->tabDragFromChip && s->tabDragBlockW > 0.0f;
-                        float targetLeft = s->tabFlowLeft + static_cast<float>(cur) * s->tabPitch;
-                        {
-                            ui::WindowViewModel vmDrop = BuildVm(*s);
-                            const float wwDrop = static_cast<float>(s->compositor.Width());
-                            if (chipDrop) {
-                                for (int gi = 0;
-                                     gi < static_cast<int>(vmDrop.tab_groups.size()); ++gi) {
-                                    if (vmDrop.tab_groups[static_cast<size_t>(gi)].id
-                                            != s->tabDragGroupId)
-                                        continue;
-                                    D2D1_RECT_F chipRc{};
-                                    if (s->renderer.TabGroupChipRect(vmDrop, wwDrop, gi, &chipRc))
-                                        targetLeft = chipRc.left;
-                                    break;
-                                }
-                            } else {
-                                D2D1_RECT_F curRc{};
-                                if (s->renderer.TabItemRect(vmDrop, wwDrop, cur, &curRc))
-                                    targetLeft = curRc.left;
-                            }
-                        }
-                        const float dist = std::abs(s->tabDragFloatLeft - targetLeft);
-                        // chipDrop: tabSlotW holds the chip width, so scale the
-                        // duration by the uniform tab pitch instead.
-                        const float durSlot = chipDrop ? s->tabPitch : s->tabSlotW;
-                        const int dur = static_cast<int>(
-                            dist * 250.0f / std::max(1.0f, durSlot));
-                        if (dur >= 50) {
-                            if (chipDrop) {
-                                const float start = s->tabDragFloatLeft - targetLeft; // px
-                                s->chipTracks[s->tabDragGroupId] = AppState::TabTrack{
-                                    start, dur, std::chrono::steady_clock::now() };
-                                s->chipOffsets[s->tabDragGroupId] = start;
-                            } else {
-                                const app::LayoutTab* key =
-                                    s->window_tabs.items[static_cast<size_t>(s->tabDragIndex)].get();
-                                const float start = (s->tabDragFloatLeft - targetLeft) / s->tabPitch;
-                                s->tabTracks[key] = AppState::TabTrack{
-                                    start, dur, std::chrono::steady_clock::now() };
-                                s->tabOffsets[key] = start;
-                            }
-                        }
-                    }
-                    if (s->tabOrder.size() == s->window_tabs.items.size() && !s->tabOrder.empty()) {
-                        bool changed = false;
-                        for (size_t i = 0; i < s->tabOrder.size(); ++i)
-                            if (s->tabOrder[i] != static_cast<int>(i)) { changed = true; break; }
-                        if (changed) {
-                            std::vector<std::unique_ptr<app::LayoutTab>> reordered;
-                            reordered.reserve(s->window_tabs.items.size());
-                            size_t newActive = s->window_tabs.active;
-                            for (int i = 0; i < static_cast<int>(s->tabOrder.size()); ++i) {
-                                if (s->tabOrder[static_cast<size_t>(i)] ==
-                                    static_cast<int>(s->window_tabs.active))
-                                    newActive = static_cast<size_t>(i);
-                            }
-                            for (int idx : s->tabOrder) {
-                                if (idx >= 0 && idx < static_cast<int>(s->window_tabs.items.size()))
-                                    reordered.push_back(
-                                        std::move(s->window_tabs.items[static_cast<size_t>(idx)]));
-                            }
-                            if (reordered.size() == s->window_tabs.items.size()) {
-                                s->window_tabs.items = std::move(reordered);
-                                s->window_tabs.active = newActive;
-                            }
-                        }
-                    }
-                    // A free tab dropped inside a same-group run (or against
-                    // its end) joins it. Group members remain grouped; crossing
-                    // a free tab moves that tab across the whole group above.
-                    if (!s->tabDragFromChip && cur >= 0 && cur < static_cast<int>(s->window_tabs.items.size())) {
-                        app::LayoutTab* moved = s->window_tabs.items[static_cast<size_t>(cur)].get();
-                        const int prevG = cur > 0
-                            ? s->window_tabs.items[static_cast<size_t>(cur - 1)]->tab_group : 0;
-                        const int nextG = cur + 1 < static_cast<int>(s->window_tabs.items.size())
-                            ? s->window_tabs.items[static_cast<size_t>(cur + 1)]->tab_group : 0;
-                        int joined = 0;
-                        if (prevG != 0 && prevG == nextG) joined = prevG;
-                        else if (moved->tab_group == 0) {
-                            if (nextG == 0) joined = prevG;      // run's trailing edge
-                            else if (prevG == 0) joined = nextG; // run's leading edge
-                        }
-                        if (joined != 0) moved->tab_group = joined;
-                        if (moved->tab_group != 0) app::NormalizeGroupRuns(s->window_tabs);
-                        // Groups with no members left disappear.
-                        auto& groups = s->window_tabs.tab_groups;
-                        for (auto git = groups.begin(); git != groups.end();) {
-                            bool used = false;
-                            for (const auto& t : s->window_tabs.items)
-                                if (t->tab_group == git->id) { used = true; break; }
-                            if (used) ++git; else git = groups.erase(git);
-                        }
-                    }
-                }
-                // Plain chip click (press without drag): toggle collapse.
-                if (s->tabDragFromChip && !wasActive && s->tabDragGroupId != 0) {
-                    s->tabs.ToggleGroupCollapse(s->window_tabs, s->tabDragGroupId);
+                    const bool transferred = !drag.from_chip && drag.index >= 0 && GetCursorPos(&screen) &&
+                        TryTransferLayoutTabAtScreenPoint(*s, static_cast<size_t>(drag.index), screen);
+                    if (!transferred) CommitTabDrag(*s);
+                } else if (drag.from_chip && drag.group_id != 0) {
+                    s->tabs.ToggleGroupCollapse(s->window_tabs, drag.group_id);
                     BindCurrentLayout(*s);
                 }
-                s->tabDragPending = false;
-                s->tabDragging = false;
-                s->tabDragIndex = -1;
-                s->tabDragRunPos = 0;
-                s->tabDragRunLen = 1;
-                s->tabDragFromChip = false;
-                s->tabDragGroupId = 0;
-                s->tabDragSlots = 1.0f;
-                s->tabOrder.clear();
+                s->tabDrag = {};
                 if (GetCapture() == hwnd) ReleaseCapture();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
@@ -3397,15 +2667,8 @@ LRESULT HandleLButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             s->scrollbarSidebar = false;
             s->splitterDragging = false;
             EndDetailsPanelResize(*s);
-            SaveResizedColumns(*s);
-            s->columnResizing = false;
-            s->columnResizeIndex = -1;
-            s->columnResizePane = -1;
             EndColumnStripResize(*s);
             s->splitterDragIndex = -1;
-            s->tabDragPending = false;
-            s->tabDragging = false;
-            s->tabDragIndex = -1;
             if (GetCapture() == hwnd) ReleaseCapture();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -3421,13 +2684,8 @@ LRESULT HandleCaptureChanged(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LP
             CancelSettingsPointer(*s);
             SysCtxPreviewDragCancel(*s);
             PulseMenuPreviewDragCancel(*s);
-            s->paneDragPending = false;
-            s->paneDragging = false;
-            s->paneDragLayoutIndex = s->paneDragPaneIndex = -1;
-            SaveResizedColumns(*s);
-            s->columnResizing = false;
-            s->columnResizeIndex = -1;
-            s->columnResizePane = -1;
+            ResetPaneDrag(*s);
+            EndColumnResize(*s);
             if (s->trayDrag.pending || s->trayDrag.active) {
                 // Capture lost mid-gesture: the card springs back home.
                 ReleaseTrayDrag(*s, false);
@@ -3436,10 +2694,7 @@ LRESULT HandleCaptureChanged(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LP
             if (s->renameClickCandidate && s->renameClickDue == 0)
                 CancelRenameClick(*s);
             if (s->starDragPending || s->starDragActive) {
-                s->starDragPending = false;
-                s->starDragActive = false;
-                s->starDragPath.clear();
-                s->dropSidebar = -1;
+                ResetSidebarStarDrag(*s);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             if (s->groupDragPending || s->groupDragActive) {
@@ -3454,31 +2709,11 @@ LRESULT HandleCaptureChanged(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LP
             }
             if (s->tagDragPending || s->tagDragActive) {
                 // Capture lost mid-gesture: cancel the reorder, keep places.tags.
-                s->tagDragPending = false;
-                s->tagDragActive = false;
-                s->tagDragTag = -1;
-                s->tagDragPath.clear();
-                s->tagOrder.clear();
-                s->tagGapVisible = false;
-                s->tagGapFrom = s->tagGapTo = s->tagGapLineY = 0.0f;
-                s->tagTracks.clear();
-                s->tagOffsets.clear();
+                CancelSidebarTagDrag(*s);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            if (s->tabDragPending || s->tabDragging) {
-                s->tabDragPending = false;
-                s->tabDragging = false;
-                s->tabDragIndex = -1;
-                s->tabDragRunPos = 0;
-                s->tabDragRunLen = 1;
-                s->tabDragFromChip = false;
-                s->tabDragGroupId = 0;
-                s->tabDragSlots = 1.0f;
-                s->tabOrder.clear();
-                s->tabTracks.clear();
-                s->tabOffsets.clear();
-                s->chipTracks.clear();
-                s->chipOffsets.clear();
+            if (s->tabDrag.pending || s->tabDrag.active) {
+                CancelTabDrag(*s);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             if (s->marqueeActive) InvalidateRect(hwnd, nullptr, FALSE);
@@ -3490,9 +2725,6 @@ LRESULT HandleCaptureChanged(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LP
             s->scrollbarSidebar = false;
             s->splitterDragging = false;
             s->splitterDragIndex = -1;
-            s->tabDragPending = false;
-            s->tabDragging = false;
-            s->tabDragIndex = -1;
         }
         return 0;
 }
@@ -3818,13 +3050,8 @@ LRESULT HandleMouseWheel(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (wheelTab) {
                 if (s->viewWheelTab != wheelTab) s->viewWheelAccum = 0;
                 s->viewWheelTab = wheelTab;
-                const int accumulated = s->viewWheelAccum + delta;
-                const int steps = accumulated / WHEEL_DELTA;
-                s->viewWheelAccum = accumulated % WHEEL_DELTA;
-                if (steps) {
-                    const int next = std::clamp(ui::ViewModeIndex(wheelTab->EffectiveViewMode()) - steps, 0, 7);
-                    SetViewMode(*s, ui::ViewModeFromIndex(next), true);
-                }
+                if (auto mode = ui::ViewModeForWheel(wheelTab->EffectiveViewMode(), delta, s->viewWheelAccum))
+                    SetViewMode(*s, *mode, true);
             }
             return 0;
         }
@@ -3834,8 +3061,8 @@ LRESULT HandleMouseWheel(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (s->keyboardScroll) CancelScrollAnimation(*s);
             ui::PaneViewModel pane;
             FillAppPaneViewModel(*s, pane, *s->pane);
-            const float maxX = s->renderer.MaxScrollXForPane(pane, FocusedPaneRect(*s));
             const auto bounds = FocusedPaneRect(*s);
+            const float maxX = s->renderer.MaxScrollXForPane(pane, bounds);
             StartHorizontalSmoothScroll(*s, (msg == WM_MOUSEHWHEEL ? 1.0f : -1.0f) *
                 (static_cast<float>(delta) / WHEEL_DELTA) * 220.0f * s->scale,
                 maxX, bounds.right - bounds.left, ui::AnimationTimeMs());
@@ -3886,14 +3113,15 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         if (!s) return DefWindowProcW(hwnd, msg, wParam, lParam);
         const auto previous_name_selection = std::exchange(s->nameSelectionCycle, {});
         if (HandleSettingsKey(*s, wParam, lParam)) return 0;
-        if (wParam == VK_ESCAPE && (SysCtxPreviewDragCancel(*s) || PulseMenuPreviewDragCancel(*s))) return 0;
-        if (wParam == VK_ESCAPE && CancelWindowTransferDrag(*s)) return 0;
-        if (wParam == VK_ESCAPE && CancelSidebarReorder(*s)) return 0;
-        if (wParam == VK_ESCAPE && s->marqueeButton == MK_RBUTTON) {
-            CancelMarquee(*s);
-            if (GetCapture() == hwnd) ReleaseCapture();
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
+        if (wParam == VK_ESCAPE) {
+            if (SysCtxPreviewDragCancel(*s) || PulseMenuPreviewDragCancel(*s) ||
+                CancelWindowTransferDrag(*s) || CancelSidebarReorder(*s)) return 0;
+            if (s->marqueeButton == MK_RBUTTON) {
+                CancelMarquee(*s);
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
         }
         s->blankClickTab = nullptr;
         CancelRenameClick(*s);
@@ -3907,6 +3135,17 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         const bool editing = focused && focused != hwnd && IsChild(hwnd, focused);
         if (!editing) {
             const int command = app::LookupCommandShortcut(static_cast<unsigned>(wParam), ctrl, shift, alt);
+            if (vm.pane.listing_failed && vm.pane.is_file_system && !vm.pane.loading &&
+                !vm.pane.date_groups && !vm.pane.EntryCount()) {
+                if (wParam == VK_RETURN && !alt && !ctrl && !shift) {
+                    if (!(lParam & (1LL << 30))) RecoverListing(*s, ui::ListingPrimaryAction(vm.pane));
+                    return 0;
+                }
+                if (command == app::CmdCopy) {
+                    RecoverListing(*s, ui::HitTestResult::PaneErrorCopyDetails);
+                    return 0;
+                }
+            }
             if (command != app::CmdNone) {
                 const auto dispatch = [command](AppState& state) {
                     if (app::IsCommandEnabled(command, BuildCommandContext(state)))
@@ -4000,48 +3239,16 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         } else if (!shift && (wParam == VK_LEFT || wParam == VK_RIGHT) &&
                    HandleColumnArrowKey(*s, wParam == VK_RIGHT)) {
             CancelScrollAnimation(*s);
-        } else if (wParam == VK_DOWN || wParam == VK_UP ||
-                   wParam == VK_LEFT || wParam == VK_RIGHT) {
+        } else if (wParam == VK_DOWN || wParam == VK_UP || wParam == VK_LEFT || wParam == VK_RIGHT ||
+                   wParam == VK_NEXT || wParam == VK_PRIOR) {
             const bool animate = wParam == VK_DOWN || wParam == VK_UP;
             if (!animate) CancelScrollAnimation(*s);
-            {
-                const int n = static_cast<int>(vm.pane.EntryCount());
-                if (n > 0) {
-                    int view = vm.pane.ViewIndex(tab->selected_index);
-                    if (view < 0) view = 0;
-                    const int dx = wParam == VK_LEFT ? -1 : (wParam == VK_RIGHT ? 1 : 0);
-                    const int dy = wParam == VK_UP ? -1 : (wParam == VK_DOWN ? 1 : 0);
-                    const int next = s->renderer.MoveViewIndex(vm.pane, FocusedPaneRect(*s),
-                                                                view, dx, dy);
-                    tab->MoveFocus(vm.pane.SourceIndex(next), shift);
-                    EnsureRowVisible(*s, *tab, tab->selected_index, animate);
-                }
-            }
-        } else if (wParam == VK_NEXT) {
-            CancelScrollAnimation(*s);
-            {
-                const int n = static_cast<int>(vm.pane.EntryCount());
-                const int page = s->renderer.PageDelta(vm.pane, FocusedPaneRect(*s));
-                if (n > 0) {
-                    int view = vm.pane.ViewIndex(tab->selected_index);
-                    if (view < 0) view = 0;
-                    const int next = std::min(n - 1, view + page);
-                    tab->MoveFocus(vm.pane.SourceIndex(next), shift);
-                    EnsureRowVisible(*s, *tab, tab->selected_index);
-                }
-            }
-        } else if (wParam == VK_PRIOR) {
-            CancelScrollAnimation(*s);
-            {
-                const int n = static_cast<int>(vm.pane.EntryCount());
-                const int page = s->renderer.PageDelta(vm.pane, FocusedPaneRect(*s));
-                if (n > 0) {
-                    int view = vm.pane.ViewIndex(tab->selected_index);
-                    if (view < 0) view = 0;
-                    const int next = std::max(0, view - page);
-                    tab->MoveFocus(vm.pane.SourceIndex(next), shift);
-                    EnsureRowVisible(*s, *tab, tab->selected_index);
-                }
+            if (vm.pane.EntryCount()) {
+                const int view = std::max(0, vm.pane.ViewIndex(tab->selected_index));
+                const auto layout = s->renderer.MakePaneLayout(vm.pane, FocusedPaneRect(*s));
+                const int next = layout.IndexForKey(view, wParam);
+                tab->MoveFocus(vm.pane.SourceIndex(next), shift);
+                EnsureRowVisible(*s, *tab, tab->selected_index, animate);
             }
         } else if (wParam == VK_HOME) {
             CancelScrollAnimation(*s);

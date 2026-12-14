@@ -15,7 +15,6 @@ bool IsWindowTransferDesktopSurface(HWND hwnd);
 // that window is not a Pulse transfer target.
 AppState* WindowTransferTargetAtPoint(AppState& source, POINT screen_point, bool& covered,
                                        bool ignore_source = false);
-bool CancelWindowTransferDrag(AppState& state);
 void BeginWindowCaptionTransfer(HWND hwnd);
 bool EndWindowCaptionTransfer(HWND hwnd);
 void CancelWindowCaptionTransfer(HWND hwnd);

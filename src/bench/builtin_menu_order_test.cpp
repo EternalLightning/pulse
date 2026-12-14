@@ -12,9 +12,9 @@
 #include <cstdio>
 #include <set>
 
-namespace pulse::storage {
-std::wstring ConfigurationRoot() { return {}; }
-} // namespace pulse::storage
+namespace pulse::app {
+std::wstring GetPulseDataDir() { return {}; }
+} // namespace pulse::app
 
 namespace {
 using namespace pulse;
@@ -186,7 +186,10 @@ int wmain(int argc, wchar_t** argv) {
           "presets roundtrip and the slim preset retains the local New flyout");
 
     const auto background = app::BuiltinMenuDefaultOrder(S::Background);
-    check(background[0] == B::View && background[1] == B::RecentChanges &&
+    check(background == app::BuiltinMenuOrder{B::NewMenu, B::Paste, B::Undo,
+          B::View, B::Sort, B::Group, B::Refresh, B::SelectCommands,
+          B::CopyPath, B::Terminal, B::RecentChanges,
+          B::QuickAccess, B::PinWorkspace, B::PinNetwork, B::FolderProperties} &&
           std::count(background.begin(), background.end(), B::NewMenu) == 1 &&
           std::find(background.begin(), background.end(), B::NewFolder) == background.end() &&
           std::find(background.begin(), background.end(), B::NewTextFile) == background.end(),

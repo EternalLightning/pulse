@@ -6,6 +6,7 @@
 // ui_renderer.h — Full-window Fluent renderer (title bar, toolbar, sidebar, pane, tray).
 #pragma once
 #include <optional>
+#include <span>
 #include "../model/content_result_rows.h"
 #include "ui_compositor.h"
 #include "window_material.h"
@@ -37,6 +38,7 @@
 #include "home_quick_access_settings_model.h"
 #include "link_creation_form.h"
 #include "../fs/fs_enum.h"
+#include "../fs/path_error.h"
 #include "../fs/fs_snapshot.h"
 #include "../fs/git_status.h"
 #include <algorithm>
@@ -225,10 +227,11 @@ struct PaneViewModel {
     mutable std::shared_ptr<RowPresentationCache> row_cache;
     const model::PlacesCatalog* tag_catalog = nullptr;
     model::DisplayAliasSnapshot display_aliases;
-    std::unordered_set<std::wstring> cut_names;
+    std::shared_ptr<const std::unordered_set<std::wstring>> cut_names;
     std::shared_ptr<const TagDots> tag_dots;
     bool loading = false;
     bool listing_failed = false;
+    fs::PathError listing_error = fs::PathError::None;
     bool search_retaining_results = false;
     bool embedded_picker = false, picker_animation_enabled = true;
     uint64_t picker_projection_revision = 0;
@@ -254,6 +257,9 @@ struct PaneViewModel {
     bool is_search = false;   // search results add a display-only 路径 column
     bool flat_view = false;
     bool HasPathColumn() const { return is_search || flat_view; }
+    bool UsesConfiguredColumns() const {
+        return !HasPathColumn() && details_columns.configured && model::ValidDetailsColumns(details_columns);
+    }
     bool is_query_search = false;
     bool is_content_search = false;
     std::wstring search_query;
@@ -546,8 +552,6 @@ struct SplitterView {
 
 struct SettingsRowView {
     std::wstring key;
-    std::wstring text;
-    int group = 0; // 0 software, 1 open-with, 2 share, 3 system, 4 print
     bool on = false;
 };
 
@@ -582,6 +586,7 @@ struct DuplicateGroupView {
     std::wstring title;
     std::vector<DuplicateFileView> files;
 };
+using DuplicateGroupList = std::vector<DuplicateGroupView>;
 
 struct DuplicateDriveView {
     std::wstring label;
@@ -692,7 +697,7 @@ struct WindowViewModel {
     bool settings_global_search_capturing = false;
     std::wstring settings_global_search_hotkey;
     std::wstring settings_global_search_error;
-    std::wstring settings_content_status, settings_content_summary;
+    std::wstring settings_content_summary;
     bool address_search_has_text = false;
     std::wstring address_search_text;
     std::wstring address_search_placeholder;
@@ -755,7 +760,6 @@ struct WindowViewModel {
     int settings_row_height = 34; // current row-height pref (DIPs) for density radios
     int settings_text_render = 0; // 0 auto, 1 sharp, 2 smooth
     int settings_language = 0;    // 0 system, 1 zh-CN, 2 en-US
-    bool settings_group_on[6] = { true, true, false, false, true, true };
     std::vector<SettingsRowView> settings_items;
     int settings_context_tab = 0;
     uint32_t settings_builtin_hidden = 0;
@@ -778,7 +782,6 @@ struct WindowViewModel {
     std::vector<std::wstring> settings_index_excluded_paths;
     std::vector<NetworkRootRowView> settings_network_roots;
     std::wstring settings_version;
-    std::wstring settings_build_id;
     std::vector<std::pair<std::wstring, std::wstring>> settings_about_rows; // label, value
     bool settings_diagnostics_exporting = false;
     bool settings_transfer_busy = false;
@@ -802,7 +805,24 @@ struct WindowViewModel {
     std::wstring dup_empty;
     bool dup_show_delete_all = false;
     std::wstring dup_delete_all;
-    std::vector<DuplicateGroupView> dup_groups;
+    std::shared_ptr<const DuplicateGroupList> dup_groups;
+    std::span<const DuplicateGroupView> DuplicateGroups() const {
+        if (!dup_groups) return {};
+        return *dup_groups;
+    }
+};
+
+inline constexpr UINT kTooltipDelayMs = 150;
+
+struct TooltipTarget {
+    std::wstring_view text;
+    D2D1_POINT_2F point{};
+    int region = 0;
+    int index = -1;
+    int sub_index = -1;
+    bool suppressed = false;
+
+    static TooltipTarget FromWindow(const WindowViewModel& vm);
 };
 
 struct HitTestResult {
@@ -898,6 +918,8 @@ struct HitTestResult {
         RecentClear,
         PaneEmptyNewFolder,
         PaneEmptyRetry,
+        PaneErrorGoUp,
+        PaneErrorCopyDetails,
         DetailsOpen,
         DetailsStar,
         DetailsMore,
@@ -976,7 +998,7 @@ struct HitTestResult {
     // so dragging can tell a pinned row from a section's own row.
     int sidebar_section = -1;
     int sidebar_item = -1;
-    SortColumn column = SortColumn::Name;
+    std::optional<SortColumn> column;
     std::wstring path;
     // Name of the hovered sidebar row or section. The collapsed rail shows icons
     // only, so its tooltips read this.
@@ -1209,10 +1231,29 @@ public:
         bool cloud_status = false) const;
     DetailsColumnLayout DetailsColumns(const D2D1_RECT_F& pane_bounds,
                                        const PaneViewModel& vm) const;
-    void ResizeConfiguredColumn(const D2D1_RECT_F& pane_bounds, PaneViewModel& vm,
-                                int divider_index, float cursor_x) const;
-    void AutoFitConfiguredColumn(PaneViewModel& vm, const D2D1_RECT_F& pane_bounds,
-                                 int divider_index) const;
+    void HitTestColumnHeader(const PaneViewModel& pane, const D2D1_RECT_F& bounds,
+                             float x, HitTestResult& hit) const;
+    struct ColumnWidths {
+        std::array<float, 4>& details;
+        std::array<float, 5>& paths;
+        model::DetailsColumnPrefs& configured;
+        void ApplyLayout(model::DetailsColumnPrefs layout);
+    };
+    // Keep the original geometry, never a reference to a tab or a transient view model.
+    struct ColumnResize {
+        enum class Mode { Details, Paths, Configured };
+        DetailsColumnLayout layout;
+        Mode mode = Mode::Details;
+        int divider = -1;
+        float last_x = 0.0f;
+        bool moved = false;
+        bool Active() const { return divider >= 0; }
+    };
+    ColumnResize BeginColumnResize(const D2D1_RECT_F& bounds, const PaneViewModel& pane,
+                                   int divider, float x) const;
+    void ResizeColumn(ColumnResize& drag, float x, ColumnWidths widths) const;
+    void AutoFitColumn(const D2D1_RECT_F& bounds, const PaneViewModel& pane,
+                       int divider, ColumnWidths widths) const;
     std::array<float, 4> ResizeDetailsColumnDivider(
         const D2D1_RECT_F& pane_bounds,
         const std::array<float, 4>& dividers,
@@ -1273,8 +1314,15 @@ public:
                                 float offset, D2D1_RECT_F& track, D2D1_RECT_F& thumb) const;
     void DrawEmbeddedFileView(const PaneViewModel& vm, const D2D1_RECT_F& bounds,
                               const Theme& theme, bool focused, float scrollbar_hover,
+                              int hover_divider, bool resizing,
                               SurfaceTransition& navigation, const std::wstring& navigation_key,
                               bool animate, const std::function<void()>& draw_feedback);
+    void DrawTooltip(const TooltipTarget& target, const D2D1_RECT_F& rect,
+                     const Theme& theme, uint64_t now, bool animate = true);
+    void ResetTooltip();
+    bool EmbeddedFileItemsMoving() const {
+        return view_mode_transitions_[0].Pending() || item_reflow_surfaces_[0].Pending();
+    }
     void InvalidateWallpaper() { material_.Invalidate(); }
 
     HitTestResult HitTest(const WindowViewModel& vm, const D2D1_RECT_F& rect,
@@ -1292,9 +1340,7 @@ public:
     float MaxScrollXForPane(const PaneViewModel& vm, const D2D1_RECT_F& pane_bounds) const;
     D2D1_RECT_F ItemRectInPane(const PaneViewModel& vm, const D2D1_RECT_F& pane_bounds,
                                int view_index) const;
-    int MoveViewIndex(const PaneViewModel& vm, const D2D1_RECT_F& pane_bounds,
-                      int current, int dx, int dy) const;
-    int PageDelta(const PaneViewModel& vm, const D2D1_RECT_F& pane_bounds) const;
+    ViewLayout MakePaneLayout(const PaneViewModel& vm, const D2D1_RECT_F& pane_bounds) const;
     std::pair<int, int> VisibleRangeInPane(const PaneViewModel& vm,
                                            const D2D1_RECT_F& pane_bounds) const;
     int ItemFromPointInPane(const PaneViewModel& vm, const D2D1_RECT_F& pane_bounds,
@@ -1310,13 +1356,37 @@ public:
     // section header drag).
     void SidebarGroupBands(const WindowViewModel& vm, float window_w, float window_h,
                            std::vector<SidebarGroupBand>& out) const;
+    // Reuse the current geometry for all neighbors in one drag decision.
+    struct TabStripMetrics {
+        float x0 = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        float pitch = 0.0f;
+        float end_x = 0.0f;
+        float pinned_w = 0.0f;
+        float scroll_max = 0.0f;
+        float scroll_offset = 0.0f;
+        D2D1_RECT_F viewport{}, scroll_left{}, scroll_right{}, new_button{};
+        struct Slot { float extra; bool hidden; };
+        std::vector<Slot> slots;
+        std::vector<TabCloseAnimation::Item> items; // tabs, chips, then plus button
+        struct Chip {
+            float left = 0.0f;
+            float width = 0.0f;
+            int group = -1; // index into WindowViewModel::tab_groups
+        };
+        std::vector<Chip> chips;  // one chip at the start of each same-group run
+
+        const TabCloseAnimation::Item* Tab(int index) const;
+        const TabCloseAnimation::Item* ChipById(int group_id) const;
+    };
+    TabStripMetrics ComputeTabStrip(const WindowViewModel& vm, float window_w) const;
     // Rest-slot rect of a title-bar tab (display index, no drag float).
     bool TabItemRect(const WindowViewModel& vm, float window_w, int index, D2D1_RECT_F* out) const;
     // Group chip rect (title-bar space); false when the group has no chip.
     bool TabGroupChipRect(const WindowViewModel& vm, float window_w, int group_index,
                           D2D1_RECT_F* out) const;
-    // Uniform tab pitch (excludes group-chip offsets); used by drag math.
-    float TabPitchPx(const WindowViewModel& vm, float window_w) const;
     bool ScrollTabStrip(const WindowViewModel& vm, float window_w, float steps);
     bool TickSurfaceScroll(uint64_t now);
     bool SurfaceScrollAnimating() const {
@@ -1347,26 +1417,6 @@ public:
 private:
     void ResetSurfaceTransitions();
     std::vector<int> toolbar_order_{186, 2, 3, 4, 6, 5, 7};
-    struct TabStripMetrics {
-        float x0 = 0.0f;
-        float y = 0.0f;
-        float w = 0.0f;
-        float h = 0.0f;
-        float pitch = 0.0f;
-        float end_x = 0.0f;
-        float pinned_w = 0.0f;
-        float scroll_max = 0.0f;
-        float scroll_offset = 0.0f;
-        D2D1_RECT_F viewport{}, scroll_left{}, scroll_right{}, new_button{};
-        std::vector<float> extra; // per tab: px shift from group chips before it
-        std::vector<TabCloseAnimation::Item> items; // tabs, chips, then plus button
-        struct Chip {
-            float left = 0.0f;
-            float width = 0.0f;
-            int group = -1; // index into WindowViewModel::tab_groups
-        };
-        std::vector<Chip> chips;  // one chip at the start of each same-group run
-    };
     struct TabStripScrollState {
         float offset = 0.0f;
         SmoothScroll animation;
@@ -1376,7 +1426,6 @@ private:
         int active = -1;
         size_t count = 0;
     };
-    TabStripMetrics ComputeTabStrip(const WindowViewModel& vm, float window_w) const;
     void DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme);
     void DrawToolbar(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme);
     void DrawNavigationBar(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme);
@@ -1392,9 +1441,9 @@ private:
     void DrawSinglePane(const WindowViewModel& vm, const PaneViewModel& pane,
                         const D2D1_RECT_F& bounds, int pane_index, bool focused, bool target,
                         const Theme& theme);
-    void DrawFileColumnHeader(const PaneViewModel& pane, const D2D1_RECT_F& bounds,
-                              const Theme& theme, std::wstring_view header_key,
-                              int pane_index, bool divider_active, bool resizing, int hover_divider);
+    DetailsColumnLayout DrawFileColumnHeader(const PaneViewModel& pane, const D2D1_RECT_F& bounds,
+                                             const Theme& theme, std::wstring_view header_key,
+                                             int pane_index, bool divider_active, bool resizing, int hover_divider);
     void DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewModel& pane,
                             const D2D1_RECT_F& bounds, int pane_index, const Theme& theme);
     void DrawColumnStrip(const WindowViewModel& vm, const PaneViewModel& pane,
@@ -1421,9 +1470,11 @@ private:
     void DrawSettingsHomeQuickAccess(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme);
 
     void DrawList(const PaneViewModel& vm, float x, float y, float w, float h, const Theme& theme,
-                  int hover_region = 0, int hover_control_index = -1, bool pane_focused = true);
+                  int hover_region = 0, int hover_control_index = -1, bool pane_focused = true,
+                  const DetailsColumnLayout* columns = nullptr);
     void DrawListItems(const PaneViewModel& vm, float x, float y, float w, float h, const Theme& theme,
-                       int hover_region, int hover_control_index, bool pane_focused, int hover_group = -1);
+                       const DetailsColumnLayout& columns, int hover_region, int hover_control_index,
+                       bool pane_focused, int hover_group = -1);
     void DrawScrollbar(const PaneViewModel& vm, float x, float y, float w, float h, const Theme& theme,
                        float hover = 0.0f);
     // Scatter deck of staged files inside the tray panel (draw + hit-test
@@ -1445,7 +1496,8 @@ private:
                       bool native_text = false);
     void DrawFolderIcon(float x, float y, float size, const Theme& theme);
     void DrawFileIcon(float x, float y, float size, const Theme& theme);
-    void DrawEntryIcon(const ListEntryView& entry, float x, float y, float size, const Theme& theme);
+    void DrawEntryIcon(const ListEntryView& entry, float x, float y, float size, const Theme& theme,
+                       bool shell_icon_pending);
     bool DrawEmptyStateSvg(const D2D1_RECT_F& bounds, float opacity = 1.0f);
     bool EnsureEmptyStateSvg();
     bool DrawNoSelectionSvg(const D2D1_RECT_F& bounds, float opacity = 1.0f);
@@ -1488,7 +1540,7 @@ private:
     mutable ColumnAutoWidths auto_widths_{};
     mutable float auto_widths_scale_ = -1.0f;
     mutable std::wstring auto_widths_language_;
-    mutable std::unordered_map<std::wstring, float> cell_text_widths_;
+    mutable std::array<std::unordered_map<std::wstring, float>, 2> cell_text_widths_;
     mutable float cell_text_widths_scale_ = 0.0f;
     std::unordered_map<std::wstring, ComPtr<IDWriteTextLayout>> name_layout_cache_;
     std::deque<std::wstring> name_layout_order_;
@@ -1592,7 +1644,7 @@ private:
     std::array<ViewModeTransition, 8> view_mode_transitions_;
     std::wstring ViewModeTransitionIdentity(const PaneViewModel& vm) const;
     uint64_t ViewModeFrameSignature(const PaneViewModel& vm, const Theme& theme, bool focused,
-                                    int hover_region, int hover_control_index) const;
+                                    int hover_region, int hover_control_index, bool navigating = false) const;
     void RetainViewModeFrame(const PaneViewModel& vm, const ViewModeTransition& transition);
     int ViewModeIconFromPoint(const PaneViewModel& vm, D2D1_RECT_F viewport, float x, float y) const;
     bool item_reflow_dark_ = false;
@@ -1615,17 +1667,30 @@ private:
     void DrawTerminalPanel(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme);
     bool surface_animating_ = false;
     BinaryTransition tooltip_transition_;
+    ComPtr<IDWriteTextLayout> tooltip_layout_;
+    D2D1_RECT_F tooltip_area_{}, tooltip_bounds_{};
     std::wstring tooltip_text_;
     float tooltip_x_ = 0.0f;
     float tooltip_y_ = 0.0f;
     int tooltip_hover_region_ = 0;
     int tooltip_control_index_ = -1;
     int tooltip_sub_index_ = -1;
-    void UpdateTooltipAnimation(const WindowViewModel& vm, uint64_t now, bool animate);
-    void DrawTooltip(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme);
+    void UpdateTooltipAnimation(const TooltipTarget& target, uint64_t now, bool animate);
     int painting_pane_ = 0;
     struct HoverTrack { BinaryTransition animation; uint64_t frame = 0; };
     std::unordered_map<std::wstring, HoverTrack> hover_tracks_;
+    struct ControlHoverTrack {
+        int pane;
+        D2D1_RECT_F bounds;
+        HoverTrack state;
+        bool Matches(int index, const D2D1_RECT_F& rect) const noexcept {
+            return pane == index && bounds.left == rect.left && bounds.top == rect.top &&
+                bounds.right == rect.right && bounds.bottom == rect.bottom;
+        }
+    };
+    std::vector<ControlHoverTrack> control_hover_tracks_;
+    void PruneHoverTracks();
+    float TickHover(HoverTrack& track, bool hovered, float enter_ms, float exit_ms);
     std::array<BinaryTransition, 13> settings_nav_tracks_{};
     float HoverOpacity(const std::wstring& key, bool hovered,
                        float enter_ms = BinaryTransition::kHoverEnterMs,

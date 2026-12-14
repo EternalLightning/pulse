@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../ui/item_reflow_geometry.h"
+#include "../ui/item_reflow_rows.h"
 #include <cstdio>
 
 namespace {
@@ -130,6 +131,56 @@ void DuplicateKeysAndDistantBlockers() {
     animation.Update(slots, 50, true);
     CheckFrame(slots, animation, geometry);
 }
+
+void RetainedRows() {
+    PaneViewModel vm;
+    vm.is_file_system = true;
+    vm.path = L"C:\\fixture";
+    auto snapshot = std::make_shared<std::vector<pulse::fs::DirEntry>>(100000);
+    for (size_t i = 0; i < snapshot->size(); ++i)
+        (*snapshot)[i].name = L"row-" + std::to_wstring(i);
+    (*snapshot)[99990].name = L"same.txt";
+    (*snapshot)[99990].full_path = L"C:\\first\\same.txt";
+    (*snapshot)[99995].name = L"same.txt";
+    (*snapshot)[99995].full_path = L"C:\\second\\same.txt";
+    vm.snapshot = snapshot;
+    std::vector<ItemReflowSlot> slots{
+        {L"C:\\first\\same.txt\nsame.txt", {0, 0, 400, 20}, 99990},
+        {L"C:\\second\\same.txt\nsame.txt", {0, 20, 400, 40}, 99995},
+        {L"C:\\fixture\\row-99999\nrow-99999", {0, 40, 400, 60}, 99999},
+        {L"C:\\fixture\\row-1\nrow-1", {0, 500, 400, 520}, 1}};
+    ItemReflowSurface surface;
+    surface.Begin(slots, L"fixture", {0, 0, 400, 400}, 0, true);
+    const auto check = [&](const std::vector<int>& expected, const char* label) {
+        if (FindRetainedReflowRows(vm, surface, {0, 0, 400, 400}) != expected) {
+            std::printf("[FAIL] %s\n", label);
+            ++failures;
+        }
+    };
+    check({99990, 99995, 99999}, "large snapshot resolves exact paths and joined filesystem paths");
+    vm.filter_text = L"same";
+    vm.filter_map = std::make_shared<const PaneViewModel::FilterMap>(
+        PaneViewModel::FilterMap{99990, 99995, 99999});
+    check({0, 1, 2}, "sparse filter resolves only its resident source rows");
+    vm.filter_map = std::make_shared<const PaneViewModel::FilterMap>(
+        PaneViewModel::FilterMap{99999, 99995, 99990});
+    auto inverse = std::make_shared<PaneViewModel::FilterMap>(snapshot->size(), -1);
+    (*inverse)[99990] = 2; (*inverse)[99995] = 1; (*inverse)[99999] = 0;
+    vm.source_to_view = inverse;
+    check({2, 1, 0}, "reordered filter preserves source-order retained rows");
+    vm.filter_map.reset();
+    vm.source_to_view.reset();
+    check({}, "pending filter has no retained source rows");
+    vm.filter_text.clear();
+    vm.snapshot.reset();
+    for (size_t i : {99990u, 99995u, 99999u}) {
+        ListEntryView entry;
+        entry.name = (*snapshot)[i].name;
+        entry.path = (*snapshot)[i].full_path;
+        vm.entries.push_back(std::move(entry));
+    }
+    check({0, 1, 2}, "entry-backed search rows use the same identity rules");
+}
 }
 
 int main() {
@@ -139,8 +190,9 @@ int main() {
         Timeline(count, 9, true);
     }
     DuplicateKeysAndDistantBlockers();
+    RetainedRows();
     std::printf("[%s] exact vacancy equivalence for list/grid/irregular layouts, replacement, "
-        "wrap, deletion, retarget and 512-slot capacity (%d mismatches)\n",
+        "wrap, deletion, retarget, 512-slot capacity and retained rows (%d mismatches)\n",
         failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

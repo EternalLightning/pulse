@@ -257,7 +257,7 @@ void QueueFolderSizeSort(AppState& s) {
 bool ApplyFolderSizeSort(AppState& s) {
     if (!s.folder_size_sort_pending || GetTickCount64() < s.folder_size_sort_due) return false;
     if (s.renameIndex >= 0 || s.dragPending || s.scrollbarDragging || s.splitterDragging ||
-        s.tabDragging || s.paneDragging || s.dropRow >= 0 || !s.dropDestDir.empty() ||
+        s.tabDrag.active || s.paneDragging || s.dropRow >= 0 || !s.dropDestDir.empty() ||
         (s.menu && s.menu->IsOpen()) ||
         (GetKeyState(VK_LBUTTON) & 0x8000) || (GetKeyState(VK_RBUTTON) & 0x8000)) return false;
     s.folder_size_sort_pending = false;

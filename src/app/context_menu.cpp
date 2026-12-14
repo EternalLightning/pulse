@@ -43,8 +43,6 @@ constexpr const wchar_t* kGlyphSearch = L"\xE721";
 constexpr const wchar_t* kGlyphTag = L"\xE8EC";
 constexpr const wchar_t* kGlyphRecycle = L"\xE75C";
 constexpr const wchar_t* kGlyphSelectAll = L"\xE8B3";
-constexpr const wchar_t* kGlyphInvert = L"\xE7A1";
-constexpr const wchar_t* kGlyphWildcard = L"\xE71C";
 
 ui::FluentMenuItem Item(int cmd, const wchar_t* text, const wchar_t* glyph,
                         const wchar_t* shortcut = nullptr, bool enabled = true) {
@@ -52,7 +50,11 @@ ui::FluentMenuItem Item(int cmd, const wchar_t* text, const wchar_t* glyph,
     it.command = cmd;
     it.text = text;
     it.glyph = glyph;
-    if (shortcut) it.shortcut = shortcut;
+    if (shortcut) {
+        const int binding = cmd == CmdCopyFullPath ? CmdCopyPath : cmd;
+        it.shortcut = FindCommandDescriptor(binding)
+            ? CommandShortcutText(EffectiveCommandShortcut(binding)) : shortcut;
+    }
     it.enabled = enabled;
     return it;
 }
@@ -135,17 +137,23 @@ void OrganizeItemMenu(std::vector<ui::FluentMenuItem>& items) {
         switch (item.command) {
         case CmdOpen: return 10;
         case CmdOpenInNewTab: return 11;
-        case CmdOpenPath: return 12;
+        case CmdOpenShortcutLocation: case CmdOpenPath: return 12;
         case CmdOpenTerminal: return 13;
         case CmdBatchRename: return 20;
         case CmdDisplayAlias: return 20;
-        case CmdNewFolderWithSelection: return 23;
-        case CmdUngroupFolder: return 24;
         case CmdCopyPath: return 21;
-        case CmdUndo: return 22;
+        case CmdCopyToTarget: return 22;
+        case CmdMoveToTarget: return 23;
+        case CmdNewFolderWithSelection: return 24;
+        case CmdUngroupFolder: return 25;
+        case CmdUndo: return 26;
         case CmdSelectTextCompare: return 30;
         case CmdCompareSelectedText: return 31;
         case CmdViewRecentChanges: return 32;
+        case CmdNone:
+            if (!item.children.empty() && item.children.front().command >= CmdArchiveAdd &&
+                item.children.front().command <= CmdArchiveCrc32) return 33;
+            return 50;
         case CmdPinQuickAccess: case CmdUnpinQuickAccess: return 40;
         case CmdPinWorkspace: return 41;
         case CmdPinNetwork: return 42;
@@ -166,9 +174,9 @@ void OrganizeItemMenu(std::vector<ui::FluentMenuItem>& items) {
 std::vector<ui::FluentMenuItem> BuildItemMenu(bool can_undo, const std::wstring& undo_label,
                                               bool folder) {
     std::vector<ui::FluentMenuItem> items;
-    items.push_back(Item(CmdOpen, l10n::Get(l10n::StringId::Open).c_str(), kGlyphOpen));
+    items.push_back(Item(CmdOpen, l10n::Get(l10n::StringId::Open).c_str(), kGlyphOpen, L"Enter"));
 
-    // 剪切/复制/删除/重命名 live on their shortcuts; collapse them into one
+    // 剪切/复制/重命名/删除 live on their shortcuts; collapse them into one
     // icon-button row (like the tag swatch strip) to make room for the
     // Explorer verbs merged below.
     ui::FluentMenuItem strip;
@@ -177,9 +185,14 @@ std::vector<ui::FluentMenuItem> BuildItemMenu(bool can_undo, const std::wstring&
     strip.quick_swatches = {
         { CmdCut,    {}, false, false, kGlyphCut },
         { CmdCopy,   {}, false, false, kGlyphCopy },
-        { CmdDelete, {}, false, false, kGlyphDelete },
         { CmdRename, {}, false, false, kGlyphRename },
+        { CmdDelete, {}, false, false, kGlyphDelete },
     };
+    for (auto& button : strip.quick_swatches) {
+        const auto action = BuildCommandMenuItem(button.command, {});
+        button.tooltip = action.text;
+        if (!action.shortcut.empty()) button.tooltip += L"  " + action.shortcut;
+    }
     strip.separator_after = true;
     items.push_back(std::move(strip));
 
@@ -189,7 +202,7 @@ std::vector<ui::FluentMenuItem> BuildItemMenu(bool can_undo, const std::wstring&
     items.push_back(Item(CmdOpenTerminal, l10n::Get(l10n::StringId::OpenTerminalHere).c_str(), kGlyphTerminal));
     items.push_back(Item(CmdProperties, l10n::Get(l10n::StringId::Properties).c_str(), kGlyphProperties, L"Alt+Enter"));
     items.back().separator_after = true;
-    items.push_back(Item(CmdPinWorkspace, l10n::Get(l10n::StringId::PinWorkspace).c_str(), L"\xE718"));
+    items.push_back(Item(CmdPinWorkspace, l10n::Get(l10n::StringId::PinWorkspace).c_str(), kGlyphFolder));
     items.push_back(Item(CmdPinNetwork, l10n::Get(l10n::StringId::PinNetwork).c_str(), kGlyphLink));
     items.back().separator_after = true;
     items.push_back(Item(CmdTags, l10n::Get(l10n::StringId::TagsEllipsis).c_str(), kGlyphTag));
@@ -266,7 +279,12 @@ void AppendRecentChangesCommand(std::vector<ui::FluentMenuItem>& items,
                                 const std::wstring& path, bool enabled) {
     if (!enabled || path.empty() || fs::IsVirtualPath(path)) return;
     auto item = Item(CmdViewRecentChanges, l10n::Get(l10n::StringId::ChangeView).c_str(), L"\xE81C");
-    items.insert(items.begin() + (items.empty() ? 0 : 1), std::move(item));
+    const auto pins = std::ranges::find(items, CmdPinWorkspace, &ui::FluentMenuItem::command);
+    if (pins != items.begin() && pins != items.end()) {
+        item.separator_after = (pins - 1)->separator_after;
+        (pins - 1)->separator_after = false;
+    }
+    items.insert(pins, std::move(item));
 }
 
 std::wstring TextCompareMenuPath(const Tab& tab) {
@@ -331,28 +349,29 @@ std::vector<ui::FluentMenuItem> BuildRecyclePlaceMenu(bool can_empty) {
 
 std::vector<ui::FluentMenuItem> BuildBackgroundMenu(bool can_paste, bool can_undo,
                                                     const std::wstring& undo_label,
-                                                    bool can_paste_shortcut) {
+                                                    bool can_paste_shortcut, bool can_paste_as_file) {
     std::vector<ui::FluentMenuItem> items;
     auto create = Item(CmdNewMenu, l10n::Get(l10n::StringId::New).c_str(), ui::command_icons::kNewItemGlyph);
     create.children = BuildNewMenu();
     create.live_update = true;
     items.push_back(std::move(create));
-    items.back().separator_after = true;
     items.push_back(Item(CmdPaste, l10n::Get(l10n::StringId::Paste).c_str(), kGlyphPaste, L"Ctrl+V", can_paste));
     if (can_paste_shortcut)
         items.push_back(Item(CmdPasteShortcut, l10n::Get(l10n::StringId::PasteShortcut).c_str(), kGlyphLink));
+    if (can_paste_as_file)
+        items.push_back(Item(CmdPasteAsFile, l10n::Get(l10n::StringId::PasteAsFileAction).c_str(), kGlyphNewFile));
+    items.push_back(UndoItem(can_undo, undo_label));
+    items.back().separator_after = true;
+    auto select = Item(CmdNone, l10n::Get(l10n::StringId::SelectionMenu).c_str(), kGlyphSelectAll);
+    for (int command : {CmdSelectAll, CmdInvertSelection, CmdSelectWildcard})
+        select.children.push_back(BuildCommandMenuItem(command, {.has_entries = true}));
+    items.push_back(std::move(select));
+    items.back().separator_after = true;
     items.push_back(CopyPathItem());
-    items.back().separator_after = true;
-    items.push_back(Item(CmdSelectAll, l10n::Get(l10n::StringId::SelectAll).c_str(), kGlyphSelectAll, L"Ctrl+A"));
-    items.push_back(Item(CmdInvertSelection, l10n::Get(l10n::StringId::InvertSelection).c_str(), kGlyphInvert, L"Ctrl+I"));
-    items.push_back(Item(CmdSelectWildcard, l10n::Get(l10n::StringId::SelectWildcard).c_str(), kGlyphWildcard, L"Ctrl+Shift+A"));
-    items.back().separator_after = true;
     items.push_back(Item(CmdOpenTerminal, l10n::Get(l10n::StringId::OpenTerminalHere).c_str(), kGlyphTerminal));
     items.back().separator_after = true;
-    items.push_back(Item(CmdPinWorkspace, l10n::Get(l10n::StringId::PinWorkspace).c_str(), L"\xE718"));
+    items.push_back(Item(CmdPinWorkspace, l10n::Get(l10n::StringId::PinWorkspace).c_str(), kGlyphFolder));
     items.push_back(Item(CmdPinNetwork, l10n::Get(l10n::StringId::PinNetwork).c_str(), kGlyphLink));
-    items.back().separator_after = true;
-    items.push_back(UndoItem(can_undo, undo_label));
     return items;
 }
 
@@ -413,8 +432,12 @@ void AppendBackgroundViewCommands(std::vector<ui::FluentMenuItem>& items,
     group.children = BuildGroupingMenu(options.group_mode, options.group_direction, options.can_sort,
         options.file_groups);
     auto refresh = Item(CmdRefresh, l10n::Get(l10n::StringId::Refresh).c_str(), L"\xE72C", L"F5");
-    refresh.separator_after = true;
-    items.insert(items.begin(), { std::move(view), std::move(sort), std::move(group), std::move(refresh) });
+    const auto selection = std::ranges::find_if(items, [](const auto& row) {
+        return !row.children.empty() && row.children.front().command == CmdSelectAll;
+    });
+    refresh.separator_after = selection == items.end();
+    items.insert(selection == items.end() ? items.begin() : selection,
+        { std::move(view), std::move(sort), std::move(group), std::move(refresh) });
     if (options.filesystem) {
         if (!items.empty()) items.back().separator_after = true;
         items.push_back(Item(CmdFolderProperties,
@@ -427,6 +450,7 @@ std::vector<ui::FluentMenuItem> BuildNewMenu() {
     items.push_back(Item(CmdNewFolder, l10n::Get(l10n::StringId::Folder).c_str(), kGlyphNewFolder, L"F7"));
     items.push_back(Item(CmdNewFile, l10n::Get(l10n::StringId::File).c_str(), kGlyphNewFile));
     items.push_back(Item(CmdNewTextFile, l10n::Get(l10n::StringId::TextDocument).c_str(), kGlyphNewFile));
+    for (auto& item : items) item.text += L"…";
     return items;
 }
 

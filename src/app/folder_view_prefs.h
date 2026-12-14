@@ -13,6 +13,8 @@
 #include <string>
 #include <array>
 
+namespace pulse::json { class Document; }
+
 namespace pulse::app {
 
 struct FolderSortPrefs {
@@ -45,7 +47,8 @@ public:
     bool SetColumnLayout(const std::wstring& path, const model::DetailsColumnPrefs& columns);
     void Clear() { views_.clear(); sorts_.clear(); groups_.clear(); columns_.clear(); column_layouts_.clear(); }
     void AppendJson(std::wstring& out) const;
-    void ReadJson(const std::wstring& json);
+    void ReadJson(const json::Document& doc);
+    void ReadJson(const std::wstring& input);
 
 private:
     struct PathLess {

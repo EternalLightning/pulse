@@ -121,7 +121,9 @@ void MainRenderer::DrawSettingsPulseMenu(const WindowViewModel& vm,const D2D1_RE
             if(high_contrast) stroke(hover_row,4*s,theme.stroke_input_bottom,1);
             else fill(hover_row,4*s,theme.fill_hover);
         }
-        const auto label=model::BuiltinMenuRowLabel(row);
+        const auto label = row.item == model::BuiltinMenuItem::Paste
+            ? l10n::Pick(L"粘贴、粘贴快捷方式、粘贴为文件", L"Paste, Paste shortcut, Paste as file")
+            : model::BuiltinMenuRowLabel(row);
         const bool shared=hit>=0 && vm.settings_context_tab!=2 && model::BuiltinMenuShared(row.item);
         const float label_right=r.right-(hit<0 ? 120 : 60)*s;
         const auto shown=FitEndEllipsis(label,label_right-r.left,[&](const std::wstring& value) {return CellTextWidth(value);});
@@ -220,7 +222,7 @@ void MainRenderer::DrawSettingsPulseMenu(const WindowViewModel& vm,const D2D1_RE
         }
         const auto r=D2D1::RectF(rect.left,y,rect.right,y+kPulsePreviewRow*s);
         if(row.fixed==model::BuiltinFixedRow::Strip) {
-            static constexpr const wchar_t* kStrip[]={L"\xE8C6",L"\xE8C8",L"\xE74D",L"\xE8AC"};
+            static constexpr const wchar_t* kStrip[]={L"\xE8C6",L"\xE8C8",L"\xE8AC",L"\xE74D"};
             float sx=r.left+28*s;
             for(const auto* g:kStrip) {
                 painter_.DrawGlyph(g, D2D1::RectF(sx, r.top+9*s, sx+16*s, r.top+25*s), foreground, false);
@@ -233,10 +235,10 @@ void MainRenderer::DrawSettingsPulseMenu(const WindowViewModel& vm,const D2D1_RE
         if (row.item == Properties || row.item == FolderProperties) glyph = command_icons::kPropertiesGlyph;
         else if (row.item == CopyPath) glyph = command_icons::kCopyPathGlyph;
         else if (row.item == NewMenu) glyph = command_icons::kNewItemGlyph;
-        else if (row.item == PinWorkspace) glyph = L"\xE718";
         if (glyph) painter_.DrawGlyph(glyph,
             D2D1::RectF(r.left+10*s, r.top+9*s, r.left+26*s, r.top+25*s), foreground, false);
-        const auto label=row.item==model::BuiltinMenuItem::Tags ? l10n::Get(I::TagsEllipsis) : model::BuiltinMenuRowLabel(row);
+        const auto label = row.item == Tags ? l10n::Get(I::TagsEllipsis) :
+            row.item == SelectCommands ? l10n::Get(I::SelectionMenu) : model::BuiltinMenuRowLabel(row);
         const float label_right=row.submenu ? r.right-28*s : row.shortcut ? r.right-20*s-CellTextWidth(row.shortcut,true) : r.right-8*s;
         const auto shown=FitEndEllipsis(label,label_right-r.left-36*s,[&](const std::wstring& value) {return CellTextWidth(value,true);});
         painter_.DrawText(shown,D2D1::RectF(r.left+36*s,r.top,label_right,r.bottom),compositor_->SmallFormat(),foreground);

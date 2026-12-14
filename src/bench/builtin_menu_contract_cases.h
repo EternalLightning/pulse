@@ -48,6 +48,8 @@ inline int RunBuiltinMenuContractChecks() {
     const auto contains = [](const auto& self, const std::vector<ui::FluentMenuItem>& rows, int command) -> bool {
         for (const auto& row : rows) {
             if (row.command == command || self(self, row.children, command)) return true;
+            for (const auto& choice : row.choices)
+                if (choice.command == command) return true;
             for (const auto& swatch : row.quick_swatches)
                 if (swatch.command == command) return true;
         }
@@ -76,6 +78,7 @@ inline int RunBuiltinMenuContractChecks() {
         if (surface == S::Background) {
             BackgroundViewOptions options;
             options.filesystem = true;
+            options.flat_view = false;
             AppendBackgroundViewCommands(raw, options);
         }
         AppendQuickAccessMenuCommand(raw, places, {L"C:\\fixture"});
@@ -98,6 +101,8 @@ inline int RunBuiltinMenuContractChecks() {
             const auto check_children = [&](const auto& self, const ui::FluentMenuItem& row) -> void {
                 if (row.command > 0) check(!contains(contains, hidden, row.command),
                     "hiding a group removes every real descendant command");
+                for (const auto& choice : row.choices)
+                    check(!contains(contains, hidden, choice.command), "hiding View also hides its layout and size choices");
                 for (const auto& swatch : row.quick_swatches)
                     check(!contains(contains, hidden, swatch.command),
                         "hiding a group also removes its quick-action buttons");
@@ -144,6 +149,26 @@ inline int RunBuiltinMenuContractChecks() {
         "Paste shortcut appears next to Paste only with an eligible filesystem copy");
     check(!contains(contains, FilterBuiltinMenuItems(clipboard_menu, BuiltinMenuBit(B::Paste)), CmdPasteShortcut),
         "hiding Paste also hides Paste shortcut");
+    auto content = BuildBackgroundMenu(false, true, L"Undo fixture", false, true);
+    AppendBackgroundViewCommands(content, {});
+    const auto visible = ApplyBuiltinMenuPrefs(content, prefs, S::Background);
+    check(visible.size() > 8 && visible[0].command == CmdNewMenu && visible[1].command == CmdPaste &&
+        !visible[1].enabled && visible[2].command == CmdPasteAsFile && visible[2].enabled &&
+        visible[2].text.ends_with(L"…") && !visible[2].separator_after &&
+        visible[3].command == CmdUndo && visible[3].separator_after &&
+        contains(contains, {visible[4]}, CmdViewBase) && contains(contains, {visible[5]}, CmdSortName) &&
+        contains(contains, {visible[6]}, CmdGroupAuto) && visible[7].command == CmdRefresh &&
+        visible[8].children.size() == 3 && visible[8].children.front().command == CmdSelectAll &&
+        visible[8].children[1].command == CmdInvertSelection && visible[8].children.back().command == CmdSelectWildcard,
+        "clipboard contents and selection helpers occupy stable groups without splitting view controls");
+    check(!contains(contains, clipboard_menu, CmdPasteAsFile) &&
+        !contains(contains, FilterBuiltinMenuItems(content, BuiltinMenuBit(B::Paste)), CmdPasteAsFile),
+        "Paste as file requires suitable clipboard content and respects the existing Paste switch");
+    const auto actions = BuildItemMenu(false, {}).front().quick_swatches;
+    check(actions.size() == 4 && actions[0].command == CmdCut && actions[1].command == CmdCopy &&
+        actions[2].command == CmdRename && actions[3].command == CmdDelete &&
+        std::ranges::all_of(actions, [](const auto& action) { return !action.tooltip.empty(); }),
+        "item buttons explain their actions and place Delete last");
     const auto expanded_groups = BuildGroupingMenu(ui::GroupMode::Type, ui::SortDirection::Asc, true, FileGroupsMenuState::Expanded);
     const auto collapsed_groups = BuildGroupingMenu(ui::GroupMode::Type, ui::SortDirection::Asc, true, FileGroupsMenuState::Collapsed);
     const auto mixed_groups = BuildGroupingMenu(ui::GroupMode::Type, ui::SortDirection::Asc, true, FileGroupsMenuState::Mixed);

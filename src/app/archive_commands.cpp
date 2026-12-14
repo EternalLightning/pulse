@@ -356,18 +356,21 @@ void AppendArchiveFileCommands(std::vector<ui::FluentMenuItem>& items, const app
     if (files_only && paths.size() == 1 && ops::IsArchivePath(paths.front())) {
         ui::FluentMenuItem archive;
         archive.text = Pick(L"压缩包", L"Archive");
+        archive.glyph = L"\xE7B8";
         archive.children = {ArchiveMenuItem(CmdArchiveOpen), ArchiveMenuItem(CmdArchiveExtract),
             ArchiveMenuItem(CmdArchiveExtractHere), ArchiveMenuItem(CmdArchiveExtractFolder), ArchiveMenuItem(CmdArchiveTest)};
         items.push_back(std::move(archive));
     }
     ui::FluentMenuItem compress;
     compress.text = Pick(L"压缩", L"Compress");
+    compress.glyph = L"\xF012";
     compress.children = {ArchiveMenuItem(CmdArchiveCreateZip), ArchiveMenuItem(CmdArchiveCreate7z),
         ArchiveMenuItem(CmdArchiveAdvanced)};
     items.push_back(std::move(compress));
     if (files_only) {
         ui::FluentMenuItem checksum;
         checksum.text = Pick(L"校验和", L"Checksums");
+        checksum.glyph = L"\xE928";
         checksum.children = {ArchiveMenuItem(CmdArchiveSha256), ArchiveMenuItem(CmdArchiveCrc32)};
         items.push_back(std::move(checksum));
     }

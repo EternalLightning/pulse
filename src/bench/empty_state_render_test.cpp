@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../ui/ui_renderer_internal.h"
+#include "../ui/listing_recovery.h"
 #include "../app/app_internal.h"
 #include "../common/windows_compat.h"
 #include "../common/resource_ids.h"
@@ -100,6 +101,168 @@ int CheckPickerIllustrations() {
     return failures ? 1 : 0;
 }
 
+void CheckListingActions(pulse::AppState& s, pulse::app::Tab& left, pulse::app::Tab& right,
+                         const std::function<void(bool, const char*)>& check,
+                         const std::filesystem::path& output) {
+    using namespace pulse;
+    const auto network = fs::NormalizePath(LR"(\\offline.invalid\team\projects\2026\quarterly-review\reports)");
+    const auto restricted = fs::NormalizePath(LR"(C:\Projects\2026\Design review\Confidential)");
+    auto fail = [&](app::Tab& tab, const std::wstring& path, DWORD code, bool cached = false) {
+        tab.NavigateTo(path);
+        tab.SetSnapshot(nullptr);
+        tab.loading = true;
+        app::WorkResult result{};
+        result.path = path;
+        result.generation = tab.pending_generation = tab.applied_generation + 1;
+        result.sort_column = tab.sort_column;
+        result.sort_direction = tab.sort_direction;
+        result.folder_sort = app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode);
+        if (cached) {
+            auto rows = std::make_shared<std::vector<fs::DirEntry>>(1);
+            rows->front().name = L"cached.txt";
+            result.snapshot = rows;
+            result.final = false;
+            ApplyWorkerResult(s, result);
+            result.final = true;
+            result.snapshot.reset();
+        }
+        result.error = true;
+        result.error_code = code;
+        ApplyWorkerResult(s, result);
+    };
+    auto probe = [&](fs::NetStatus status, DWORD error) {
+        fs::UncProbeResult result;
+        result.probe_id = s.probe_scheduler.Begin(network);
+        result.unc = network;
+        result.status = status;
+        result.error_code = error;
+        ApplyUncProbeResult(s, result);
+    };
+    left.NavigateTo(network);
+    left.loading = false;
+    left.SetSnapshot(nullptr);
+    probe(fs::NetStatus::Offline, ERROR_BAD_NETPATH);
+    check(left.ListingErrorKind() == fs::PathError::Offline && left.net_readonly,
+        "a failed network probe exposes offline recovery");
+    probe(fs::NetStatus::Online, ERROR_SUCCESS);
+    check(!left.listing_failed && !left.net_readonly && left.banner_message.empty(),
+        "a successful probe clears its own failure and stale action");
+    fail(left, network, ERROR_ACCESS_DENIED);
+    probe(fs::NetStatus::Online, ERROR_SUCCESS);
+    probe(fs::NetStatus::Offline, ERROR_TIMEOUT);
+    check(left.ListingErrorKind() == fs::PathError::AccessDenied && left.net_readonly &&
+        left.ListingFailureDetails().starts_with(LR"(\\offline.invalid\team\)") &&
+        left.ListingFailureDetails().find(L"0x80070005") != std::wstring::npos,
+        "late reachability results cannot erase the actual UNC denial, full path or error code");
+    fail(right, restricted, ERROR_TIMEOUT);
+    check(right.ListingErrorKind() == fs::PathError::Provider,
+        "a local timeout does not claim a network disconnect");
+    for (const bool dark : {false, true}) {
+        const float scale = dark ? 1.5f : 1.0f;
+        const float width = dark ? 800.0f : 1100.0f;
+        const float height = dark ? 480.0f : 720.0f;
+        s.scale = scale;
+        s.darkMode = dark;
+        l10n::SetLanguage(dark ? L"en-US" : L"zh-CN");
+        s.compositor.RecreateTextFormats(scale);
+        s.compositor.Resize(static_cast<int>(width * scale), static_cast<int>(height * scale));
+        s.renderer.SetScale(scale);
+        const auto rect = D2D1::RectF(0, 0, width * scale, height * scale);
+        for (const bool cached : {false, true}) {
+            left.filter_text.clear();
+            fail(left, network, ERROR_NETWORK_UNREACHABLE, cached);
+            fail(right, restricted, ERROR_ACCESS_DENIED);
+            right.filter_text = L"size:invalid";
+            const auto vm = BuildVm(s, false);
+            check(vm.pane_slots.size() == 2 && !s.renderer.MotionEnabled(),
+                "disabled-motion split-pane failure fixture exposes both panes");
+            if (vm.pane_slots.size() != 2) continue;
+            const auto& denied = vm.pane_slots[1].pane;
+            check(!denied.filter_error.empty() && denied.listing_error == fs::PathError::AccessDenied &&
+                ListingFailureTitle(denied) == (dark ? L"Access denied" : L"无权访问此文件夹") &&
+                right.ListingFailureDetails().starts_with(ClipboardPath(restricted) + L"\r\n") &&
+                right.ListingFailureDetails().find(L"0x80070005") != std::wstring::npos,
+                "localized permission failure keeps the original filter and prepares full copyable details");
+            auto* dc = s.compositor.Dc();
+            dc->BeginDraw();
+            dc->Clear(D2D1::ColorF(0, 0));
+            s.renderer.Render(vm, rect, MakeTheme(dark, HexColor(0x0078D4)));
+            const std::wstring name = std::wstring(cached ? L"cached-" : L"offline-") +
+                (dark ? L"en-dark-150.png" : L"zh-light-100.png");
+            check(SUCCEEDED(dc->EndDraw()) && s.compositor.SaveSnapshot((output / name).c_str()),
+                "save mixed network and permission recovery view");
+            for (int i = 0; i < 2; ++i) {
+                const auto& slot = vm.pane_slots[static_cast<size_t>(i)];
+                const auto rows = s.renderer.PaneListRect(slot.pane, slot.rect);
+                const auto center = MakeListingFailureLayout(rows, scale);
+                const auto banner = MakeListingBannerAction(slot.pane, rows,
+                    slot.rect.top + s.renderer.PaneHeaderHeight(), 36 * scale, scale);
+                auto hit = [&](D2D1_RECT_F button, HitTestResult::Region region) {
+                    const auto point = s.renderer.HitTest(vm, rect, (button.left + button.right) * 0.5f,
+                        (button.top + button.bottom) * 0.5f);
+                    return point.region == region && point.pane_index == i &&
+                        EmptyStateRenderTest::MeasureButtonWidth(s.renderer, ListingActionLabel(region)) <=
+                            button.right - button.left;
+                };
+                if (i == 0 && cached) {
+                    check(left.net_readonly && slot.pane.EntryCount() == 1 && !slot.pane.can_create &&
+                        banner.primary && hit(banner.bounds, HitTestResult::PaneEmptyRetry),
+                        "cached rows remain visible and read-only with retry in their own banner");
+                } else {
+                    check(center.show_action && center.action.bottom <= rows.bottom &&
+                        hit(center.action, i ? HitTestResult::PaneErrorCopyDetails : HitTestResult::PaneEmptyRetry),
+                        "primary copy or retry label fits its own visible hit target");
+                    check(!banner.primary && hit(banner.bounds, i ? HitTestResult::PaneEmptyRetry :
+                        HitTestResult::PaneErrorCopyDetails), "secondary recovery uses its pane's banner");
+                }
+            }
+            if (dark) {
+                auto& split = *s.window_tabs.Active()->root;
+                split.ratio = 0.12f;
+                const auto narrow = BuildVm(s, false);
+                split.ratio = 0.5f;
+                const auto& slot = narrow.pane_slots.front();
+                const auto rows = s.renderer.PaneListRect(slot.pane, slot.rect);
+                const auto banner = MakeListingBannerAction(slot.pane, rows,
+                    slot.rect.top + s.renderer.PaneHeaderHeight(), 36 * scale, scale);
+                const auto hit = s.renderer.HitTest(narrow, rect, (banner.bounds.left + banner.bounds.right) * 0.5f,
+                    (banner.bounds.top + banner.bounds.bottom) * 0.5f);
+                check(banner.icon_only && hit.pane_index == 0 &&
+                    hit.region == (cached ? HitTestResult::PaneEmptyRetry : HitTestResult::PaneErrorCopyDetails) &&
+                    hit.control_bounds.right - hit.control_bounds.left == 32 * scale,
+                    "narrow pane keeps a distinct 32 DIP recovery button");
+                fluent::InfoBarSpec bar;
+                bar.bounds = D2D1::RectF(rows.left + 8 * scale, banner.bounds.top,
+                    banner.bounds.right, banner.bounds.bottom);
+                bar.show_close = false;
+                bar.title = slot.pane.banner_title;
+                const auto measure = [&](std::wstring_view text) {
+                    return typography::MeasureLine(&s.compositor, s.compositor.TextFormat(), text);
+                };
+                FitListingBanner(bar, slot.pane, banner, scale, measure);
+                const auto text = bar.TextBounds(scale);
+                check(bar.title == (cached ? L"Read-only" : L"Offline") &&
+                    measure(bar.title) <= text.right - text.left && text.right <= banner.bounds.left,
+                    "the full narrow offline or read-only title fits before the recovery icon");
+                if (!cached) {
+                    const auto message = MakeListingFailureLayout(rows, scale).message;
+                    const auto measure_path = [&](std::wstring_view value) {
+                        return typography::MeasureLine(&s.compositor, s.compositor.SmallFormat(), value);
+                    };
+                    const auto path = ListingFailurePath(slot.pane.path, message.right - message.left, measure_path);
+                    check(path.ends_with(L"reports") && measure_path(path) <= message.right - message.left,
+                        "narrow UNC error text keeps the distinctive final folder");
+                }
+                dc->BeginDraw();
+                dc->Clear(D2D1::ColorF(0, 0));
+                s.renderer.Render(narrow, rect, MakeTheme(dark, HexColor(0x0078D4)));
+                check(SUCCEEDED(dc->EndDraw()) && s.compositor.SaveSnapshot((output / (L"narrow-" + name)).c_str()),
+                    "capture narrow recovery and long-path truncation");
+            }
+        }
+    }
+}
+
 void CheckFailedRefreshPresentation(const std::function<void(bool, const char*)>& check,
                                     const std::filesystem::path& output) {
     using namespace pulse;
@@ -172,9 +335,18 @@ void CheckFailedRefreshPresentation(const std::function<void(bool, const char*)>
         !tab.snapshot && tab.listing_failed && !tab.banner_title.empty(),
         "real directory worker publishes the missing-path error");
     const auto failed_vm = BuildVm(s, false);
-    const auto failed_list = s.renderer.PaneListRect(failed_vm.pane,
-        s.renderer.ContentRect(static_cast<float>(s.compositor.Width()), static_cast<float>(s.compositor.Height())));
-    const auto retry = MakePaneEmptyLayout(failed_list, 1, true).action;
+    const auto content = s.renderer.ContentRect(static_cast<float>(s.compositor.Width()),
+        static_cast<float>(s.compositor.Height()));
+    const auto failed_list = s.renderer.PaneListRect(failed_vm.pane, content);
+    const auto up = MakeListingFailureLayout(failed_list, 1).action;
+    const auto up_hit = s.renderer.HitTest(failed_vm,
+        D2D1::RectF(0, 0, static_cast<float>(s.compositor.Width()), static_cast<float>(s.compositor.Height())),
+        (up.left + up.right) * 0.5f, (up.top + up.bottom) * 0.5f);
+    check(failed_vm.pane.listing_error == fs::PathError::Missing && tab.listing_error_path == address &&
+        up_hit.region == HitTestResult::PaneErrorGoUp && up_hit.pane_index == 0,
+        "a real missing directory keeps its address and offers navigation to its parent");
+    const auto retry = MakeListingBannerAction(failed_vm.pane, failed_list,
+        content.top + s.renderer.PaneHeaderHeight(), 36, 1).bounds;
     const auto hit = s.renderer.HitTest(failed_vm,
         D2D1::RectF(0, 0, static_cast<float>(s.compositor.Width()), static_cast<float>(s.compositor.Height())),
         (retry.left + retry.right) * 0.5f, (retry.top + retry.bottom) * 0.5f);
@@ -185,8 +357,8 @@ void CheckFailedRefreshPresentation(const std::function<void(bool, const char*)>
     std::vector<unsigned char> baseline, pending;
     check(draw(baseline, L"missing-settled.png"), "capture the settled error-page illustration");
     for (int retry_index = 0; retry_index < 3; ++retry_index) {
-        s.last_unc_poll = 0;
-        DrainDirNotifies(s);
+        s.last_unc_poll = GetTickCount64() - 1001;
+        PollUnwatchedDirectories(s, GetTickCount64());
         check(tab.pending_generation != 0 && !tab.loading && !tab.banner_title.empty(),
             "unwatched-directory polling retries while preserving the completed error presentation");
         check(draw(pending, retry_index == 0 ? L"missing-retrying.png" : nullptr) && pending == baseline,
@@ -216,11 +388,12 @@ void CheckFailedRefreshPresentation(const std::function<void(bool, const char*)>
         CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     check(file != INVALID_HANDLE_VALUE, "create a real entry for recovery verification");
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-    s.last_unc_poll = 0;
-    DrainDirNotifies(s);
+    s.last_unc_poll = GetTickCount64() - 1001;
+    PollUnwatchedDirectories(s, GetTickCount64());
     check(tab.pending_generation != 0 && apply_result(tab.pending_generation) && !tab.loading &&
         tab.snapshot && tab.EntryCount() == 1 && tab.EntryAt(0).name == L"recovered.txt" &&
-        !tab.listing_failed && tab.banner_title.empty() && BuildVm(s, false).pane.can_create,
+        !tab.listing_failed && tab.listing_error_code == ERROR_SUCCESS && tab.listing_error_path.empty() &&
+        tab.banner_title.empty() && BuildVm(s, false).pane.can_create,
         "automatic polling recovers a newly available directory and clears the stale error");
     auto& layout = *s.window_tabs.Active();
     auto right = std::make_unique<app::Pane>();
@@ -258,10 +431,51 @@ void CheckFailedRefreshPresentation(const std::function<void(bool, const char*)>
             cleared.pane.EntryCount() == 1 && tab.filter_text == L"untouched-left",
             "clear-filter click focuses its pane, restores entries and leaves the other filter intact");
     }
+    const auto child = fs::NormalizePath((missing / L"absent-child").wstring());
+    auto& target = right_pane->view;
+    for (bool keyboard : {false, true}) {
+        FocusPane(s, right_pane);
+        NavigateTo(s, child);
+        const auto failed_generation = target.pending_generation;
+        check(failed_generation && apply_result(failed_generation) && target.ListingErrorKind() == fs::PathError::Missing,
+            "right pane actually fails to enumerate the missing child");
+        if (keyboard) {
+            HandleKeyDown(&s, s.hwnd, WM_KEYDOWN, VK_RETURN, 0);
+        } else {
+            FocusPane(s, left_pane);
+            const auto vm = BuildVm(s, false);
+            if (vm.pane_slots.size() != 2) break;
+            const auto& slot = vm.pane_slots[1];
+            const auto action = MakeListingFailureLayout(s.renderer.PaneListRect(slot.pane, slot.rect), 1).action;
+            HandleLButtonDown(&s, s.hwnd, WM_LBUTTONDOWN, 0,
+                MAKELPARAM(static_cast<int>((action.left + action.right) * 0.5f),
+                           static_cast<int>((action.top + action.bottom) * 0.5f)));
+        }
+        check(s.pane == right_pane && target.current_path == address && target.CanGoBack() &&
+            target.back_stack.top().path == child && tab.filter_text == L"untouched-left",
+            keyboard ? "Enter runs the same parent recovery and keeps the failed address in history" :
+                       "parent click activates only the failed pane and keeps its address in history");
+        const auto parent_generation = target.pending_generation;
+        app::WorkResult late{};
+        late.path = child;
+        late.generation = failed_generation;
+        late.error = true;
+        late.error_code = ERROR_ACCESS_DENIED;
+        ApplyWorkerResult(s, late);
+        check(parent_generation && target.pending_generation == parent_generation && !target.listing_failed &&
+            apply_result(parent_generation) && target.EntryCount() == 1 && !target.listing_failed,
+            "late child failure cannot replace the new parent or its pending request");
+        late.path = address;
+        late.generation = parent_generation;
+        ApplyWorkerResult(s, late);
+        check(!target.listing_failed && target.EntryCount() == 1,
+            "duplicate error cannot replace a completed success for the same generation");
+    }
     s.worker.Stop();
     s.watches.Stop();
     check(DeleteFileW(recovered_file.c_str()) && RemoveDirectoryW(missing.c_str()),
         "isolated recovery files are removed");
+    CheckListingActions(s, tab, target, check, output);
     s.renderer.SetCompositor(nullptr);
     s.compositor.Shutdown();
     DestroyWindow(s.hwnd);
@@ -273,6 +487,7 @@ int main(int argc, char* argv[]) {
     using namespace pulse::ui;
     const bool filter_only = argc > 1 && std::string_view(argv[1]) == "--filter-only";
     const bool recycle_only = argc > 1 && std::string_view(argv[1]) == "--recycle-only";
+    const bool listing_only = argc > 1 && std::string_view(argv[1]) == "--listing-recovery";
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     OleInitialize(nullptr);
     pulse::compat::EnableDpiAwareness();
@@ -291,6 +506,13 @@ int main(int argc, char* argv[]) {
         failures += !ok;
         std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", label);
     };
+    if (listing_only) {
+        CheckFailedRefreshPresentation(check, output);
+        SetEnvironmentVariableW(L"PULSE_TEST_HIDDEN_SHOT", nullptr);
+        OleUninitialize();
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC",
         L"Empty state frame fixture", WS_POPUP, -30000, -30000, 1000, 720,
         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);

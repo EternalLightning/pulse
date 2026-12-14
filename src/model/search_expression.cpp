@@ -475,9 +475,11 @@ std::wstring Fold(std::wstring_view s) {
     return o;
 }
 
-bool ContainsFolded(const wchar_t* s, uint32_t n, const std::wstring& needle) {
-    if (needle.empty()) return true;
-    if (needle.size() > n) return false;
+namespace {
+
+template<class Accept>
+bool ScanFolded(const wchar_t* s, uint32_t n, const std::wstring& needle, Accept accept) {
+    if (needle.empty() || needle.size() > n) return false;
     const wchar_t* lut = Lut();
     const wchar_t first = needle[0];
     const uint32_t last = n - static_cast<uint32_t>(needle.size());
@@ -487,9 +489,31 @@ bool ContainsFolded(const wchar_t* s, uint32_t n, const std::wstring& needle) {
         for (size_t j = 1; j < needle.size(); ++j) {
             if (lut[static_cast<uint16_t>(s[i + j])] != needle[j]) { ok = false; break; }
         }
-        if (ok) return true;
+        if (ok && accept(i)) return true;
     }
     return false;
+}
+
+bool AtWordStart(const wchar_t* s, uint32_t i) {
+    return i == 0 || (s[i - 1] <= 127 && !std::iswalnum(s[i - 1]));
+}
+
+int LiteralRank(const wchar_t* s, uint32_t n, const std::wstring& needle) {
+    int score = 0;
+    ScanFolded(s, n, needle, [&](uint32_t i) {
+        if (i == 0) score = n == needle.size() ? 600 : 500;
+        else if (AtWordStart(s, i)) score = 400;
+        else score = 300;
+        // A later word boundary can still outrank an embedded substring.
+        return score != 300;
+    });
+    return score;
+}
+
+} // namespace
+
+bool ContainsFolded(const wchar_t* s, uint32_t n, const std::wstring& needle) {
+    return needle.empty() || ScanFolded(s, n, needle, [](uint32_t) { return true; });
 }
 
 bool EqualsFolded(const wchar_t* s, uint32_t n, const std::wstring& needle) {
@@ -529,22 +553,7 @@ bool WildcardFolded(const wchar_t* s, uint32_t n, const std::wstring& pat) {
 }
 
 bool WordStartFolded(const wchar_t* s, uint32_t n, const std::wstring& needle) {
-    if (needle.empty() || needle.size() > n) return false;
-    const wchar_t* lut = Lut();
-    auto is_break = [](wchar_t c) {
-        return !(std::iswalnum(c) || c > 127);
-    };
-    const uint32_t last = n - static_cast<uint32_t>(needle.size());
-    for (uint32_t i = 0; i <= last; ++i) {
-        if (i > 0 && !is_break(s[i - 1])) continue;
-        if (lut[static_cast<uint16_t>(s[i])] != needle[0]) continue;
-        bool ok = true;
-        for (size_t j = 1; j < needle.size(); ++j) {
-            if (lut[static_cast<uint16_t>(s[i + j])] != needle[j]) { ok = false; break; }
-        }
-        if (ok) return true;
-    }
-    return false;
+    return ScanFolded(s, n, needle, [s](uint32_t i) { return AtWordStart(s, i); });
 }
 
 bool MatchName(const wchar_t* s, uint32_t n, const Term& t) {
@@ -697,14 +706,8 @@ int RankName(const wchar_t* s, uint32_t n, bool is_dir, const CompiledQuery& q) 
             int sc = 0;
             if (t.name_how == NameHow::Wildcard) {
                 if (WildcardFolded(s, n, t.name)) sc = 150;
-            } else if (EqualsFolded(s, n, t.name)) {
-                sc = 600;
-            } else if (StartsWithFolded(s, n, t.name)) {
-                sc = 500;
-            } else if (WordStartFolded(s, n, t.name)) {
-                sc = 400;
-            } else if (ContainsFolded(s, n, t.name)) {
-                sc = 300;
+            } else {
+                sc = LiteralRank(s, n, t.name);
             }
             if (!sc && t.pinyin) {
                 const auto match = FindPinyinMatch({s, n}, t.name);
@@ -720,10 +723,10 @@ int RankName(const wchar_t* s, uint32_t n, bool is_dir, const CompiledQuery& q) 
 }
 
 bool QueryCanNarrow(std::wstring_view prev, std::wstring_view next) {
-    if (prev.empty() || next.size() < prev.size()) return false;
-    if (next.substr(0, prev.size()) != prev) return false;
-    const auto previous = ParseQuery(prev);
-    const auto following = ParseQuery(next);
+    return !prev.empty() && next.starts_with(prev) && QueryCanNarrow(ParseQuery(prev), ParseQuery(next));
+}
+
+bool QueryCanNarrow(const CompiledQuery& previous, const CompiledQuery& following) {
     // Only positive substring extension is known to preserve the old match set.
     // Appending to bounds, alternatives, exclusions or exact names can add hits.
     auto simple = [](const CompiledQuery& query) {

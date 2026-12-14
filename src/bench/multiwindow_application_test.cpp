@@ -1144,16 +1144,16 @@ int main(int argc, char** argv) {
     std::copy(std::begin(saved_keyboard), std::end(saved_keyboard), std::begin(drag_keyboard));
     drag_keyboard[VK_LBUTTON] |= 0x80;
     const bool keyboard_set = keyboard_saved && SetKeyboardState(drag_keyboard);
-    state.tabDragPending = true;
-    state.tabDragIndex = 0;
-    state.tabDragStartPt = POINT{100, 20};
+    state.tabDrag.pending = true;
+    state.tabDrag.index = 0;
+    state.tabDrag.press = POINT{100, 20};
     if (keyboard_set) HandleMouseMove(&state, primary, WM_MOUSEMOVE, MK_LBUTTON,
         MAKELPARAM(100, 20 + GetSystemMetrics(SM_CYDRAG) + 2));
-    Check(keyboard_set && state.tabDragging && state.tabOrder.size() == 1,
+    Check(keyboard_set && state.tabDrag.active && state.tabDrag.order.size() == 1,
         "a single tab starts a vertical drag without moving the physical mouse");
     if (keyboard_saved) SetKeyboardState(saved_keyboard);
     HandleCaptureChanged(&state, primary, WM_CAPTURECHANGED, 0, 0);
-    Check(!state.tabDragging && !state.tabDragPending,
+    Check(!state.tabDrag.active && !state.tabDrag.pending,
         "losing capture clears the single-tab drag state");
 
     state.appPrefs.external_open_mode = app::ExternalOpenMode::Tab;

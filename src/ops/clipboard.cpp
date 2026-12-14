@@ -104,7 +104,7 @@ bool WriteClipboard(const std::vector<std::wstring>& paths, bool cut, HWND owner
     return true;
 }
 
-bool WriteClipboardText(const std::wstring& text, HWND owner) {
+static bool WriteClipboardTextImpl(const std::wstring& text, HWND owner, bool retry) {
     if (text.empty()) return false;
     size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -116,7 +116,8 @@ bool WriteClipboardText(const std::wstring& text, HWND owner) {
     }
     std::memcpy(memory, text.c_str(), bytes);
     GlobalUnlock(h);
-    if (!OpenClipboardWithRetry(owner ? owner : ClipboardOwner())) {
+    if (!owner) owner = ClipboardOwner();
+    if (!(retry ? OpenClipboardWithRetry(owner) : OpenClipboard(owner))) {
         GlobalFree(h);
         return false;
     }
@@ -128,6 +129,14 @@ bool WriteClipboardText(const std::wstring& text, HWND owner) {
     // Ownership of h transferred to the clipboard.
     CloseClipboard();
     return true;
+}
+
+bool WriteClipboardText(const std::wstring& text, HWND owner) {
+    return WriteClipboardTextImpl(text, owner, true);
+}
+
+bool TryWriteClipboardText(const std::wstring& text, HWND owner) {
+    return WriteClipboardTextImpl(text, owner, false);
 }
 
 namespace {

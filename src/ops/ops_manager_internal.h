@@ -14,8 +14,7 @@ inline bool IsMutationOperation(OpType type) {
 }
 
 inline bool RequiresProducedIdentity(OpType type) {
-    return IsMutationOperation(type) || type == OpType::Copy ||
-        type == OpType::CreateFolder || type == OpType::CreateTextFile;
+    return IsMutationOperation(type) || type == OpType::Copy || IsCreateOperation(type);
 }
 
 inline bool HasProducedIdentities(size_t count, const std::vector<FileIdentity>& identities) {

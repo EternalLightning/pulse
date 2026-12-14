@@ -108,10 +108,10 @@ int RunNetworkAccessApplicationChecks() {
 
     reset();
     tab.pending_generation = 30;
-    network->foreground_listings[tab.network_identity] = 30;
+    MarkNetworkForegroundListing(s, tab, true);
     s.explicit_entry_refreshes[&tab] = {tab.current_path, 30};
     RefreshPath(s, tab.current_path, RefreshReason::Background);
-    check(tab.pending_generation == 30 && network->foreground_listings[tab.network_identity] == 30 &&
+    check(tab.pending_generation == 30 && TakeNetworkForegroundListing(s, tab, 30, true) &&
         s.explicit_entry_refreshes[&tab].generation == 30,
         "background polling cannot replace or consume the original F5 foreground authorization");
     s.explicit_entry_refreshes.clear();

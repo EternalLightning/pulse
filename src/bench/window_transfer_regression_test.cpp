@@ -172,17 +172,17 @@ int RunWindowTransferRegressionChecks() {
     destination.networkIndex.CancelSession(paged_search.search_session_id);
     destination.pendingIndexSearches.clear();
 
-    source.tabDragging = source.tabDragPending = true;
-    source.tabDragIndex = 0;
-    source.tabOrder = {0};
+    source.tabDrag.active = source.tabDrag.pending = true;
+    source.tabDrag.index = 0;
+    source.tabDrag.order = {0};
     source.paneDragging = true;
     source.paneDragLayoutIndex = 0;
     source.paneDragPaneIndex = 0;
     const auto source_tabs = source.window_tabs.items.size();
     const auto destination_tabs = destination.window_tabs.items.size();
     HandleKeyDown(&source, source.hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
-    check(!source.tabDragging && !source.tabDragPending && !source.paneDragging &&
-        source.tabDragIndex == -1 && source.paneDragPaneIndex == -1 && source.tabOrder.empty(),
+    check(!source.tabDrag.active && !source.tabDrag.pending && !source.paneDragging &&
+        source.tabDrag.index == -1 && source.paneDragPaneIndex == -1 && source.tabDrag.order.empty(),
         "Esc clears tab and pane transfer gestures before normal key handling");
     // With the gesture disarmed, the production mouse-up dispatch cannot enter
     // either transfer branch. A late release must not move a tab or pane.

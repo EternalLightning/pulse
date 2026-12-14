@@ -90,7 +90,8 @@ inline int RunCloudColumnsCases() {
             }
             const auto status = s.renderer.HitTest(frame, window,
                 initial.cloud_left + initial.cloud_width * 0.5f, header_y);
-            check(status.region == ui::HitTestResult::Pane, "status header does not sort another column");
+            check(status.region == ui::HitTestResult::ColumnHeader && !status.column,
+                "status header supports the column menu without a sort action");
             const auto outside = s.renderer.HitTest(frame, window, initial.right, header_y);
             check(outside.region != ui::HitTestResult::ColumnDivider, "no invisible resize target after the final column");
             for (const auto [kind, sort] : {std::pair{K::Date, ui::SortColumn::Mtime},
@@ -103,21 +104,13 @@ inline int RunCloudColumnsCases() {
             }
             for (int divider = 0; divider < initial.count - 1; ++divider) for (float delta : {-8.0f, 8.0f}) {
                 auto pane = slot.pane;
-                for (int i = 0; i < initial.count; ++i) {
-                    const auto kind = initial.kinds[i];
-                    const int stored = kind == K::Date ? 0 : kind == K::Type ? 1 : kind == K::Size ? 2 : kind == K::Cloud ? 3 : -1;
-                    if (stored >= 0) {
-                        pane.details_column_dividers[stored] = initial.widths[i] / scale;
-                        pane.search_column_dividers[stored + 1] = initial.widths[i] / scale;
-                    } else if (kind == K::Name && initial.Has(K::Path))
-                        pane.search_column_dividers[0] = initial.widths[i] / scale;
-                }
-                const auto captured = s.renderer.DetailsColumns(body, pane);
+                ui::MainRenderer::ColumnWidths widths{pane.details_column_dividers, pane.search_column_dividers, pane.details_columns};
+                auto drag = s.renderer.BeginColumnResize(body, pane, divider, initial.DividerX(divider));
+                const auto& captured = drag.layout;
                 check(captured.count == initial.count && std::abs(captured.DividerX(divider) - initial.DividerX(divider)) < 0.1f,
                     "capturing painted widths does not jump the divider");
                 const float cursor = initial.DividerX(divider) + delta * scale;
-                if (search) pane.search_column_dividers = s.renderer.ResizeSearchColumnDivider(body, pane.search_column_dividers, divider, cursor, true);
-                else pane.details_column_dividers = s.renderer.ResizeDetailsColumnDivider(body, pane.details_column_dividers, divider, cursor, true);
+                s.renderer.ResizeColumn(drag, cursor, widths);
                 const auto after = s.renderer.DetailsColumns(body, pane);
                 const float pair_left = divider ? initial.DividerX(divider - 1) : initial.left;
                 const float pair_right = initial.DividerX(divider + 1);
@@ -127,7 +120,7 @@ inline int RunCloudColumnsCases() {
                 check(after.count == initial.count && after.kinds == initial.kinds, "dragging preserves column visibility");
                 check(std::abs(after.cloud_left - after.Left(K::Cloud)) < 0.1f &&
                     std::abs(after.cloud_width - after.Width(K::Cloud)) < 0.1f, "status icon follows the same column geometry");
-                s.renderer.AutoFitColumnDivider(body, pane.details_column_dividers, search, pane.search_column_dividers, divider, true);
+                s.renderer.AutoFitColumn(body, pane, divider, widths);
                 check((search ? pane.search_column_dividers[4] : pane.details_column_dividers[3]) ==
                     ((initial.kinds[divider] == K::Cloud || initial.kinds[divider + 1] == K::Cloud) ? 0.0f : initial.cloud_width / scale),
                     "double click resets the correct status width");
@@ -156,21 +149,26 @@ inline int RunCloudColumnsCases() {
         const int divider = initial.IndexOf(K::Cloud) - 1 + edge;
         const int x = static_cast<int>(std::lround(initial.DividerX(divider)));
         const int y = static_cast<int>(s.renderer.PaneListRect(slot.pane, body).top - s.renderer.ColumnHeaderHeight() * 0.5f);
-        BYTE saved_keys[256]{};
-        check(GetKeyboardState(saved_keys) != FALSE, "read fixture thread keyboard state");
-        BYTE drag_keys[256]{};
-        std::copy(std::begin(saved_keys), std::end(saved_keys), std::begin(drag_keys));
-        drag_keys[VK_LBUTTON] |= 0x80;
-        check(SetKeyboardState(drag_keys) != FALSE, "set fixture thread mouse button state for production drag handler");
         HandleLButtonDown(&s, s.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
-        check(s.columnResizing && s.columnResizeIndex == divider, "production mouse down captures the requested status edge");
+        check(s.columnResize.drag.divider == divider && GetCapture() == s.hwnd,
+            "production mouse down captures the requested status edge");
+        HandleLButtonUp(&s, s.hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+        check(tab->details_column_dividers == std::array<float, 4>{} && !s.columnResize.drag.Active(),
+            "a divider click keeps automatic widths");
+        HandleLButtonDown(&s, s.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+        ++tab->navigation_revision;
+        HandleLButtonUp(&s, s.hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x + 12, y));
+        check(tab->details_column_dividers == std::array<float, 4>{} && !s.columnResize.drag.Active() &&
+            GetCapture() != s.hwnd, "navigation during a drag releases capture without resizing the next folder");
+        HandleLButtonDown(&s, s.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
         HandleMouseMove(&s, s.hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x + 12, y));
         const auto moved = s.renderer.DetailsColumns(body, BuildVm(s, false).pane_slots.front().pane);
         check(std::abs(moved.DividerX(divider) - (x + 12)) < 0.1f, "production mouse move drags the requested status edge");
-        SetKeyboardState(saved_keys);
-        HandleLButtonUp(&s, s.hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x + 12, y));
-        check(!s.columnResizing, "production mouse up ends column resizing");
-        HandleLButtonDblClk(&s, s.hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(x + 12, y));
+        HandleLButtonUp(&s, s.hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x + 7, y));
+        const auto released = s.renderer.DetailsColumns(body, BuildVm(s, false).pane_slots.front().pane);
+        check(!s.columnResize.drag.Active() && std::abs(released.DividerX(divider) - (x + 7)) < 0.1f,
+            "mouse up applies the final position even if the last move was coalesced");
+        HandleLButtonDblClk(&s, s.hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(x + 7, y));
         check(tab->details_column_dividers[3] == 0.0f, "production double click restores automatic status width");
     }
     DestroyWindow(s.hwnd);

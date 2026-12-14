@@ -6,13 +6,15 @@
 #pragma once
 #include "fluent_components.h"
 #include "binary_transition.h"
+#include <functional>
 
 namespace pulse::ui {
 class NotificationToast {
     friend struct NotificationToastTestPeer;
 public:
     void Show(HWND owner, std::wstring title, std::wstring message, bool persistent = true, UINT action_message = 0);
-    void ShowError(HWND owner, std::wstring title, std::wstring message);
+    void ShowError(HWND owner, std::wstring title, std::wstring message,
+                   std::wstring action_text = {}, std::function<void()> action = {});
     void SetMotionEnabled(bool enabled) noexcept { motion_enabled_ = enabled; }
     bool HandleMessage(HWND owner, UINT message, WPARAM wparam, LPARAM lparam);
     void Draw(Compositor& compositor, const Theme& theme, float scale, bool high_contrast);
@@ -21,7 +23,7 @@ public:
     D2D1_RECT_F Bounds() const noexcept { return card_; }
 private:
     void Dismiss(HWND owner);
-    void ShowDetails(HWND owner);
+    void InvokeButton(HWND owner);
     static constexpr UINT_PTR timer = 0x50554C54;
     fluent::Painter painter_;
     BinaryTransition reveal_;
@@ -29,6 +31,8 @@ private:
     std::wstring title_, message_;
     std::wstring preview_;
     UINT action_message_ = 0;
+    std::wstring action_text_;
+    std::function<void()> action_;
     D2D1_RECT_F card_{}, close_{}, details_{};
     ULONGLONG born_ = 0, last_tick_ = 0, remaining_ = 0;
     bool visible_ = false, hovered_ = false, pressed_close_ = false, pressed_card_ = false, persistent_ = true;

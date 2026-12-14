@@ -36,7 +36,6 @@
 #include "../fs/fs_net_cache.h"
 #include "net_cache_presentation.h"
 #include "../fs/path_error.h"
-#include "../common/file_operation_error.h"
 #include "../index/search_result_merge.h"
 #include "context_menu.h"
 #include "batch_rename.h"
@@ -66,61 +65,28 @@
 using namespace pulse;
 
 namespace pulse {
-std::vector<std::wstring> CollectPanePaths(const AppState& s) {
-    std::vector<std::wstring> out;
-    if (!Root(s)) return out;
-    std::vector<app::Pane*> vis;
-    Root(s)->CollectPanes(vis);
-    for (app::Pane* p : vis) {
-        app::Tab* t = p ? p->ActiveTab() : nullptr;
-        out.push_back(t ? t->current_path : L"");
-    }
-    return out;
-}
-
-std::vector<ui::ViewMode> CollectPaneViews(const AppState& s) {
-    std::vector<ui::ViewMode> out;
-    if (!Root(s)) return out;
-    std::vector<app::Pane*> panes;
-    Root(s)->CollectPanes(panes);
-    out.reserve(panes.size());
-    for (const app::Pane* pane : panes) {
-        const app::Tab* tab = pane ? pane->ActiveTab() : nullptr;
-        out.push_back(tab ? tab->view_mode : ui::ViewMode::Details);
-    }
-    return out;
-}
-
-int CollectFocusedPaneIndex(const AppState& s) {
-    if (!Root(s)) return 0;
-    std::vector<app::Pane*> visible;
-    Root(s)->CollectPanes(visible);
-    const auto found = std::find(visible.begin(), visible.end(), s.pane);
-    return found == visible.end() ? 0 : static_cast<int>(found - visible.begin());
-}
-
 void ToggleWorkspacePin(AppState& s, const std::wstring& root) {
     if (root.empty() || fs::IsVirtualPath(root)) return;
-    if (s.places.FindWorkspace(root) >= 0) s.places.UnpinWorkspace(root);
-    else s.places.PinWorkspace(root, L"", static_cast<int>(LayoutOf(s)), CollectPanePaths(s),
-        CollectPaneViews(s), CollectFocusedPaneIndex(s));
+    if (!s.places.UnpinWorkspace(root)) {
+        const auto& layout = LiveLayout(s);
+        std::vector<std::wstring> paths;
+        std::vector<ui::ViewMode> views;
+        int focus = 0;
+        if (layout.root) {
+            layout.root->ForEachPane([&](const app::Pane& pane) {
+                if (&pane == s.pane) focus = static_cast<int>(paths.size());
+                paths.push_back(pane.view.current_path);
+                views.push_back(pane.view.view_mode);
+            });
+        }
+        s.places.PinWorkspace(root, L"", static_cast<int>(layout.layout),
+                              std::move(paths), std::move(views), focus);
+    }
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
 
 bool IsUncPath(const std::wstring& p) {
     return fs::IsUncPath(p);
-}
-
-static void SetPathFailure(app::Tab& tab, DWORD error) {
-    tab.listing_failed = true;
-    if (error == ERROR_SUCCESS) error = ERROR_GEN_FAILURE;
-    tab.net_readonly = fs::IsUncPath(tab.current_path);
-    const bool offline = tab.net_readonly && fs::ClassifyPathError(error) == fs::PathError::Offline;
-    tab.SetBannerTitle(offline ? app::BannerType::Offline : app::BannerType::Other,
-        l10n::Get(offline ? l10n::StringId::Offline : l10n::StringId::CannotOpen));
-    tab.banner_message = format::FileOperationErrorText(HRESULT_FROM_WIN32(error));
-    if (tab.snapshot && tab.net_readonly)
-        tab.banner_message += L" (" + l10n::Get(l10n::StringId::CachedReadOnly) + L")";
 }
 
 static std::wstring ShellViewTitle(const std::wstring& path) {
@@ -139,7 +105,7 @@ static void FailListing(AppState& s, app::Tab& tab, DWORD error) {
     tab.pending_generation = 0;
     tab.pending_launched_file = {};
     s.explicit_entry_refreshes.erase(&tab);
-    SetPathFailure(tab, error);
+    tab.SetListingFailure(error);
 }
 
 static uint64_t AdmitListingRequest(AppState& s, app::Tab& tab, uint64_t generation) {
@@ -178,12 +144,18 @@ void ApplyUncProbeResult(AppState& s, const fs::UncProbeResult& result) {
         ForEachPane(s, [&](app::Pane& pane) {
             app::Tab* tab = pane.ActiveTab();
             if (!tab || tab->current_path != result.unc) return;
-            if (NetworkForegroundRequestPending(s, *tab) || s.explicit_entry_refreshes.contains(tab)) return;
+            // A reachability probe cannot replace the result of enumerating this folder.
+            if (tab->pending_generation || NetworkForegroundRequestPending(s, *tab) ||
+                s.explicit_entry_refreshes.contains(tab) ||
+                (tab->listing_failed && !tab->listing_probe_failure && tab->listing_error_path == result.unc)) return;
             if (result.status == fs::NetStatus::Online || result.status == fs::NetStatus::Slow) {
                 tab->net_readonly = false;
-                if (tab->banner_type == app::BannerType::Offline) tab->ClearBanner();
+                if (tab->listing_probe_failure || tab->banner_type == app::BannerType::Offline) {
+                    tab->ClearListingFailure();
+                    tab->ClearBanner();
+                }
             } else {
-                SetPathFailure(*tab, result.error_code);
+                tab->SetListingFailure(result.error_code, true);
             }
         });
         InvalidateRect(s.hwnd, nullptr, FALSE);
@@ -264,13 +236,9 @@ void OpenWorkspace(AppState& s, int index) {
         for (size_t i = 0; i < visible.size() && i < w.pane_paths.size(); ++i) {
             const std::wstring& pth = w.pane_paths[i];
             if (pth.empty()) continue;
-            app::Tab* t = visible[i]->ActiveTab();
-            if (!t) {
-                visible[i]->NewTab(pth);
-                t = visible[i]->ActiveTab();
-            }
-            if (t && i < w.pane_views.size()) t->view_mode = w.pane_views[i];
-            if (t) StartLoadingPath(s, *t, pth, PathLoadReason::RestoreSession);
+            auto& tab = visible[i]->view;
+            if (i < w.pane_views.size()) tab.view_mode = w.pane_views[i];
+            StartLoadingPath(s, tab, pth, PathLoadReason::RestoreSession);
         }
     }
     if (!visible.empty()) FocusPane(s, visible[static_cast<size_t>(std::clamp(
@@ -1133,7 +1101,7 @@ void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, Path
     ResetInvalidPaneTools(s);
     if (reason == PathLoadReason::Navigate || reason == PathLoadReason::SearchInput)
         SynchronizePaneNavigation(s, tab);
-    tab.listing_failed = false;
+    tab.ClearListingFailure();
     if (const auto git = s.gitRoots.find(normalized); git != s.gitRoots.end())
         tab.git_root = git->second;
     else
@@ -1439,7 +1407,8 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
             if (res.flat && tab->pending_generation != res.generation) return;
             if (tab->pending_generation != 0 &&
                 tab->pending_generation != res.generation) return;
-            if (res.generation < tab->applied_generation) return;
+            if (res.generation < tab->applied_generation ||
+                (!tab->pending_generation && res.generation == tab->applied_generation)) return;
             tab->applied_generation = res.generation;
             const auto explicit_request = s.explicit_entry_refreshes.find(tab);
             const bool foreground = TakeNetworkForegroundListing(s, *tab, res.generation, true) ||
@@ -1524,7 +1493,7 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
             tab->pending_generation = 0;
             tab->applied_generation = res.generation;
             if (!res.projection_only) {
-                tab->listing_failed = false;
+                tab->ClearListingFailure();
                 tab->net_readonly = app::IsDeviceTab(tab) &&
                     !app::DeviceRegistry::Instance().FolderWritable(res.path);
                 tab->ClearBanner();
@@ -1808,7 +1777,7 @@ void ToggleFlatView(AppState& s) {
         tab->pending_created_names.clear();
         tab->scroll_x = 0.0f;
         tab->scroll_y = 0.0f;
-        tab->listing_failed = false;
+        tab->ClearListingFailure();
         tab->net_readonly = false;
         tab->ClearBanner();
         RefreshFlatListing(s, *tab);
@@ -2052,12 +2021,10 @@ void PollUnwatchedDirectories(AppState& s, ULONGLONG now) {
     if (now - s.last_unc_poll >= 1000) {
         s.last_unc_poll = now;
         std::unordered_set<std::wstring> normal_paths;
-        std::vector<app::Pane*> visible;
-        if (Root(s)) Root(s)->CollectPanes(visible);
-        else for (const auto& pane : Panes(s)) visible.push_back(pane.get());
-        for (auto* pane : visible) {
-            auto* tab = pane ? pane->ActiveTab() : nullptr;
-            if (!tab || tab->current_path.empty() || fs::IsVirtualPath(tab->current_path)) continue;
+        s.window_tabs.EnsureDefault();
+        for (auto* pane : s.window_tabs.VisiblePanes()) {
+            auto* tab = pane->ActiveTab();
+            if (tab->current_path.empty() || fs::IsVirtualPath(tab->current_path)) continue;
             if (!tab->FlatView()) normal_paths.insert(tab->current_path);
             else if (!tab->pending_generation && !s.flat_watches.Armed(tab->current_path)) {
                 RefreshFlatListing(s, *tab);
@@ -2119,52 +2086,29 @@ void FocusPane(AppState& s, app::Pane* p) {
     for (auto& pane : Panes(s)) pane->focused = (pane.get() == p);
     s.pane = p;
     RememberLayoutFocus(s);
-    app::Tab* tab = p->ActiveTab();
-    if (tab) {
-        s.scrollTargetY = tab->scroll_y;
-        s.scrollAnimating = false;
-        SyncVisibleWatches(s);
-        QueueSnapshotValidation(s, *tab);
-    }
+    s.scrollTargetY = p->view.scroll_y;
+    s.scrollAnimating = false;
+    SyncVisibleWatches(s);
+    QueueSnapshotValidation(s, p->view);
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
 
 void ApplyLayoutPreset(AppState& s, app::LayoutPreset preset) {
-    if (IsSettingsTab(ActiveTab(s)) && preset != app::LayoutPreset::Single)
-        return;
+    const auto* source = ActiveTab(s);
+    if (IsSettingsTab(source) && preset != app::LayoutPreset::Single) return;
+    auto& layout = LiveLayout(s);
     const size_t n = app::LayoutPresetCount(preset);
-    std::wstring clone = pulse::path::DefaultNavigationRoot();
-    ui::ViewMode cloneView = ui::ViewMode::Details;
-    std::array<float, 4> cloneColumns{};
-    model::DetailsColumnPrefs cloneColumnLayout;
-    std::array<float, 5> cloneSearchColumns{};
-    if (s.pane && s.pane->ActiveTab() && !s.pane->ActiveTab()->current_path.empty())
-        clone = s.pane->ActiveTab()->current_path;
-    if (s.pane && s.pane->ActiveTab()) {
-        cloneView = s.pane->ActiveTab()->view_mode;
-        cloneColumns = s.pane->ActiveTab()->details_column_dividers;
-        cloneColumnLayout = s.pane->ActiveTab()->details_columns;
-        cloneSearchColumns = s.pane->ActiveTab()->search_column_dividers;
-    }
-    while (Panes(s).size() < n) {
-        auto p = std::make_unique<app::Pane>();
-        p->focused = false;
-        p->NewTab(clone);
-        app::Tab* tab = p->ActiveTab();
-        if (tab) {
-            tab->view_mode = cloneView;
-            tab->details_column_dividers = cloneColumns;
-            tab->details_columns = cloneColumnLayout;
-            tab->search_column_dividers = cloneSearchColumns;
+    if (layout.panes.size() < n) {
+        const auto path = source && !source->current_path.empty()
+            ? source->current_path : pulse::path::DefaultNavigationRoot();
+        while (layout.panes.size() < n) {
+            auto& pane = *layout.panes.emplace_back(std::make_unique<app::Pane>());
+            pane.NewTab(path, source);
+            StartLoadingPath(s, pane.view, path);
         }
-        Panes(s).push_back(std::move(p));
-        if (tab) StartLoadingPath(s, *tab, clone);
     }
-    std::vector<app::Pane*> used;
-    used.reserve(n);
-    for (size_t i = 0; i < n; ++i) used.push_back(Panes(s)[i].get());
-    Root(s) = app::MakePresetTree(preset, used);
-    LayoutOf(s) = preset;
+    layout.layout = preset;
+    const auto used = app::RebuildLayoutRoot(layout);
     s.hitTestVmValid = false;
     s.splitterNodes.clear();
     if (s.splitterDragging) {
@@ -2173,16 +2117,11 @@ void ApplyLayoutPreset(AppState& s, app::LayoutPreset preset) {
         if (GetCapture() == s.hwnd) ReleaseCapture();
     }
     ResetInvalidPaneTools(s);
-    bool focusOk = false;
-    for (app::Pane* p : used) if (p == s.pane) focusOk = true;
-    if (!focusOk && !used.empty()) FocusPane(s, used[0]);
-    if (s.targetPane) {
-        bool targetOk = false;
-        for (app::Pane* p : used) if (p == s.targetPane) targetOk = true;
-        if (!targetOk) {
-            s.targetPane = nullptr;
-            for (auto& p : Panes(s)) p->target = false;
-        }
+    const auto visible = [&](app::Pane* pane) { return std::find(used.begin(), used.end(), pane) != used.end(); };
+    if (!visible(s.pane)) FocusPane(s, used.front());
+    if (s.targetPane && !visible(s.targetPane)) {
+        s.targetPane = nullptr;
+        for (auto& pane : layout.panes) pane->target = false;
     }
     SyncVisibleWatches(s);
     InvalidateRect(s.hwnd, nullptr, FALSE);
@@ -2200,7 +2139,7 @@ void TransferToTarget(AppState& s, bool move) {
     req.type = move ? ops::OpType::Move : ops::OpType::Copy;
     req.dest_dir = dst->current_path;
     req.sources = std::move(paths);
-    if (move) s.cutPaths.clear();
+    if (move) s.cutSelection.Clear();
     SubmitWithConflictResolution(s, std::move(req));
 }
 
@@ -2223,9 +2162,7 @@ void MarkTargetPane(AppState& s) {
 void SortBy(AppState& s, ui::SortColumn col) {
     const app::Tab* tab = ActiveTab(s);
     if (!tab) return;
-    const auto direction = tab->sort_column == col && tab->sort_direction == ui::SortDirection::Asc
-        ? ui::SortDirection::Desc : ui::SortDirection::Asc;
-    SetSort(s, col, direction);
+    SetSort(s, col, ui::HeaderSortDirection(tab->sort_column, tab->sort_direction, col));
 }
 void RememberFolderColumns(AppState& s, const app::Tab& tab) {
     const bool widths = s.appPrefs.folder_views.SetColumns(tab.current_path, tab.details_column_dividers);
@@ -2524,7 +2461,7 @@ void ResetLastTabToHome(AppState& s) {
 
 void CaptureTabStripLayout(AppState& s) {
     s.hitTestVmValid = false;
-    if (s.renderer.MotionEnabled() && !s.shot_high_contrast && !s.tabDragging &&
+    if (s.renderer.MotionEnabled() && !s.shot_high_contrast && !s.tabDrag.active &&
         s.tabTracks.empty() && s.chipTracks.empty()) {
         // Capture chrome only; strip mutations must not rebuild the folder's file rows.
         ui::WindowViewModel tabs;

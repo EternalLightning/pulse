@@ -5,14 +5,12 @@
 
 // app_navigation.h — Navigation, watches, search, and virtual places.
 #pragma once
-#include "../model/view_mode.h"
 #include "../ui/sort_types.h"
 #include "../ui/surface_motion.h"
 #include <windows.h>
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <vector>
 
 namespace pulse {
 struct AppState;
@@ -32,12 +30,8 @@ struct ContentSearchUpdate;
 }
 namespace ui {
 enum class GroupMode;
-using model::ViewMode;
 }
 
-std::vector<std::wstring> CollectPanePaths(const AppState& s);
-std::vector<ui::ViewMode> CollectPaneViews(const AppState& s);
-int CollectFocusedPaneIndex(const AppState& s);
 void ToggleWorkspacePin(AppState& s, const std::wstring& root);
 bool IsUncPath(const std::wstring& p);
 void PumpUncProbe(AppState& s);

@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../app/app_internal.h"
+#include "../app/app_ui_schedule.h"
 #include "../ui/animation_clock.h"
 #include "../app/context_menu.h"
 #include "snapshot_output.h"
@@ -345,6 +346,7 @@ struct TabIndicatorUiTest {
         s.pane = s.window_tabs.Active()->FocusedPane();
         Render(s); Settle(s); Render(s);
         s.shot.active = false;
+        s.core.windows.Add(s.hwnd, &s);
         ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
         SetEnvironmentVariableW(L"PULSE_TEST_HIDDEN_SHOT", nullptr);
         timers = paints = 0;
@@ -354,11 +356,15 @@ struct TabIndicatorUiTest {
         const auto start = std::chrono::steady_clock::now();
         while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(650)) {
             MSG msg{};
-            if (!PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { Sleep(1); continue; }
+            if (!PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                WaitForUiFrameOrMessage(s.core, 10);
+                continue;
+            }
             TranslateMessage(&msg); DispatchMessageW(&msg);
         }
         keep_animating = false;
         KillTimer(s.hwnd, 0x1974);
+        s.core.windows.Remove(s.hwnd);
         Check(paints >= 3 && timers >= 3, "continuous production WM_PAINT delivers due timers without starving them");
         std::printf("[PERF] continuous tab transitions: paints=%d timers=%d\n", paints, timers);
         Settle(s);

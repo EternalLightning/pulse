@@ -117,11 +117,16 @@ inline int pulse::ui::ItemReflowUiTest::RunColdScroll() {
             if (real_directory && capture_scroll && pass == 0 && frame % 60 == 0 &&
                 !WriteAnimationSnapshot(s.compositor, L"downloads-scroll-" + std::to_wstring(frame) + L".png"))
                 ++failures;
-            if (real_directory) {
-                if (frame < 5) std::printf("[FIRST_FRAME] pass=%d frame=%d cpu_ms=%.3f prepare_ms=%.3f paint_ms=%.3f submit_ms=%.3f columns_ms=%.3f rows_ms=%.3f\n",
+            if (frame < 5 || times.back() > 16.67) {
+                const auto paint = [&](profile::PaintPhase phase) { return sample.paint_milliseconds[static_cast<size_t>(phase)]; };
+                std::printf("[%s] pass=%d frame=%d cpu_ms=%.3f prepare_ms=%.3f paint_ms=%.3f submit_ms=%.3f columns_ms=%.3f rows_ms=%.3f "
+                    "toolbar_ms=%.3f sidebar_ms=%.3f pane_ms=%.3f other_ms=%.3f\n", frame < 5 ? "FIRST_FRAME" : "SLOW_FRAME",
                     pass, frame, times.back(), sample.milliseconds[0], sample.milliseconds[1], sample.milliseconds[2],
-                    sample.paint_milliseconds[static_cast<size_t>(profile::PaintPhase::ListColumns)],
-                    sample.paint_milliseconds[static_cast<size_t>(profile::PaintPhase::ListRows)]);
+                    paint(profile::PaintPhase::ListColumns), paint(profile::PaintPhase::ListRows),
+                    paint(profile::PaintPhase::Toolbar), paint(profile::PaintPhase::Sidebar),
+                    paint(profile::PaintPhase::Pane), paint(profile::PaintPhase::Other));
+            }
+            if (real_directory) {
                 next_frame = std::max(next_frame + std::chrono::microseconds(8333), std::chrono::steady_clock::now());
             }
             MSG message{};

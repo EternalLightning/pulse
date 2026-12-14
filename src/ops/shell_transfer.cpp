@@ -68,7 +68,7 @@ bool OpsManager::DispatchShellOperation(ipc::ShellOperationRequest request, Shel
     return WaitShellDone(id, result);
 }
 
-ConflictChoice OpsManager::WaitForRenameConflict(ConflictItemInfo info) {
+ConflictChoice OpsManager::WaitForRenameConflict(ConflictItemInfo info, std::wstring& name) {
     const auto cancelled = [&] { return stopping_.load() || lock_retry_cancel_.load() || shell_cancel_requested_.load(); };
     {
         std::lock_guard lock(transfer_control_mutex_);
@@ -88,6 +88,7 @@ ConflictChoice OpsManager::WaitForRenameConflict(ConflictItemInfo info) {
     std::unique_lock lock(transfer_control_mutex_);
     transfer_control_cv_.wait(lock, [&] { return cancelled() || resolved_conflict_token_ == info.token; });
     pending_conflict_.reset();
+    name = std::move(resolved_conflict_name_);
     return cancelled() ? ConflictChoice::Cancel : resolved_conflict_choice_;
 }
 
@@ -112,6 +113,15 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
     struct FinishProgress { OpsManager& owner; ~FinishProgress() { owner.shell_progress_total_.store(0); } } finish_progress{*this};
     if (!creation) for (const auto& source : req.sources) source_references.push_back(FileObjectReference::Open(source));
     if (req.sources.empty() || (req.type != OpType::BatchRename && req.sources.size() != 1)) failure = E_INVALIDARG;
+    NameRetryAnchor anchor;
+    if (req.name_input && req.sources.size() == 1 && (creation || req.type == OpType::Rename)) {
+        anchor = creation ? NameRetryAnchor::Directory(fs::ParentPath(req.sources.front()))
+            : NameRetryAnchor::Read(source_references.front().Get(), source_references.front().identity);
+        if (req.name_input->retry_anchor.Valid() && !req.name_input->retry_anchor.Matches(anchor)) {
+            failure = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+            failed_path = req.sources.front();
+        }
+    }
     for (size_t i = 0; i < req.sources.size(); ++i) {
         if (FAILED(failure)) {
             if (SUCCEEDED(first_failure)) { first_failure = failure; first_failed_path = failed_path; }
@@ -128,6 +138,13 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
         ipc::ShellOperationItem item;
         item.source = creation ? L"" : req.sources[i];
         item.destination = creation ? req.sources[i] : Join(Parent(req.sources[i]), name);
+        // Some Shell providers map an existing directory to a generic failure.
+        // Keep the host's fail-on-collision policy for races after this check.
+        if (creation && req.name_input && GetFileAttributesW(item.destination.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            failure = HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+            failed_path = item.destination;
+            break;
+        }
         if (!creation) {
             if (req.is_undo) {
                 if (i >= req.undo_produced_identities.size() || !req.undo_produced_identities[i].Valid()) { failure = E_ACCESSDENIED; break; }
@@ -142,9 +159,16 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
             const auto is_file = [](const auto& data) {
                 return !(data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
             };
-            if (Metadata(item.destination, target) && is_file(target) &&
+            while (Metadata(item.destination, target) &&
                 !SameNormalizedObjectPath(fs::NormalizePath(item.source), fs::NormalizePath(item.destination)) &&
-                Metadata(item.source, source) && is_file(source)) {
+                Metadata(item.source, source)) {
+                if (!is_file(target) || !is_file(source)) {
+                    if (req.name_input) {
+                        failure = HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+                        failed_path = item.destination;
+                    }
+                    break;
+                }
                 auto target_reference = FileObjectReference::Open(item.destination);
                 if (!item.expected_identity.Valid() || !target_reference.identity.Valid() ||
                     item.expected_identity == target_reference.identity) {
@@ -155,28 +179,49 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
                 ConflictItemInfo info;
                 info.task_id = task_id;
                 info.rename = true;
+                info.name_input = completed.name_input;
                 info.source = item.source;
                 info.destination = item.destination;
                 info.source_size = Bytes(source);
                 info.destination_size = Bytes(target);
                 info.source_modified = source.ftLastWriteTime;
                 info.destination_modified = target.ftLastWriteTime;
-                const auto choice = WaitForRenameConflict(std::move(info));
+                std::wstring revised;
+                const auto choice = WaitForRenameConflict(std::move(info), revised);
                 if (choice == ConflictChoice::Replace) {
                     operation.kind = ipc::ShellOperationKind::Move;
                     operation.collision = ipc::ShellCollisionPolicy::Replace;
                     item.expected_destination_identity = target_reference.identity;
                 } else if (choice == ConflictChoice::KeepBoth) {
                     operation.collision = ipc::ShellCollisionPolicy::KeepBoth;
+                } else if (choice == ConflictChoice::EditName && completed.name_input) {
+                    if (revised == Leaf(item.source)) { cancelled = true; break; }
+                    FileIdentity current;
+                    if (!ReadPathFileIdentity(item.source, current) || current != item.expected_identity) {
+                        failure = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+                        failed_path = item.source;
+                        break;
+                    }
+                    auto input = std::make_shared<NameInput>(*completed.name_input);
+                    input->text = revised;
+                    completed.name_input = std::move(input);
+                    completed.new_name = revised;
+                    item.destination = Join(Parent(item.source), revised);
                 } else {
                     cancelled = true;
                     break;
                 }
                 SetStatus([&](OpStatus& status) {
+                    if (choice == ConflictChoice::EditName && active_item_ && active_item_->seq == task_id) {
+                        active_item_->req.new_name = completed.new_name;
+                        active_item_->req.name_input = completed.name_input;
+                    }
                     status.phase = OpPhase::Running;
                     status.summary = l10n::Get(l10n::StringId::Rename);
                 });
+                if (choice != ConflictChoice::EditName) break;
             }
+            if (cancelled || FAILED(failure)) break;
         }
         operation.items.push_back(item);
         ShellCompletion result;
@@ -216,6 +261,10 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
         if (FAILED(failure) && !cancelled && found == result.shell_items.end()) {
             QueueItem retry;
             retry.seq = task_id; retry.req = req;
+            if (req.type == OpType::Rename) {
+                retry.req.new_name = completed.new_name;
+                retry.req.name_input = completed.name_input;
+            }
             retry.req.sources.erase(retry.req.sources.begin(), retry.req.sources.begin() + i);
             if (req.type == OpType::BatchRename && retry.req.new_names.size() >= i)
                 retry.req.new_names.erase(retry.req.new_names.begin(), retry.req.new_names.begin() + i);
@@ -237,6 +286,12 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
     if (FAILED(first_failure)) { failure = first_failure; failed_path = first_failed_path; }
     if (!completed.sources.empty()) PushUndo(completed, &destinations, &identities, &references);
     SetStatus([&](OpStatus& status) {
+        if (!cancelled && completed.sources.empty() && IsNameCollision(failure) && req.name_input) {
+            auto retry = req;
+            retry.new_name = completed.new_name;
+            retry.name_input = completed.name_input;
+            CaptureNameConflictLocked(retry, task_id, anchor);
+        }
         status.task_id = task_id; status.active = false; ++status.completed_ops;
         status.phase = cancelled ? OpPhase::Cancelled : FAILED(failure) ? OpPhase::Failed : OpPhase::Completed;
         status.failure_hr = cancelled ? S_OK : failure;
@@ -270,6 +325,10 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         status.summary = l10n::Format(l10n::StringId::OperationPreparingFormat,
             l10n::Get(req.type == OpType::Copy ? l10n::StringId::Copy : l10n::StringId::OperationMove).c_str());
     });
+    if (req.link_migration_completed) {
+        RunLinkMigration(req);
+        return;
+    }
     struct Work {
         TransferPlanEntry entry;
         bool conflict = false;
@@ -514,14 +573,16 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         return !item.preexisting && !entry.directory && !entry.reparse && entry.source_identity.identity.Valid() &&
             entry.source.size() <= ipc::kShellCopyBatchPathLength && entry.destination.size() <= ipc::kShellCopyBatchPathLength;
     };
+    const auto wait_if_paused = [&] {
+        if (!transfer_pause_.load()) return;
+        std::unique_lock lock(transfer_control_mutex_);
+        transfer_control_cv_.wait(lock, [&] { return !transfer_pause_.load() || cancelled(); });
+    };
     for (size_t i = 0; i < work.size(); ++i) {
         auto& item = work[i];
         const auto& entry = item.entry;
         TransferItemResult state{entry.source, entry.destination, entry.directory, entry.reparse};
-        if (transfer_pause_.load() && !cancelled()) {
-            std::unique_lock lock(transfer_control_mutex_);
-            transfer_control_cv_.wait(lock, [&] { return !transfer_pause_.load() || cancelled(); });
-        }
+        wait_if_paused();
         if (i == first_conflict && SUCCEEDED(failure) && !cancelled()) {
             resolve_conflicts();
             SetStatus([&](OpStatus& status) {
@@ -529,6 +590,8 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
                     if (work[j].choice == ConflictChoice::Skip) status.total_bytes -= work[j].entry.bytes;
                 status.total_bytes = (std::max)(status.total_bytes, completed_bytes);
             });
+            // Resolving a conflict must not resume a transfer paused while the prompt was open.
+            wait_if_paused();
         }
         if (FAILED(failure) || cancelled()) {
             if (entry.source_identity.Get()) unstarted.push_back(entry);
@@ -537,7 +600,8 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         shell_progress_base_.store(processed);
         shell_bytes_base_.store(completed_bytes);
         SetStatus([&](OpStatus& status) {
-            status.phase = OpPhase::Running; status.total_items = work.size(); status.completed_items = processed;
+            status.phase = transfer_pause_.load() ? OpPhase::Paused : OpPhase::Running;
+            status.total_items = work.size(); status.completed_items = processed;
             status.current_item = entry.source; status.summary = entry.source;
         });
         if (item.choice == ConflictChoice::Skip) {

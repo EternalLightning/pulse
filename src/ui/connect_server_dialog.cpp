@@ -264,13 +264,7 @@ private:
     }
 
     void Render(bool present = true) {
-        if (compositor_.NeedsRecovery()) {
-            if (!compositor_.Recover()) return;
-            compositor_.RecreateTextFormats(scale_);
-            painter_.SetCompositor(&compositor_);
-            painter_.SetScale(scale_);
-        }
-        if (!compositor_.Dc()) return;
+        if (!PrepareDialogSurface(compositor_, painter_, scale_)) return;
         const bool high_contrast = IsHighContrast();
         const Theme theme = high_contrast ? MakeHighContrastTheme() : MakeTheme(dark_, accent_);
         pulse::ui::BeginSurface(compositor_, painter_, theme, dark_, high_contrast, backdrop_enabled_, scale_);

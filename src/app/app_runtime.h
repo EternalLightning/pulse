@@ -87,6 +87,7 @@ bool HorizontalScrollbarGeometry(const AppState& s, const ui::PaneViewModel& pan
 void RecordRecentOpen(AppState& s, const std::wstring& path,
                              app::PlaceItemKind kind);
 void FillPaneSlots(AppState& s, ui::WindowViewModel& vm);
+void FillSettingsView(AppState& s, const app::Tab& tab, ui::WindowViewModel& vm);
 int TrayDeckCap(const AppState& s);
 std::vector<TrayDeckEntry> TrayDeckEntries(const app::StagingTray& tray, size_t offset,
                                                   size_t cap);

@@ -246,36 +246,100 @@ bool HandleCopyPathMenuCommand(int command, std::span<const app::CopyPathTarget>
     return true;
 }
 
-void CreateNewItem(AppState& s, bool folder, bool arbitrary_file) {
-    app::Tab* tab = ActiveTab(s);
-    if (!tab || tab->current_path.empty() || IsArchiveView(tab->current_path) ||
-        (fs::IsVirtualPath(tab->current_path) && !app::IsDeviceTab(tab)) || tab->net_readonly) return;
-    if (app::IsDeviceTab(tab) && !folder) return;
-    const std::wstring parent_path = tab->current_path;
-    std::wstring name;
-    const auto title = folder ? l10n::StringId::NewFolder
-        : arbitrary_file ? l10n::StringId::NewFile : l10n::StringId::NewTextDocument;
+static COLORREF DialogAccent(const AppState& s) {
     const auto channel = [](float value) {
         return static_cast<int>(std::clamp(value, 0.0f, 1.0f) * 255.0f);
     };
-    const COLORREF accent = RGB(channel(s.accentColor.r), channel(s.accentColor.g),
-                                channel(s.accentColor.b));
-    if (!app::PromptNewItemName(s.hwnd, l10n::Get(title), s.darkMode, accent, name,
-            !folder && !arbitrary_file ? ui::kNewTextDocumentNameLimit : 255)) return;
-    if (!folder && !arbitrary_file && name.find(L'.') == std::wstring::npos) {
-        name += L".txt";
+    return RGB(channel(s.accentColor.r), channel(s.accentColor.g), channel(s.accentColor.b));
+}
+
+static bool CheckNameTarget(AppState& s, const ops::NameInput& input, ops::ClipboardContent content = {}) {
+    using I = l10n::StringId;
+    if (s.exit_requested || !IsWindow(s.hwnd)) return false;
+    const auto* tab = ActiveTab(s);
+    if (!tab || tab->network_identity != input.origin || tab->navigation_revision != input.navigation ||
+        tab->current_path != input.location || tab->net_readonly) {
+        s.notification_toast.ShowError(s.hwnd, l10n::Get(I::OperationFailedMessage),
+            l10n::Pick(L"位置已更改，请返回原位置后重新操作。", L"The location changed. Return to the original location and try again."));
+        return false;
     }
-    if (fs::IsDevicePath(parent_path)) {
-        app::QueueDeviceOperation(s, L"newfolder", {app::DeviceRegistry::Instance().FolderShellId(parent_path)}, name);
+    if (content.kind != ops::ClipboardContentKind::None && GetClipboardSequenceNumber() != content.sequence) {
+        s.notification_toast.ShowError(s.hwnd, l10n::Get(I::PasteAsFileFailed), l10n::Get(I::ClipboardChanged));
+        return false;
+    }
+    return true;
+}
+
+static bool CanDispatchNewItem(AppState& s, int command, const ops::NameInput& origin) {
+    if (command != app::CmdNewFolder && command != app::CmdNewTextFile && command != app::CmdNewFile) return true;
+    return CheckNameTarget(s, origin);
+}
+
+static std::wstring EditRenameInput(AppState& s, const ops::NameInput& input,
+                                    std::function<bool()> still_valid = {}) {
+    if (!CheckNameTarget(s, input) || (still_valid && !still_valid())) return {};
+    auto name = app::PromptRenameRetry(s.hwnd, input.text, input.directory, s.darkMode, DialogAccent(s), still_valid);
+    if (name.empty() || !CheckNameTarget(s, input) || (still_valid && !still_valid())) return {};
+    return name;
+}
+
+std::wstring EditConflictingName(AppState& s, const ops::ConflictItemInfo& conflict) {
+    if (!conflict.rename || !conflict.name_input) return {};
+    return EditRenameInput(s, *conflict.name_input, conflict.still_valid);
+}
+
+static void PromptCreateItem(AppState& s, ops::NameInput input, ops::ClipboardContent content = {}) {
+    using I = l10n::StringId;
+    if (!CheckNameTarget(s, input, content)) return;
+    const bool paste = content.kind != ops::ClipboardContentKind::None;
+    std::wstring name;
+    if (paste) {
+        name = app::PromptPasteFileName(s.hwnd, content.kind, s.darkMode, DialogAccent(s), &input.text);
+        if (name.empty()) return;
+    } else {
+        const auto title = input.directory ? I::NewFolder : input.text_document ? I::NewTextDocument : I::NewFile;
+        if (!app::PromptNewItemName(s.hwnd, l10n::Get(title), s.darkMode, DialogAccent(s), input.text,
+                input.text_document ? ui::kNewTextDocumentNameLimit : 255, input.text, input.directory)) return;
+        name = input.text;
+        if (input.text_document && name.find(L'.') == std::wstring::npos) name += L".txt";
+    }
+    if (!CheckNameTarget(s, input, content)) return;
+    if (fs::IsDevicePath(input.location)) {
+        app::QueueDeviceOperation(s, L"newfolder", {app::DeviceRegistry::Instance().FolderShellId(input.location)}, name);
         return;
     }
-    std::wstring full = parent_path;
-    if (!full.ends_with(L"\\")) full += L"\\";
-    full += name;
-    ops::OpRequest req;
-    req.type = folder ? ops::OpType::CreateFolder : ops::OpType::CreateTextFile;
-    req.sources.push_back(full);
-    s.ops.Submit(std::move(req));
+    ops::OpRequest request;
+    request.type = paste ? ops::OpType::PasteAsFile : input.directory ? ops::OpType::CreateFolder : ops::OpType::CreateTextFile;
+    request.clipboard_content = content;
+    request.sources.push_back(input.location + (input.location.ends_with(L'\\') ? L"" : L"\\") + name);
+    request.name_input = std::make_shared<ops::NameInput>(std::move(input));
+    if (!s.ops.Submit(std::move(request)))
+        s.notification_toast.ShowError(s.hwnd, l10n::Get(paste ? I::PasteAsFileFailed : I::New), l10n::Get(I::OperationFailedMessage));
+}
+
+void RetryItemName(AppState& s, ops::OpRequest request) {
+    if (!request.name_input || !request.name_input->retry_anchor.Valid()) return;
+    if (ops::IsCreateOperation(request.type)) {
+        PromptCreateItem(s, *request.name_input, request.clipboard_content);
+    } else if (request.type == ops::OpType::Rename) {
+        auto input = std::make_shared<ops::NameInput>(*request.name_input);
+        const auto name = EditRenameInput(s, *input);
+        if (name.empty()) return;
+        input->text = request.new_name = name;
+        request.name_input = std::move(input);
+        if (!s.ops.Submit(std::move(request)))
+            s.notification_toast.ShowError(s.hwnd, l10n::Get(l10n::StringId::CannotRename),
+                                           l10n::Get(l10n::StringId::OperationFailedMessage));
+    }
+}
+
+void CreateNewItem(AppState& s, bool folder, bool arbitrary_file) {
+    const auto* tab = ActiveTab(s);
+    if (!tab || tab->current_path.empty() || IsArchiveView(tab->current_path) ||
+        (fs::IsVirtualPath(tab->current_path) && !app::IsDeviceTab(tab)) || tab->net_readonly) return;
+    if (app::IsDeviceTab(tab) && !folder) return;
+    PromptCreateItem(s, {tab->network_identity, tab->navigation_revision, tab->current_path, {},
+                         !folder && !arbitrary_file, folder});
 }
 
 void QueueTagAds(AppState& s, std::vector<app::TagAdsUpdate> updates) {
@@ -1039,8 +1103,9 @@ std::vector<ui::FluentMenuItem> BuildFinderItemMenu(
             static_cast<size_t>(phone->SelectedIndices().front())).is_dir;
         return app::BuildDeviceItemMenu(BuildCommandContext(s), folder);
     }
+    const app::Tab* tab = ActiveTab(s);
     bool folder = false;
-    if (const app::Tab* tab = ActiveTab(s); tab && tab->snapshot) {
+    if (tab && tab->snapshot) {
         for (int index : tab->SelectedIndices()) {
             if (index >= 0 && index < static_cast<int>(tab->EntryCount()) &&
                 tab->EntryAt(static_cast<size_t>(index)).is_dir) {
@@ -1050,16 +1115,16 @@ std::vector<ui::FluentMenuItem> BuildFinderItemMenu(
         }
     }
     std::vector<ui::FluentMenuItem> items = app::BuildItemMenu(can_undo, undo_label, folder);
-    if (const auto* tab = ActiveTab(s))
+    if (tab) {
         app::AppendTextCompareCommands(items, s.appPrefs.text_compare_enabled,
             app::TextCompareMenuPath(*tab), s.text_compare_selection.ready());
-    if (const auto* tab = ActiveTab(s))
         app::AppendRecentChangesCommand(items, app::RecentChangesMenuPath(*tab, false),
             s.appPrefs.change_tracking_enabled);
-    ApplyWorkspacePinLabel(items, s, PinCandidate(s));
-    AppendQuickAccessCommand(s, items, QuickAccessTargets(ActiveTab(s), false));
-    const std::vector<std::wstring> paths = ActiveTab(s)
-        ? SelectedFullPaths(*ActiveTab(s)) : std::vector<std::wstring>{};
+    }
+    const auto pin_path = tab && folder && tab->SelectedCount() == 1 ? PinCandidate(s) : std::wstring{};
+    ApplyWorkspacePinLabel(items, s, pin_path);
+    AppendQuickAccessCommand(s, items, QuickAccessTargets(tab, false));
+    const auto paths = tab ? SelectedFullPaths(*tab) : std::vector<std::wstring>{};
     const int quick_count = std::min(7, static_cast<int>(s.places.tags.size()));
     ui::FluentMenuItem quick_tags;
     quick_tags.command = app::CmdTags;
@@ -1068,6 +1133,7 @@ std::vector<ui::FluentMenuItem> BuildFinderItemMenu(
         const auto& tag = s.places.tags[static_cast<size_t>(i)];
         ui::FluentMenuSwatch swatch;
         swatch.command = app::CmdTagBase + i;
+        swatch.tooltip = tag.name;
         swatch.color = ui::HexColor(tag.rgb);
         const auto state = s.places.GetSelectionState(tag.id, paths);
         swatch.checked = state == app::TagSelectionState::All;
@@ -1080,7 +1146,6 @@ std::vector<ui::FluentMenuItem> BuildFinderItemMenu(
     if (!quick_tags.quick_swatches.empty()) items.insert(picker, std::move(quick_tags));
     // Search results mix folders, so keep "reveal in containing folder"
     // with the other open/navigation commands in item menus.
-    const app::Tab* tab = ActiveTab(s);
     if (!SelectedShortcutTarget(tab).empty()) {
         ui::FluentMenuItem location;
         location.command = app::CmdOpenShortcutLocation;
@@ -1097,20 +1162,24 @@ std::vector<ui::FluentMenuItem> BuildFinderItemMenu(
         open_path.glyph = L"\xE8B7"; // folder glyph, same family as kGlyphFolder
         items.insert(items.begin() + 1, std::move(open_path));
     }
-    if (tab && tab->SelectedCount() >= 2) {
-        ui::FluentMenuItem batch;
-        batch.command = app::CmdBatchRename;
-        batch.text = l10n::Get(l10n::StringId::BatchRename);
-        batch.glyph = L"\xE8AC";
-        batch.shortcut = L"Ctrl+Shift+R";
-        items.insert(items.begin() + 1, std::move(batch));
-    }
     const auto context = BuildCommandContext(s);
+    std::erase_if(items, [&](const auto& item) {
+        if (item.command == app::CmdPinNetwork) return !IsUncPath(pin_path);
+        if (item.command == app::CmdPinWorkspace) return pin_path.empty() || !context.can_pin_workspace;
+        if (item.command == app::CmdOpenTerminal) return !context.terminal_available;
+        return false;
+    });
+    if (app::IsCommandEnabled(app::CmdBatchRename, context)) {
+        items.push_back(app::BuildCommandMenuItem(app::CmdBatchRename, context));
+        items.back().text += L"…";
+    }
     if (app::IsCommandEnabled(app::CmdDisplayAlias, context))
         items.push_back(app::BuildCommandMenuItem(app::CmdDisplayAlias, context));
-    if (context.can_group_selection)
+    if (app::IsCommandEnabled(app::CmdNewFolderWithSelection, context)) {
         items.push_back(app::BuildCommandMenuItem(app::CmdNewFolderWithSelection, context));
-    if (context.can_dissolve_selection)
+        items.back().text += L"…";
+    }
+    if (app::IsCommandEnabled(app::CmdUngroupFolder, context))
         items.push_back(app::BuildCommandMenuItem(app::CmdUngroupFolder, context));
     if (app::IsCommandEnabled(app::CmdCopyToTarget, context) || app::IsCommandEnabled(app::CmdMoveToTarget, context)) {
         items.push_back(app::BuildCommandMenuItem(app::CmdCopyToTarget, context));
@@ -1120,8 +1189,8 @@ std::vector<ui::FluentMenuItem> BuildFinderItemMenu(
         app::RestrictDriveItemMenu(items, paths.size() == 1);
     app::AppendEjectDriveCommand(items, paths.size() == 1 && fs::IsOpticalDriveRoot(paths.front()));
     if (tab) AppendCloudCommands(s, *tab, items);
-    app::OrganizeItemMenu(items);
     if (tab) AppendArchiveFileCommands(items, *tab, paths);
+    app::OrganizeItemMenu(items);
     return items;
 }
 
@@ -1473,6 +1542,7 @@ void ShowBackgroundContextMenu(AppState& s, POINT screen_pt) {
     view_options.show_path = tab->FlatView() || kind == L"search" || kind == L"saved-search" || kind == L"recycle";
     view_options.filesystem = !tab->current_path.empty() && !fs::IsVirtualPath(tab->current_path);
     const auto workspace_path = view_options.filesystem ? tab->current_path : std::wstring{};
+    const ops::NameInput menu_origin{tab->network_identity, tab->navigation_revision, workspace_path};
     if (kind == L"home") {
         s.context_menu.Close();
         auto items = app::ApplyBuiltinMenuPrefs(app::BuildHomeBackgroundMenu(),
@@ -1500,11 +1570,14 @@ void ShowBackgroundContextMenu(AppState& s, POINT screen_pt) {
     std::wstring undoLabel = s.ops.UndoLabel();
     bool canPaste = CanPasteIntoCurrent(s);
     const uint32_t clipboard_sequence = GetClipboardSequenceNumber();
-    const bool can_paste_shortcut = !tab->net_readonly && app::IsShortcutFileSystemPath(workspace_path) &&
+    const bool can_create = !tab->net_readonly && app::IsShortcutFileSystemPath(workspace_path);
+    const auto content = can_create ? ops::QueryClipboardContent() : ops::ClipboardContent{};
+    const bool can_paste_shortcut = can_create &&
         s.clipboard_availability.CopiedPathsAvailable(clipboard_sequence);
     const auto recent_changes_path = app::RecentChangesMenuPath(*tab, true);
     const auto terminal_path = app::TerminalMenuPath(*tab, true);
-    auto base_items = app::BuildBackgroundMenu(canPaste, s.ops.CanUndo(), undoLabel, can_paste_shortcut);
+    auto base_items = app::BuildBackgroundMenu(canPaste, s.ops.CanUndo(), undoLabel, can_paste_shortcut,
+        content.kind != ops::ClipboardContentKind::None);
     const app::CopyPathTarget copy_targets[] = {{tab->current_path, true}};
     app::ConfigureCopyPathMenu(base_items, copy_targets);
     if (terminal_path.empty())
@@ -1514,6 +1587,23 @@ void ShowBackgroundContextMenu(AppState& s, POINT screen_pt) {
     ApplyWorkspacePinLabel(base_items, s, workspace_path);
     const auto quick_paths = QuickAccessTargets(tab, true);
     AppendQuickAccessCommand(s, base_items, quick_paths);
+    using B = app::BuiltinMenuItem;
+    uint32_t unavailable = 0;
+    if (!can_create) unavailable |= app::BuiltinMenuBit(B::NewMenu);
+    if (!IsUncPath(workspace_path)) unavailable |= app::BuiltinMenuBit(B::PinNetwork);
+    if (workspace_path.empty()) {
+        unavailable |= app::BuiltinMenuBit(B::PinWorkspace) | app::BuiltinMenuBit(B::CopyPath) |
+            app::BuiltinMenuBit(B::Paste);
+    }
+    if (!tab->EntryCount()) unavailable |= app::BuiltinMenuBit(B::SelectCommands);
+    base_items = app::FilterBuiltinMenuItems(std::move(base_items), unavailable);
+    if (workspace_path.empty()) {
+        s.context_menu.Close();
+        auto items = app::ApplyBuiltinMenuPrefs(std::move(base_items), s.ctxMenuPrefs, app::BuiltinMenuSurface::Background);
+        const int command = s.menu->TrackPopup(screen_pt, std::move(items));
+        if (command != app::CmdNone) DispatchMenuCommand(s, command);
+        return;
+    }
     s.context_menu.OpenMenu(std::move(base_items));
     auto display = ExplorerMenu(s, s.context_menu.base_items());
 
@@ -1522,12 +1612,23 @@ void ShowBackgroundContextMenu(AppState& s, POINT screen_pt) {
     if (HandleShellMenuCommand(s, cmd)) return;
     if (HandleCopyPathMenuCommand(cmd, copy_targets, s.hwnd)) return;
     if (HandleQuickAccessCommand(s, cmd, quick_paths)) return;
+    if (cmd == app::CmdPasteAsFile) {
+        if (!workspace_path.empty() && content.kind != ops::ClipboardContentKind::None)
+            PromptCreateItem(s, menu_origin, content);
+        return;
+    }
+    if (!CanDispatchNewItem(s, cmd, menu_origin)) return;
     if (cmd == app::CmdPasteShortcut) {
         QueuePasteShortcuts(s, workspace_path, clipboard_sequence);
         return;
     }
     if (cmd == app::CmdViewRecentChanges) { OpenChangeView(s, recent_changes_path); return; }
     if (cmd == app::CmdPinWorkspace) { ToggleWorkspacePin(s, workspace_path); return; }
+    if (cmd == app::CmdPinNetwork && IsUncPath(workspace_path)) {
+        s.places.PinNetwork(workspace_path, L"");
+        RequestUncProbe(s, workspace_path);
+        return;
+    }
     if (cmd == app::CmdOpenTerminal) {
         if (!terminal_path.empty()) s.ops.OpenTerminal(ClipboardPath(terminal_path));
         return;
@@ -1553,10 +1654,11 @@ void ShowNewDropdown(AppState& s) {
         return;
     }
     if (tab->current_path.empty() || fs::IsVirtualPath(tab->current_path)) return;
+    const ops::NameInput menu_origin{tab->network_identity, tab->navigation_revision, tab->current_path};
     SetMenuToggleRect(s, anchor);
     if (s.safeMode) {
         const int cmd = s.menu->TrackToolbarPopup(pt, app::BuildNewMenu());
-        if (cmd != app::CmdNone) DispatchMenuCommand(s, cmd);
+        if (cmd != app::CmdNone && CanDispatchNewItem(s, cmd, menu_origin)) DispatchMenuCommand(s, cmd);
         return;
     }
     StartCtxQuery(s, { tab->current_path }, true, ipc::kBackgroundVerbKey);
@@ -1570,7 +1672,7 @@ void ShowNewDropdown(AppState& s) {
     const int cmd = s.menu->TrackToolbarPopup(pt, ExplorerMenu(s, s.context_menu.base_items()));
     s.context_menu.CloseMenu();
     if (HandleShellMenuCommand(s, cmd)) return;
-    if (cmd != app::CmdNone) DispatchMenuCommand(s, cmd);
+    if (cmd != app::CmdNone && CanDispatchNewItem(s, cmd, menu_origin)) DispatchMenuCommand(s, cmd);
 }
 
 // ---------------------------------------------------------------------------

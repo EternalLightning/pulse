@@ -12,6 +12,8 @@
 #include "../ui/ui_renderer.h"
 #include "shell_path.h"
 #include "../common/json_utils.h"
+#include "../common/file_name.h"
+#include "../common/file_operation_error.h"
 #include "../common/localization.h"
 #include "../common/path_utils.h"
 #include "../common/display_path.h"
@@ -125,6 +127,52 @@ void RestoreHistoryEntry(Tab& tab, Tab::HistoryEntry entry) {
 }
 }
 
+static std::wstring ListingErrorText(DWORD error) {
+    const LANGID language = l10n::effective_language() == l10n::Language::ZhCN
+        ? MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED)
+        : MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    return format::FileOperationErrorText(HRESULT_FROM_WIN32(error), language);
+}
+
+fs::PathError Tab::ListingErrorKind() const {
+    if (!listing_failed) return fs::PathError::None;
+    if (current_path.empty() || fs::IsVirtualPath(current_path)) return fs::PathError::Provider;
+    if ((listing_error_code == ERROR_TIMEOUT || listing_error_code == ERROR_SEM_TIMEOUT) &&
+        !fs::IsUncPath(current_path)) return fs::PathError::Provider;
+    return fs::ClassifyPathError(listing_error_code);
+}
+
+void Tab::SetListingFailure(DWORD error, bool from_probe) {
+    listing_failed = true;
+    listing_error_code = error ? error : ERROR_GEN_FAILURE;
+    listing_error_path = current_path;
+    listing_probe_failure = from_probe;
+    net_readonly = fs::IsUncPath(current_path);
+    const bool offline = ListingErrorKind() == fs::PathError::Offline;
+    SetBannerTitle(offline ? BannerType::Offline : BannerType::Other,
+        l10n::Get(offline ? l10n::StringId::Offline : l10n::StringId::CannotOpen));
+    banner_message = ListingErrorText(listing_error_code);
+    if (snapshot && net_readonly)
+        banner_message += L" (" + l10n::Get(l10n::StringId::CachedReadOnly) + L")";
+}
+
+void Tab::ClearListingFailure() {
+    listing_failed = false;
+    listing_error_code = ERROR_SUCCESS;
+    listing_error_path.clear();
+    listing_probe_failure = false;
+}
+
+std::wstring Tab::ListingFailureDetails() const {
+    if (!listing_failed || listing_error_path != current_path || current_path.empty() ||
+        fs::IsVirtualPath(current_path)) return {};
+    std::wstring details = path::StripExtendedPathPrefix(listing_error_path);
+    const auto error = ListingErrorText(listing_error_code);
+    if (!banner_message.empty()) details += L"\r\n" + banner_message;
+    if (banner_message.find(error) == std::wstring::npos) details += L"\r\n" + error;
+    return details;
+}
+
 bool Tab::NavigateTo(const std::wstring& path, ui::SurfaceMotion motion) {
     if (fs::IsVirtualPath(path) || fs::IsVirtualPath(current_path)) {
         // Archive member names and search queries retain their case-sensitive identity.
@@ -154,7 +202,7 @@ bool Tab::NavigateTo(const std::wstring& path, ui::SurfaceMotion motion) {
     filter_text.clear();
     virtual_title.clear();
     ClearBanner();
-    listing_failed = false;
+    ClearListingFailure();
     net_readonly = false;
     git_root.clear();
     git_statuses.reset();
@@ -592,7 +640,7 @@ std::wstring Tab::GoBack() {
     back_stack.pop();
     ClearSelection();
     RestoreHistoryEntry(*this, std::move(entry));
-    listing_failed = false;
+    ClearListingFailure();
     filter_text.clear();
     virtual_title.clear();
     loading = true;
@@ -610,7 +658,7 @@ std::wstring Tab::GoForward() {
     forward_stack.pop();
     ClearSelection();
     RestoreHistoryEntry(*this, std::move(entry));
-    listing_failed = false;
+    ClearListingFailure();
     filter_text.clear();
     virtual_title.clear();
     loading = true;
@@ -638,23 +686,19 @@ Pane::~Pane() {
     if (view.archive_cancel) view.archive_cancel->store(true);
 }
 
-void Pane::NewTab(const std::wstring& path) {
-    const ui::ViewMode mode = view.view_mode;
-    const auto columns = view.details_column_dividers;
-    const auto configured_columns = view.details_columns;
-    const auto search_columns = view.search_column_dividers;
-    const bool column_layout = view.column_layout;
-    auto column_widths = std::move(view.column_widths_dip);
+void Pane::NewTab(const std::wstring& path, const Tab* list_source) {
+    const auto& source = list_source ? *list_source : view;
+    Tab next{};
+    next.current_path = fs::NormalizePath(path);
+    next.loading = true;
+    next.view_mode = source.view_mode;
+    next.details_column_dividers = source.details_column_dividers;
+    next.details_columns = source.details_columns;
+    next.search_column_dividers = source.search_column_dividers;
+    next.column_layout = view.column_layout;
+    next.column_widths_dip = std::move(view.column_widths_dip);
     view.ClearArchiveView();
-    view = Tab{};
-    view.view_mode = mode;
-    view.details_column_dividers = columns;
-    view.details_columns = configured_columns;
-    view.search_column_dividers = search_columns;
-    view.column_layout = column_layout;
-    view.column_widths_dip = std::move(column_widths);
-    view.current_path = fs::NormalizePath(path);
-    view.loading = true;
+    view = std::move(next);
 }
 
 Pane* LayoutTab::FocusedPane() {
@@ -685,15 +729,11 @@ std::unique_ptr<LayoutTab> MakeSingleLayoutTab(const std::wstring& path, const T
     auto tab = std::make_unique<LayoutTab>();
     auto pane = std::make_unique<Pane>();
     pane->focused = true;
+    pane->NewTab(path, source);
     if (source) {
-        pane->view.view_mode = source->view_mode;
-        pane->view.details_column_dividers = source->details_column_dividers;
-        pane->view.details_columns = source->details_columns;
-        pane->view.search_column_dividers = source->search_column_dividers;
         pane->view.column_layout = source->column_layout;
         pane->view.column_widths_dip = source->column_widths_dip;
     }
-    pane->NewTab(path);
     tab->panes.push_back(std::move(pane));
     tab->root = SplitContainer::CreateLeaf(tab->panes[0].get());
     tab->layout = LayoutPreset::Single;
@@ -701,14 +741,23 @@ std::unique_ptr<LayoutTab> MakeSingleLayoutTab(const std::wstring& path, const T
     return tab;
 }
 
-void RebuildLayoutRoot(LayoutTab& tab) {
-    const size_t n = LayoutPresetCount(tab.layout);
+std::vector<Pane*> RebuildLayoutRoot(LayoutTab& tab) {
+    const size_t n = std::min(tab.panes.size(), LayoutPresetCount(tab.layout));
     std::vector<Pane*> used;
     used.reserve(n);
-    for (size_t i = 0; i < n && i < tab.panes.size(); ++i)
-        used.push_back(tab.panes[i].get());
-    if (used.empty() && !tab.panes.empty()) used.push_back(tab.panes[0].get());
+    for (size_t i = 0; i < n; ++i) used.push_back(tab.panes[i].get());
     tab.root = used.empty() ? nullptr : MakePresetTree(tab.layout, used);
+    return used;
+}
+
+std::vector<Pane*> WindowTabs::VisiblePanes() const {
+    std::vector<Pane*> visible;
+    const auto* layout = Active();
+    if (!layout) return visible;
+    visible.reserve(layout->panes.size());
+    if (layout->root) layout->root->CollectPanes(visible);
+    else for (const auto& pane : layout->panes) if (pane) visible.push_back(pane.get());
+    return visible;
 }
 
 void WindowTabs::EnsureDefault() {
@@ -795,12 +844,7 @@ std::unique_ptr<SplitContainer> SplitContainer::Join(SplitOrientation orient, fl
 }
 
 void SplitContainer::CollectPanes(std::vector<Pane*>& out) const {
-    if (is_leaf) {
-        if (pane) out.push_back(pane);
-        return;
-    }
-    if (first) first->CollectPanes(out);
-    if (second) second->CollectPanes(out);
+    ForEachPane([&](Pane& item) { out.push_back(&item); });
 }
 
 size_t LayoutPresetCount(LayoutPreset preset) {
@@ -976,6 +1020,33 @@ static std::wstring DisplayPath(const std::wstring& path) {
     // Keep the UNC prefix. Dropping it turns \\server\share into a relative
     // path; breadcrumb clicks then resolve against the process CWD.
     return pulse::path::FriendlyPathText(path);
+}
+
+void CutSelection::Set(const std::vector<std::wstring>& paths) {
+    decltype(folders_) folders;
+    std::wstring_view previous;
+    Names* names = nullptr;
+    for (const auto& full : paths) {
+        const std::wstring_view path = full;
+        const auto slash = path.find_last_of(L"\\/");
+        const auto prefix = path.substr(0, slash == path.npos ? 0 : slash + 1);
+        const auto leaf = path.substr(prefix.size());
+        // Consecutive siblings share one normalization. Relative segments need their own.
+        const bool sibling = !prefix.empty() && pulse::path::IsValidFileName(leaf);
+        if (!sibling || prefix != previous) {
+            auto& group = folders[fs::ParentPath(full)];
+            if (!group) group = std::make_shared<Names>();
+            names = group.get();
+            previous = sibling ? prefix : std::wstring_view{};
+        }
+        names->emplace(leaf);
+    }
+    folders_ = std::move(folders);
+}
+
+std::shared_ptr<const CutSelection::Names> CutSelection::InFolder(const std::wstring& folder) const {
+    const auto it = folders_.find(folder);
+    return it == folders_.end() ? nullptr : it->second;
 }
 
 // ---------------------------------------------------------------------------
@@ -1827,6 +1898,7 @@ void FillPaneViewModel(ui::PaneViewModel& out, const Pane& pane, const PlacesCat
     out.projection_loading = false;
     out.projection_identity_rows = false;
     out.listing_failed = tab->listing_failed;
+    out.listing_error = tab->ListingErrorKind();
     out.search_retaining_results = tab->search_retaining_results;
     out.can_go_back = tab->CanGoBack();
     out.can_go_forward = tab->CanGoForward();
@@ -1963,43 +2035,39 @@ std::wstring LayoutTabTitle(const LayoutTab& tab) {
     return name;
 }
 
-void FillWindowTabStrip(ui::WindowViewModel& vm, const WindowTabs& tabs) {
+void FillWindowTabStrip(ui::WindowViewModel& vm, const WindowTabs& tabs, std::span<const int> order) {
     vm.tab_groups.clear();
-    vm.tabs.clear();
     vm.tab_groups.reserve(tabs.tab_groups.size());
-    for (const auto& g : tabs.tab_groups) {
-        ui::TabGroupView gv;
-        gv.id = g.id;
-        gv.name = g.name;
-        gv.color_rgb = g.color_rgb;
-        gv.collapsed = g.collapsed;
-        vm.tab_groups.push_back(std::move(gv));
-    }
+    for (const auto& group : tabs.tab_groups)
+        vm.tab_groups.push_back({group.id, group.name, group.color_rgb, group.collapsed});
+
+    vm.tabs.clear();
     vm.tabs.reserve(tabs.items.size());
-    for (size_t i = 0; i < tabs.items.size(); ++i) {
-        ui::TabView tv;
-        tv.identity = tabs.items[i].get();
-        tv.title = LayoutTabTitle(*tabs.items[i]);
-        const Tab* active_folder = tabs.items[i]->ActiveFolder();
-        tv.is_home = active_folder && active_folder->current_path == MakeHomePath();
-        std::wstring kind;
-        tv.is_settings = active_folder && ParsePulsePath(active_folder->current_path, &kind, nullptr) && kind == L"settings";
-        tv.active = i == tabs.active;
-        tv.pinned = tabs.items[i]->pinned;
-        tv.marker_rgb = tabs.items[i]->marker_rgb;
-        if (tabs.items[i]->tab_group != 0) {
-            for (size_t gi = 0; gi < tabs.tab_groups.size(); ++gi) {
-                if (tabs.tab_groups[gi].id == tabs.items[i]->tab_group) {
-                    tv.group = static_cast<int>(gi);
-                    tv.color_rgb = tabs.tab_groups[gi].color_rgb;
-                    tv.hidden = tabs.tab_groups[gi].collapsed;
-                    break;
-                }
-            }
-        }
-        vm.tabs.push_back(std::move(tv));
-    }
     vm.active_tab = static_cast<int>(tabs.active);
+    for (size_t pos = 0; pos < tabs.items.size(); ++pos) {
+        const size_t index = order.empty() ? pos : static_cast<size_t>(order[pos]);
+        const auto& layout = *tabs.items[index];
+        auto& tab = vm.tabs.emplace_back();
+        tab.identity = &layout;
+        tab.title = LayoutTabTitle(layout);
+        const Tab* folder = layout.ActiveFolder();
+        tab.is_home = folder && folder->current_path == MakeHomePath();
+        std::wstring kind;
+        tab.is_settings = folder && ParsePulsePath(folder->current_path, &kind, nullptr) && kind == L"settings";
+        tab.active = index == tabs.active;
+        if (tab.active) vm.active_tab = static_cast<int>(pos);
+        tab.pinned = layout.pinned;
+        tab.marker_rgb = layout.marker_rgb;
+        if (!layout.tab_group) continue;
+        for (size_t gi = 0; gi < tabs.tab_groups.size(); ++gi) {
+            const auto& group = tabs.tab_groups[gi];
+            if (group.id != layout.tab_group) continue;
+            tab.group = static_cast<int>(gi);
+            tab.color_rgb = group.color_rgb;
+            tab.hidden = group.collapsed;
+            break;
+        }
+    }
 }
 
 ui::WindowViewModel BuildWindowViewModel(const Pane& pane,

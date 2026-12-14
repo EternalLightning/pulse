@@ -10,6 +10,7 @@
 #include "app_input.h"
 #include "app_navigation.h"
 #include "drive_label_rename.h"
+#include "link_creation_tool.h"
 #include "locked_operation_prompt.h"
 #include "permission_operation_prompt.h"
 #include "../ui/lumatext_renderer.h"
@@ -102,8 +103,7 @@ void HandleOperationNotification(AppState& s, HWND hwnd) {
                 const std::wstring parent = fs::ParentPath(destination);
                 if (!parent.empty()) s.store.MarkDirty(parent);
             }
-            if (completed.type == ops::OpType::CreateFolder ||
-                completed.type == ops::OpType::CreateTextFile) {
+            if (ops::IsCreateOperation(completed.type)) {
                 for (const auto& source : completed.sources)
                     QueueCreatedItemReveal(s, source);
             } else if (completed.type == ops::OpType::Copy) {
@@ -374,7 +374,7 @@ void HandleClipboardPasteResult(AppState& s, WPARAM cookie) {
                 !s.appPrefs.staging_tray_enabled || s.tray.batches().empty() ||
                 result.tray_revision != s.tray.AvailabilityRevision()) continue;
             const size_t idx = s.tray.batches().size() - 1;
-            if (s.tray.batches()[idx].move_intent) s.cutPaths.clear();
+            if (s.tray.batches()[idx].move_intent) s.cutSelection.Clear();
             ReleaseTrayBatch(s, idx);
             continue;
         }
@@ -385,7 +385,7 @@ void HandleClipboardPasteResult(AppState& s, WPARAM cookie) {
         for (auto& p : cb.paths) req.sources.push_back(fs::NormalizePath(p));
         if (cb.sequence == GetClipboardSequenceNumber() &&
             SubmitWithConflictResolution(s, std::move(req)) && cb.cut) {
-            s.cutPaths.clear();
+            s.cutSelection.Clear();
             if (s.pendingCutClipboardSequence != cb.sequence) {
                 s.pendingCutClipboardSequence = cb.sequence;
                 s.pendingCutClipboardPaths = std::move(cb.paths);
@@ -482,7 +482,8 @@ void CollectToTray(AppState& s, bool move_intent) {
     if (!paths.empty()) {
         if (s.appPrefs.staging_tray_enabled) s.tray.Collect(paths, move_intent);
         // Mirror the cut state onto the list rows (ui.md §5.2 rule 6).
-        s.cutPaths = move_intent ? paths : std::vector<std::wstring>{};
+        if (move_intent) s.cutSelection.Set(paths);
+        else s.cutSelection.Clear();
         // Interop with Explorer: mirror the collection onto the system clipboard.
         std::vector<std::wstring> cbPaths;
         cbPaths.reserve(paths.size());
@@ -549,6 +550,23 @@ void ShowBatchRename(AppState& s) {
     if (!req.new_names.empty()) tab->pending_selected_name = req.new_names.front();
     s.ops.Submit(std::move(req));
 }
+static void ReleaseRenameHint(AppState& s, const std::wstring& source_path, const std::wstring& new_name,
+                              const ops::NameInput* input) {
+    ForEachPane(s, [&](app::Pane& pane) {
+        auto* tab = pane.ActiveTab();
+        if (!tab || (input && (tab->network_identity != input->origin ||
+            tab->navigation_revision != input->navigation))) return;
+        if (!tab->FlatView() && !path::EqualInsensitive(tab->current_path, fs::ParentPath(source_path))) return;
+        const auto source = tab->FlatView() ? fs::NormalizePath(source_path)
+            : std::wstring(PathFindFileNameW(source_path.c_str()));
+        const auto target = tab->FlatView() ? source.substr(0, source.find_last_of(L"\\/") + 1) + new_name : new_name;
+        // Only the confirmed result may redirect the current selection.
+        if (std::erase_if(tab->held_renames, [&](const auto& hint) {
+                return hint.old_name == source && hint.new_name == target;
+            }) && tab->pending_selected_name == target) CaptureListingSelection(*tab);
+    });
+}
+
 void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
     s.ui_schedule.operation_window_due = 0;
     UpdateOperationCenter(s);
@@ -562,8 +580,29 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
         s.ui_schedule.operation_window_due = GetTickCount64() + static_cast<uint64_t>(
             std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
     };
+    auto name_conflict = s.ops.TakeNameConflict();
     const ops::OpStatus status = s.ops.Status();
     s.operationWindow->Update(status);
+
+    if (name_conflict && !s.exit_requested && IsWindowVisible(s.hwnd)) {
+        using I = l10n::StringId;
+        auto& request = name_conflict->request;
+        const auto type = request.type;
+        if (type == ops::OpType::Rename)
+            ReleaseRenameHint(s, request.sources.front(), request.new_name, request.name_input.get());
+        if (name_conflict->task_id == status.task_id) {
+            s.operationDismissedTaskId = name_conflict->task_id;
+            if (ops::IsCreateOperation(type)) s.pendingRenameName.clear();
+        }
+        const auto title = type == ops::OpType::PasteAsFile ? I::PasteAsFileFailed
+            : type == ops::OpType::CreateFolder ? I::CannotCreateFolder
+            : type == ops::OpType::Rename ? I::CannotRename : I::CannotCreateTextFile;
+        const bool arbitrary_file = type == ops::OpType::CreateTextFile && !request.name_input->text_document;
+        s.notification_toast.ShowError(s.hwnd, arbitrary_file ? l10n::Pick(L"无法新建文件", L"Cannot create file")
+            : l10n::Get(title), l10n::Get(I::RenameTargetExists),
+            l10n::Pick(L"改名重试…", L"Try another name…"),
+            [&s, retry = std::move(request)]() mutable { RetryItemName(s, std::move(retry)); });
+    }
 
     if (s.permissionOperationPromptActive || (!status.active &&
         status.phase == ops::OpPhase::Failed && status.elevation_retry_available &&
@@ -585,25 +624,15 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
             conflict && conflict->token != s.conflictUiToken) {
             s.conflictUiToken = conflict->token;
             if (conflict->rename) {
-                ForEachPane(s, [&](app::Pane& pane) {
-                    auto* tab = pane.ActiveTab();
-                    if (!tab) return;
-                    const auto source = tab->FlatView() ? fs::NormalizePath(conflict->source)
-                        : std::wstring(PathFindFileNameW(conflict->source.c_str()));
-                    const auto target = tab->FlatView() ? fs::NormalizePath(conflict->destination)
-                        : std::wstring(PathFindFileNameW(conflict->destination.c_str()));
-                    if (!tab->FlatView() && !path::EqualInsensitive(tab->current_path, fs::ParentPath(conflict->source)))
-                        return;
-                    // Only the confirmed result may redirect the current selection.
-                    if (std::erase_if(tab->held_renames, [&](const auto& hint) {
-                            return hint.old_name == source && hint.new_name == target;
-                        }) && tab->pending_selected_name == target) CaptureListingSelection(*tab);
-                });
+                ReleaseRenameHint(s, conflict->source, PathFindFileNameW(conflict->destination.c_str()),
+                                  conflict->name_input.get());
             }
             const auto decision = ui::PromptFileConflict(s.hwnd, *conflict, s.darkMode, s.accentColor);
-            if (const auto* single = std::get_if<ui::ConflictDialogResult>(&decision))
-                s.ops.ResolveConflict(conflict->token, single->choice, single->apply_to_all);
-            else
+            if (const auto* single = std::get_if<ui::ConflictDialogResult>(&decision)) {
+                const auto name = single->choice == ops::ConflictChoice::EditName
+                    ? EditConflictingName(s, *conflict) : std::wstring{};
+                s.ops.ResolveConflict(conflict->token, single->choice, single->apply_to_all, name);
+            } else
                 s.ops.ResolveConflicts(conflict->token, std::get<std::vector<ops::ConflictResolution>>(decision));
         }
     }
@@ -647,8 +676,12 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
             else wake_at(hide_at);
         }
     } else if (status.phase == ops::OpPhase::Failed) {
-        const bool simple = status.type == ops::OpType::CreateFolder
-                         || status.type == ops::OpType::CreateTextFile
+        // The link form owns the error and recovery paths, including when its tab is hidden.
+        if (IsLinkMigrationTask(s, status.task_id)) {
+            if (s.operationWindow->IsVisible()) s.operationWindow->Hide();
+            return;
+        }
+        const bool simple = ops::IsCreateOperation(status.type)
                          || status.type == ops::OpType::Rename
                          || status.type == ops::OpType::BatchRename;
         if (simple) {
@@ -656,12 +689,12 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
             if (status.task_id == 0 || status.task_id == s.operationDismissedTaskId)
                 return;
             s.operationDismissedTaskId = status.task_id;
-            if (status.type == ops::OpType::CreateFolder ||
-                status.type == ops::OpType::CreateTextFile)
+            if (ops::IsCreateOperation(status.type))
                 s.pendingRenameName.clear();
             const bool folder = status.type == ops::OpType::CreateFolder;
-            const bool file = status.type == ops::OpType::CreateTextFile;
+            const bool file = status.type == ops::OpType::CreateTextFile || status.type == ops::OpType::PasteAsFile;
             const std::wstring title = l10n::Get(folder ? l10n::StringId::CannotCreateFolder
+                : status.type == ops::OpType::PasteAsFile ? l10n::StringId::PasteAsFileFailed
                 : file ? l10n::StringId::CannotCreateTextFile : l10n::StringId::CannotRename);
             std::wstring message;
             const std::wstring& err = status.last_error;
@@ -672,8 +705,7 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
                 message = l10n::Get(folder || file
                     ? l10n::StringId::FolderNoWritePermission
                     : l10n::StringId::RenameNoPermission);
-            } else if (failure == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) ||
-                       failure == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)) {
+            } else if (ops::IsNameCollision(failure)) {
                 message = l10n::Get(l10n::StringId::RenameTargetExists);
             } else if (failure == HRESULT_FROM_WIN32(ERROR_INVALID_NAME)) {
                 message = l10n::Get(l10n::StringId::InvalidName);

@@ -18,9 +18,11 @@
 //   RecycleDelete -> undo = restore the original paths from $Recycle.Bin
 //   RealDelete    -> never recorded, not undoable.
 #pragma once
+#include "clipboard_content.h"
 #include "delete_service.h"
 #include "destination_guard.h"
 #include "file_lock_owner.h"
+#include "name_input.h"
 #include "operation_conflict.h"
 #include "operation_status.h"
 #include "recycle_undo_validation.h"
@@ -83,6 +85,15 @@ struct OpRequest {
     std::vector<RecycleUndoIdentity> recycle_undo_identities; // in-session worker proof, never persisted
     std::vector<FileIdentity> undo_produced_identities; // historical identities aligned with inverse sources
     std::vector<std::wstring> undo_cleanup_directories; // pending empty-directory cleanup; never rescan descendants
+    ClipboardContent clipboard_content; // PasteAsFile, session only
+    std::shared_ptr<const NameInput> name_input; // Explicit user input only, never journaled.
+    // Single-item move with a link at the original path. Never replay as a plain move.
+    std::function<void(HRESULT, std::wstring)> link_migration_completed;
+};
+
+struct NameConflict {
+    uint64_t task_id = 0;
+    OpRequest request;
 };
 
 // Session-only snapshot of an untouched Shell request; never journaled.
@@ -202,7 +213,8 @@ public:
     bool PauseTask(uint64_t task_id);
     bool ResumeTask(uint64_t task_id);
     std::optional<ConflictItemInfo> PendingConflict() const;
-    void ResolveConflict(uint64_t token, ConflictChoice choice, bool apply_to_all);
+    void ResolveConflict(uint64_t token, ConflictChoice choice, bool apply_to_all, std::wstring name = {});
+    std::optional<NameConflict> TakeNameConflict();
     bool ResolveConflicts(uint64_t token, const std::vector<ConflictResolution>& rows);
     std::vector<TransferOutcome> DrainTransferOutcomes();
     bool CanResumeTransfer(uint64_t task_id) const;
@@ -269,6 +281,11 @@ public:
 
     OpStatus Status() const;
     // Session-only task snapshots; reading and clearing never touch the filesystem.
+    struct TaskActivity {
+        int count = 0;
+        bool failed = false;
+    };
+    TaskActivity GetTaskActivity() const { return CollectTasks(nullptr); }
     std::vector<OpStatus> TaskStatuses() const;
     void ClearFinishedTasks();
     std::vector<CompletedOperation> DrainCompletions();
@@ -389,12 +406,15 @@ private:
     void OnShellDone(uint32_t id, ShellCompletion result);
     bool WaitShellDone(uint32_t id, ShellCompletion& result);
     bool DispatchShellOperation(ipc::ShellOperationRequest request, ShellCompletion& result);
-    ConflictChoice WaitForRenameConflict(ConflictItemInfo info);
+    ConflictChoice WaitForRenameConflict(ConflictItemInfo info, std::wstring& name);
+    void CaptureNameConflictLocked(const OpRequest& req, uint64_t task_id, const NameRetryAnchor& anchor);
+    void RunPasteAsFile(const OpRequest& req, uint64_t task_id);
     void RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
         const FileIdentity* rename_identity = nullptr,
         const std::vector<FileIdentity>* continuation_identities = nullptr);
     void RunTransfer(const OpRequest& req, uint64_t task_id,
                      const std::vector<TransferPlanEntry>& prior_plan = {});
+    void RunLinkMigration(const OpRequest& req);
     void ExecuteFileOperation(QueueItem& item);
     void RunElevatedDriveLabel(const QueueItem& item);
     void RunFolderAction(const OpRequest& req, uint64_t task_id);
@@ -406,6 +426,7 @@ private:
                                          const std::vector<std::wstring>& actual);
     bool PrepareLockRetry(QueueItem& item);
     bool CaptureElevationFailure(QueueItem retry, HRESULT error, const std::wstring& failed_item);
+    TaskActivity CollectTasks(std::vector<OpStatus>* tasks) const;
     void SetStatus(const std::function<void(OpStatus&)>& fn);
     bool MatchesActiveTransferLocked(uint64_t task_id) const;
     void RememberFinishedTaskLocked(bool allow_new);
@@ -443,6 +464,7 @@ private:
     std::optional<QueueItem> active_item_;
     std::optional<QueueItem> lock_retry_;
     std::optional<QueueItem> elevation_retry_;
+    std::optional<NameConflict> name_conflict_;
     bool shell_elevation_authorized_ = false; // operation worker only; scoped to a consented retry
     std::atomic<bool> lock_retry_active_{false};
     std::atomic<bool> lock_retry_cancel_{false};
@@ -487,6 +509,7 @@ private:
     uint64_t next_conflict_token_ = 1;
     uint64_t resolved_conflict_token_ = 0;
     ConflictChoice resolved_conflict_choice_ = ConflictChoice::Cancel;
+    std::wstring resolved_conflict_name_;
     bool resolved_conflict_apply_all_ = false;
     std::vector<ConflictResolution> resolved_conflict_rows_;
 

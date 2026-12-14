@@ -8,9 +8,10 @@
 #include "../common/user_storage.h"
 #include "../ui/ui_renderer_internal.h"
 #include "snapshot_output.h"
+#include "link_migration_cases.h"
 #include <array>
 
-int RunSettingsInputCases() {
+int RunSettingsInputCases(bool migration_only = false) {
     using namespace pulse;
     using H = ui::HitTestResult;
     if (FAILED(OleInitialize(nullptr))) return 2;
@@ -69,6 +70,19 @@ int RunSettingsInputCases() {
     app::SettingsController::UiCallbacks callbacks;
     callbacks.apply_effects = [&](app::SettingsEffect effect) { ApplySettingsEffects(state, effect); };
     state.settings.BindUi(state.appPrefs, state.ctxMenuPrefs, state.index, state.networkIndex, std::move(callbacks));
+    const auto finish = [&] {
+        CancelSettingsPointer(state);
+        state.settings.ResetUi();
+        state.renderer.SetCompositor(nullptr); state.compositor.Shutdown();
+        DestroyWindow(state.hwnd); state.hwnd = nullptr;
+        owned.reset(); OleUninitialize();
+        std::cout << "[SUMMARY] " << checks - failures << " PASS / " << failures << " FAIL\n";
+        return failures ? 1 : 0;
+    };
+    if (migration_only) {
+        RunLinkMigrationCases(state, output, check);
+        return finish();
+    }
     auto rect = [&] {
         return D2D1::RectF(0, 0, static_cast<float>(state.compositor.Width()),
             static_cast<float>(state.compositor.Height()));
@@ -239,7 +253,10 @@ int RunSettingsInputCases() {
     state.duplicateScan.groups.clear(); ++state.duplicateScan.result_epoch;
     state.duplicateScan.scanning = true;
     state.settings_input = {};
-    for (int i = 0; i < 10; ++i) HandleSettingsKey(state, VK_TAB, 0);
+    std::vector<int> visible_pages;
+    for (int i = 0; i < ui::kSettingsNavCount; ++i)
+        if (i != 5) visible_pages.push_back(i); // System menu is an alias inside the context-menu page.
+    for (size_t i = 0; i <= visible_pages.size(); ++i) HandleSettingsKey(state, VK_TAB, 0);
     check(state.settings_input.focus.region == H::SettingsDupCancel,
         "Tab skips every disabled duplicate option and scan button while scanning");
     const auto vm_scanning = BuildVm(state, false);
@@ -273,9 +290,10 @@ int RunSettingsInputCases() {
 
     page(6);
     auto base = BuildVm(state, false);
-    base.dup_groups = {{L"Fixture duplicates", {
+    const ui::DuplicateGroupView duplicate_group{L"Fixture duplicates", {
         {L"first.txt", duplicate.files[0].path, L"", true},
-        {L"second.txt", duplicate.files[1].path, L"", false}}}};
+        {L"second.txt", duplicate.files[1].path, L"", false}}};
+    base.dup_groups = std::make_shared<const ui::DuplicateGroupList>(1, duplicate_group);
     base.settings_index_service = true;
     base.settings_index_volumes = {{L"fixture-volume", L"Fixture drive", L"", L"",
         ui::fluent::BadgeKind::Neutral, true, true, false, 0}};
@@ -296,17 +314,18 @@ int RunSettingsInputCases() {
             auto vm = base; vm.settings_page = value; vm.settings_scroll = 0;
             const auto enumerated = state.renderer.SettingsControls(vm, bounds);
             const auto content = state.renderer.SettingsContentBounds(vm, bounds);
-            check(enumerated.size() > 9, "each settings page exposes navigation and real body controls");
-            size_t nav_count = 0;
+            check(enumerated.size() > visible_pages.size(), "each settings page exposes navigation and real body controls");
+            std::vector<int> navigation;
             for (const auto& target : enumerated) {
                 const auto& r = target.control_bounds;
                 check(std::isfinite(r.left) && std::isfinite(r.top) && r.right > r.left && r.bottom > r.top,
                     "all enumerated focus bounds are finite and nonempty");
-                if (target.region == H::SettingsNav) { ++nav_count; continue; }
+                if (target.region == H::SettingsNav) { navigation.push_back(target.index); continue; }
                 check(r.left >= content.left - 0.5f && r.right <= content.right + 0.5f,
                     "body focus bounds stay inside the narrow and wide content columns");
             }
-            check(nav_count == 9, "navigation enumerates the nine visible destinations without the hidden system-menu alias");
+            std::sort(navigation.begin(), navigation.end());
+            check(navigation == visible_pages, "navigation lists each visible page once without the system-menu alias");
         }
     }
     state.renderer.SetScale(1); state.compositor.RecreateTextFormats(1); state.renderer.InvalidateTypography();
@@ -320,7 +339,7 @@ int RunSettingsInputCases() {
         "migration and pending volume states filter disabled index controls");
     auto duplicate_vm = base; duplicate_vm.settings_page = 4; duplicate_vm.settings_scroll = 0;
     duplicate_vm.dup_scanning = false;
-    duplicate_vm.dup_groups.resize(4, base.dup_groups.front());
+    duplicate_vm.dup_groups = std::make_shared<const ui::DuplicateGroupList>(4, duplicate_group);
     const auto duplicate_controls = state.renderer.SettingsControls(duplicate_vm, rect());
     const auto lower_keep = find(duplicate_controls, H::SettingsDupKeep, 3, 1);
     check(lower_keep.region == H::SettingsDupKeep && lower_keep.control_bounds.top > rect().bottom,
@@ -417,11 +436,5 @@ int RunSettingsInputCases() {
         }
     }
 
-    CancelSettingsPointer(state);
-    state.settings.ResetUi();
-    state.renderer.SetCompositor(nullptr); state.compositor.Shutdown();
-    DestroyWindow(state.hwnd); state.hwnd = nullptr;
-    owned.reset(); OleUninitialize();
-    std::cout << "[SUMMARY] " << checks - failures << " PASS / " << failures << " FAIL\n";
-    return failures ? 1 : 0;
+    return finish();
 }

@@ -2,6 +2,7 @@
 // Pulse project; see LICENSE and NOTICE for licensing and attribution.
 #include "../common/windows_compat.h"
 #include "../common/localization.h"
+#include "../ops/name_input.h"
 #include "../ui/file_operation_dialog.h"
 #include "../ui/notification_toast.h"
 #include "../ui/dialog_style.h"
@@ -14,6 +15,10 @@
 
 namespace pulse::ui {
 struct NotificationToastTestPeer {
+    static void AdvanceLifetime(HWND owner, NotificationToast& toast, ULONGLONG milliseconds) {
+        toast.last_tick_ = GetTickCount64() - milliseconds;
+        toast.HandleMessage(owner, WM_TIMER, NotificationToast::timer, 0);
+    }
     static bool Overflow(const NotificationToast& toast) { return toast.overflow_; }
     static bool Focused(const NotificationToast& toast) { return toast.details_focus_; }
     static D2D1_RECT_F Details(const NotificationToast& toast) { return toast.details_; }
@@ -73,6 +78,91 @@ void Snapshot(HWND dialog, const std::filesystem::path& output) {
     Check(SendMessageW(dialog, ui::kConfirmSnapshotMessage, 0,
         reinterpret_cast<LPARAM>(path.c_str())) != 0, "capture composed modal");
 }
+
+void CheckNameRetry(HWND owner, const std::filesystem::path& output) {
+    for (const bool dark : {false, true}) {
+        l10n::SetLanguage(dark ? L"zh-CN" : L"en-US");
+        const int dpi = dark ? 144 : 96;
+        const auto scale = dpi / 96.0f;
+        const auto theme = ui::MakeTheme(dark, ui::HexColor(0x0078D4));
+        ops::ConflictItemInfo conflict;
+        conflict.rename = true;
+        conflict.name_input = std::make_shared<ops::NameInput>();
+        conflict.source = L"E:\\fixture\\source.txt";
+        conflict.destination = L"E:\\fixture\\existing.txt";
+        for (const int action : {0, 1, 2}) {
+            const auto timer = ArmModal(L"PulseFileConflictWindow", [&](HWND dialog) {
+                RECT rect{};
+                GetWindowRect(dialog, &rect);
+                SendMessageW(dialog, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&rect));
+                RECT client{};
+                GetClientRect(dialog, &client);
+                Check(client.bottom == MulDiv(428, dpi, 96), "manual rename adds a third command at current DPI");
+                if (action == 0) {
+                    Snapshot(dialog, output / (dark ? L"retry-conflict-dark.png" : L"retry-conflict-light.png"));
+                    SendMessageW(dialog, WM_KEYDOWN, VK_RETURN, 0);
+                } else if (action == 1) {
+                    SendMessageW(dialog, WM_KEYDOWN, VK_TAB, 0);
+                    SendMessageW(dialog, WM_KEYDOWN, VK_TAB, 0);
+                    SendMessageW(dialog, WM_KEYDOWN, VK_RETURN, 0);
+                } else {
+                    const auto point = MAKELPARAM(MulDiv(140, dpi, 96), MulDiv(214, dpi, 96));
+                    SendMessageW(dialog, WM_LBUTTONDOWN, MK_LBUTTON, point);
+                    SendMessageW(dialog, WM_LBUTTONUP, 0, point);
+                }
+                if (IsWindow(dialog)) SendMessageW(dialog, WM_CLOSE, 0, 0);
+            });
+            const auto result = ui::ShowFileConflictDialog(owner, conflict, dark, theme.accent);
+            KillTimer(nullptr, timer);
+            Check(modal_seen && result.choice == (action ? ops::ConflictChoice::EditName : ops::ConflictChoice::Cancel),
+                "default Enter cancels and keyboard or mouse can explicitly edit the name");
+        }
+        ui::Compositor compositor;
+        Check(compositor.Init(owner), "create a name conflict toast compositor");
+        if (!compositor.Dc()) continue;
+        compositor.RecreateTextFormats(scale);
+        ui::NotificationToast toast;
+        toast.SetMotionEnabled(false);
+        int attempts = 0;
+        const auto show = [&] {
+            toast.ShowError(owner, l10n::Get(l10n::StringId::PasteAsFileFailed),
+                l10n::Get(l10n::StringId::RenameTargetExists), l10n::Pick(L"改名重试…", L"Try another name…"),
+                [&] { ++attempts; });
+            compositor.Dc()->BeginDraw();
+            compositor.Dc()->Clear(theme.bg);
+            toast.Draw(compositor, theme, scale, false);
+            compositor.Dc()->EndDraw();
+        };
+        show();
+        ui::NotificationToastTestPeer::AdvanceLifetime(owner, toast, 60000);
+        Check(toast.IsVisible() && !attempts, "an unanswered retry survives a minute without hover or focus");
+        const auto button = ui::NotificationToastTestPeer::Details(toast);
+        Check(!ui::NotificationToastTestPeer::Overflow(toast) && button.right > button.left &&
+            button.top > toast.Bounds().top + 64 * scale && button.bottom <= toast.Bounds().bottom,
+            "the retry button fits below the complete error");
+        Check(bench::SaveSnapshot(compositor, output / (dark ? L"retry-toast-dark.png" : L"retry-toast-light.png")),
+            "capture the retry toast");
+        Check(toast.HandleMessage(owner, WM_KEYDOWN, VK_F6, 0) && ui::NotificationToastTestPeer::Focused(toast) &&
+            toast.HandleMessage(owner, WM_KEYDOWN, VK_RETURN, 0) && attempts == 1 && !toast.IsVisible(),
+            "F6 and Enter invoke retry once and dismiss the old toast");
+        show();
+        const auto point = MAKELPARAM(static_cast<WORD>((button.left + button.right) / 2),
+            static_cast<WORD>((button.top + button.bottom) / 2));
+        toast.HandleMessage(owner, WM_LBUTTONDOWN, MK_LBUTTON, point);
+        toast.HandleMessage(owner, WM_LBUTTONUP, 0, point);
+        Check(attempts == 2 && !toast.IsVisible(), "the visible button invokes the same retry action by mouse");
+        show();
+        toast.HandleMessage(owner, WM_KEYDOWN, VK_ESCAPE, 0);
+        Check(!toast.HandleMessage(owner, WM_KEYDOWN, VK_RETURN, 0) && attempts == 2, "Escape discards the retry");
+        show();
+        toast.ShowError(owner, L"Other", L"New error");
+        Check(!toast.HandleMessage(owner, WM_KEYDOWN, VK_F6, 0) && attempts == 2, "a new toast drops the old action");
+        ui::NotificationToastTestPeer::AdvanceLifetime(owner, toast, 3000);
+        Check(toast.IsVisible(), "an ordinary error remains visible before its timeout");
+        ui::NotificationToastTestPeer::AdvanceLifetime(owner, toast, 3000);
+        Check(!toast.IsVisible() && attempts == 2, "the ordinary replacement still expires after six seconds");
+    }
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -93,6 +183,12 @@ int wmain(int argc, wchar_t** argv) {
     if (!owner) { CoUninitialize(); return 1; }
     const std::filesystem::path output = L"bench_data/popup-operation-style";
     if (!bench::StreamSnapshots()) std::filesystem::create_directories(output);
+    if (argc == 2 && std::wcscmp(argv[1], L"--name-retry") == 0) {
+        CheckNameRetry(owner, output);
+        DestroyWindow(owner);
+        CoUninitialize();
+        return failures ? 1 : 0;
+    }
     if (rename_only) {
         {
             ui::FileOperationWindow window;

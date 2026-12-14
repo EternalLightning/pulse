@@ -13,17 +13,22 @@
 namespace pulse::ui {
 struct TooltipMotionUiTest {
     static bool RunLayout(Compositor& compositor, const std::filesystem::path& root) {
-        int failures = Run();
+        bool passed = true;
+        std::wstring scenario = L"motion";
         const auto check = [&](bool ok, const char* label) {
-            std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", label);
-            failures += !ok;
+            if (!ok) {
+                std::printf("[FAIL] tooltip %ls: %s\n", scenario.c_str(), label);
+                passed = false;
+            }
         };
+        CheckMotion(check);
         MainRenderer renderer;
         renderer.SetCompositor(&compositor);
         renderer.motion_enabled_ = false;
-        for (float scale : {1.0f, 1.5f, 2.0f}) for (bool dark : {false, true}) {
+        for (float scale : {1.0f, 1.5f, 2.0f}) {
             renderer.SetScale(scale);
             compositor.RecreateTextFormats(scale);
+            const auto percent = std::to_wstring(static_cast<int>(scale * 100));
             for (int width : {380, 1100}) {
                 const auto rect = D2D1::RectF(0, 0, width * scale, 560 * scale);
                 compositor.Resize(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
@@ -33,7 +38,9 @@ struct TooltipMotionUiTest {
                 vm.tooltip_x = rect.right - 12 * scale;
                 vm.tooltip_y = rect.bottom - 12 * scale;
                 vm.hover_region = HitTestResult::TrayCard;
+                const auto size = std::to_wstring(width) + L"-" + percent;
                 for (bool status : {false, true}) {
+                    scenario = (status ? L"status-" : L"layout-") + size;
                     ComPtr<IDWriteTextLayout> layout;
                     const auto bounds = MakeTooltipLayout(compositor.DwriteFactory(), compositor.SmallFormat(),
                         vm.tooltip_text, scale, rect, vm.tooltip_x, vm.tooltip_y, 32 * scale, status, &layout);
@@ -44,10 +51,11 @@ struct TooltipMotionUiTest {
                         "tooltip stays within narrow and high-DPI window bounds");
                     check(metrics.lineCount >= 4 && metrics.height <= bounds.bottom - bounds.top - 12 * scale + 1,
                         "all wrapped tooltip lines fit the measured surface");
-                    check(!status || bounds.bottom <= rect.bottom - 40 * scale,
-                        "status tooltip remains above the status bar");
+                    if (status) check(bounds.bottom <= rect.bottom - 40 * scale,
+                                      "status tooltip remains above the status bar");
                 }
                 {
+                    scenario = L"oversized-" + size;
                     ComPtr<IDWriteTextLayout> layout;
                     const auto bounds = MakeTooltipLayout(compositor.DwriteFactory(), compositor.SmallFormat(),
                         std::wstring(3000, L'长'), scale, rect, vm.tooltip_x, vm.tooltip_y, 0, false, &layout);
@@ -58,45 +66,53 @@ struct TooltipMotionUiTest {
                         layout->GetMaxHeight() <= rect.bottom - 28 * scale,
                         "oversized unbroken tooltip is window-bounded with an explicit ellipsis");
                 }
-                auto* dc = compositor.Dc();
-                const auto theme = MakeTheme(dark, HexColor(0x0078D4));
-                dc->BeginDraw(); dc->Clear(theme.bg);
-                renderer.DrawTooltip(vm, rect, theme);
-                check(SUCCEEDED(dc->EndDraw()), "draw wrapped tooltip with production renderer");
-                const auto name = std::wstring(dark ? L"dark-" : L"light-") + std::to_wstring(width) +
-                    L"-" + std::to_wstring(static_cast<int>(scale * 100));
-                check(WriteAnimationSnapshot(compositor, root / (name + L"-tooltip.png")), "capture wrapped tooltip");
+                for (bool dark : {false, true}) {
+                    scenario = (dark ? L"dark-" : L"light-") + size + L"-tooltip.png";
+                    vm.tooltip_x = rect.right - 12 * scale;
+                    vm.tooltip_y = rect.bottom - 12 * scale;
+                    auto* dc = compositor.Dc();
+                    const auto theme = MakeTheme(dark, HexColor(0x0078D4));
+                    dc->BeginDraw(); dc->Clear(theme.bg);
+                    renderer.DrawTooltip(TooltipTarget::FromWindow(vm), rect, theme, 0);
+                    check(SUCCEEDED(dc->EndDraw()), "draw wrapped tooltip with production renderer");
+                    check(WriteAnimationSnapshot(compositor, root / scenario), "capture wrapped tooltip");
+                    ComPtr<IDWriteTextLayout> previous;
+                    if (renderer.tooltip_layout_.get()) renderer.tooltip_layout_->QueryInterface(IID_PPV_ARGS(&previous));
+                    vm.tooltip_x = vm.tooltip_y = 0;
+                    dc->BeginDraw();
+                    renderer.DrawTooltip(TooltipTarget::FromWindow(vm), rect, theme, 1);
+                    check(SUCCEEDED(dc->EndDraw()) && previous.get() && previous.get() == renderer.tooltip_layout_.get() &&
+                        renderer.tooltip_bounds_.top == 18.0f * scale && renderer.tooltip_bounds_.left <= 12.0f * scale,
+                        "pointer movement repositions the same wrapped layout without restarting the tooltip");
+                }
             }
-            // A remove badge dismisses a staged reference and uses a neutral hover.
-            const auto rect = D2D1::RectF(0, 0, 380 * scale, 560 * scale);
-            compositor.Resize(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
-            WindowViewModel vm; vm.dark = dark;
-            TrayCardView card; card.name = L"项目报告.txt"; card.folder = L"C:\\Documents\\项目资料";
-            card.hover = 1; vm.tray_deck.cards.push_back(card);
-            vm.tray_deck.live_count = vm.tray_deck.total_count = vm.tray_deck.batch_count = 1;
-            vm.hover_region = HitTestResult::TrayItemRemove;
-            auto* dc = compositor.Dc(); const auto theme = MakeTheme(dark, HexColor(0x0078D4));
-            dc->BeginDraw(); dc->Clear(theme.bg); renderer.DrawTrayDeck(vm, rect, theme);
-            check(SUCCEEDED(dc->EndDraw()), "draw neutral staging remove badge");
-            const auto name = std::wstring(dark ? L"dark-" : L"light-") +
-                std::to_wstring(static_cast<int>(scale * 100)) + L"-staging.png";
-            check(WriteAnimationSnapshot(compositor, root / name), "capture compact staging typography and remove badge");
+            for (bool dark : {false, true}) {
+                scenario = (dark ? L"dark-" : L"light-") + percent + L"-staging.png";
+                // A remove badge dismisses a staged reference and uses a neutral hover.
+                const auto rect = D2D1::RectF(0, 0, 380 * scale, 560 * scale);
+                compositor.Resize(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
+                WindowViewModel vm; vm.dark = dark;
+                TrayCardView card; card.name = L"项目报告.txt"; card.folder = L"C:\\Documents\\项目资料";
+                card.hover = 1; vm.tray_deck.cards.push_back(card);
+                vm.tray_deck.live_count = vm.tray_deck.total_count = vm.tray_deck.batch_count = 1;
+                vm.hover_region = HitTestResult::TrayItemRemove;
+                auto* dc = compositor.Dc(); const auto theme = MakeTheme(dark, HexColor(0x0078D4));
+                dc->BeginDraw(); dc->Clear(theme.bg); renderer.DrawTrayDeck(vm, rect, theme);
+                check(SUCCEEDED(dc->EndDraw()), "draw neutral staging remove badge");
+                check(WriteAnimationSnapshot(compositor, root / scenario), "capture compact staging typography and remove badge");
+            }
         }
         renderer.SetCompositor(nullptr);
-        return failures == 0;
+        if (passed) std::puts("[PASS] tooltip motion, layout and rendering at three DPI scales in both themes");
+        return passed;
     }
 
-    static int Run() {
-        int failures = 0;
-        const auto check = [&](bool ok, const char* label) {
-            std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", label);
-            failures += !ok;
-        };
+    static void CheckMotion(const auto& check) {
         MainRenderer renderer;
         WindowViewModel vm;
         const auto tick = [&](uint64_t now, bool animate = true) {
             renderer.surface_animating_ = false;
-            renderer.UpdateTooltipAnimation(vm, now, animate);
+            renderer.UpdateTooltipAnimation(TooltipTarget::FromWindow(vm), now, animate);
         };
         tick(1000);
         check(renderer.tooltip_text_.empty() && !renderer.SurfaceAnimating(),
@@ -178,11 +194,6 @@ struct TooltipMotionUiTest {
         tick(2001);
         check(renderer.tooltip_text_.empty() && !renderer.SurfaceAnimating(),
             "dragging immediately drops tooltip visuals and their animation work");
-        return failures ? 1 : 0;
     }
 };
 } // namespace pulse::ui
-
-inline int RunTooltipMotionChecks() {
-    return pulse::ui::TooltipMotionUiTest::Run();
-}

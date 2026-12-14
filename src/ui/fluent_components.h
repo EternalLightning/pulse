@@ -372,6 +372,13 @@ struct InfoBarSpec {
     bool show_icon_background = true;
     float trailing_width = 0.0f; // DIP reserved for an adjacent action.
     float close_inset = 2.0f;
+    bool show_icon = true;
+
+    D2D1_RECT_F TextBounds(float scale) const noexcept {
+        const float left = bounds.left + (show_icon ? 52.0f : 14.0f) * scale;
+        const float trailing = (show_close ? 30.0f + close_inset : 8.0f) + trailing_width;
+        return {left, bounds.top, bounds.right - trailing * scale, bounds.bottom};
+    }
 };
 
 struct EmptyStateSpec {
@@ -555,6 +562,12 @@ private:
     ComPtr<ID2D1StrokeStyle> round_stroke_;
     ComPtr<ID2D1DeviceContext5> svg_dc_;
     std::unordered_map<int, ComPtr<ID2D1SvgDocument>> svgs_;
+    struct CommandArtwork {
+        ComPtr<ID2D1CommandList> commands;
+        D2D1_COLOR_F color{};
+        float side = 0.0f;
+    };
+    std::unordered_map<int, CommandArtwork> command_artwork_;
     ComPtr<IDWriteTextFormat> body_format_;
     ComPtr<IDWriteTextFormat> nav_format_;
     ComPtr<IDWriteTextFormat> caption_format_;

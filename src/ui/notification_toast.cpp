@@ -26,6 +26,8 @@ void NotificationToast::Show(HWND owner, std::wstring title, std::wstring messag
     top_center_ = false;
     kind_ = persistent ? fluent::InfoBarKind::Warning : fluent::InfoBarKind::Informational;
     action_message_ = action_message;
+    action_text_.clear();
+    action_ = {};
     visible_ = true;
     hovered_ = pressed_close_ = pressed_card_ = false;
     overflow_ = details_focus_ = pressed_details_ = false;
@@ -39,20 +41,30 @@ void NotificationToast::Show(HWND owner, std::wstring title, std::wstring messag
     else SetTimer(owner, timer, 200, nullptr);
     InvalidateRect(owner, nullptr, FALSE);
 }
-void NotificationToast::ShowError(HWND owner, std::wstring title, std::wstring message) {
-    Show(owner, std::move(title), std::move(message), false);
+void NotificationToast::ShowError(HWND owner, std::wstring title, std::wstring message,
+                                  std::wstring action_text, std::function<void()> action) {
+    Show(owner, std::move(title), std::move(message), static_cast<bool>(action));
+    action_text_ = std::move(action_text);
+    action_ = std::move(action);
     top_center_ = true;
     kind_ = fluent::InfoBarKind::Error;
 }
 void NotificationToast::Dismiss(HWND owner) {
     visible_ = false;
+    action_ = {};
     reveal_.Tick(false, AnimationTimeMs(), motion_enabled_, 140.0f);
     pressed_close_ = pressed_card_ = hovered_ = false;
     details_focus_ = pressed_details_ = false;
     KillTimer(owner, timer);
     InvalidateRect(owner, nullptr, FALSE);
 }
-void NotificationToast::ShowDetails(HWND owner) {
+void NotificationToast::InvokeButton(HWND owner) {
+    if (action_) {
+        auto action = std::move(action_);
+        Dismiss(owner);
+        action();
+        return;
+    }
     ConfirmDialogSpec spec;
     spec.title = title_;
     spec.message = message_;
@@ -65,13 +77,13 @@ void NotificationToast::ShowDetails(HWND owner) {
     ShowConfirmDialog(owner, spec, dark_, accent_);
 }
 bool NotificationToast::HandleMessage(HWND owner, UINT message, WPARAM wparam, LPARAM lparam) {
-    if (message == WM_DESTROY) { KillTimer(owner, timer); return false; }
+    if (message == WM_DESTROY) { action_ = {}; KillTimer(owner, timer); return false; }
     if (!visible_) return false;
     if (message == WM_KILLFOCUS && details_focus_) {
         details_focus_ = false;
         InvalidateRect(owner, nullptr, FALSE);
     }
-    if (message == WM_KEYDOWN && overflow_) {
+    if (message == WM_KEYDOWN && (overflow_ || action_)) {
         if (wparam == VK_F6) {
             details_focus_ = !details_focus_;
             last_tick_ = GetTickCount64();
@@ -79,7 +91,7 @@ bool NotificationToast::HandleMessage(HWND owner, UINT message, WPARAM wparam, L
             return true;
         }
         if (details_focus_ && (wparam == VK_RETURN || wparam == VK_SPACE)) {
-            ShowDetails(owner);
+            InvokeButton(owner);
             return true;
         }
         if (details_focus_ && wparam == VK_TAB) {
@@ -122,7 +134,7 @@ bool NotificationToast::HandleMessage(HWND owner, UINT message, WPARAM wparam, L
     } else if (message == WM_LBUTTONDOWN && Contains(card_, x, y)) {
         pressed_card_ = true;
         pressed_close_ = Contains(close_, x, y);
-        pressed_details_ = overflow_ && Contains(details_, x, y);
+        pressed_details_ = (overflow_ || action_) && Contains(details_, x, y);
         SetCapture(owner);
         return true;
     } else if (message == WM_LBUTTONUP && (pressed_card_ || Contains(card_, x, y))) {
@@ -133,7 +145,7 @@ bool NotificationToast::HandleMessage(HWND owner, UINT message, WPARAM wparam, L
         pressed_details_ = false;
         if (GetCapture() == owner) ReleaseCapture();
         if (close) Dismiss(owner);
-        else if (details) ShowDetails(owner);
+        else if (details) InvokeButton(owner);
         else if (action) {
             PostMessageW(owner, action_message_, 0, 0);
             Dismiss(owner);
@@ -171,9 +183,11 @@ void NotificationToast::Draw(Compositor& compositor, const Theme& theme, float s
         DWRITE_TEXT_METRICS metrics{};
         if (SUCCEEDED(layout->GetMetrics(&metrics))) body_height = metrics.height;
     }
-    const float height = std::min(std::min(204 * scale, std::max(72 * scale, body_height + 44 * scale)),
-        std::max(72 * scale, compositor.Height() - 110 * scale));
-    overflow_ = body_height > height - 36 * scale;
+    const float action_height = action_text_.empty() ? 0.0f : 44 * scale;
+    const float minimum = 72 * scale + action_height;
+    const float height = std::min(std::min(204 * scale, std::max(minimum, body_height + 44 * scale + action_height)),
+        std::max(minimum, compositor.Height() - 110 * scale));
+    overflow_ = body_height > height - 36 * scale - action_height;
     preview_ = message_;
     if (overflow_ && layout.get()) {
         UINT32 count = 0;
@@ -201,7 +215,7 @@ void NotificationToast::Draw(Compositor& compositor, const Theme& theme, float s
             preview_ += L"\x2026";
         }
     }
-    if (!overflow_) details_focus_ = false;
+    if (!overflow_ && !action_) details_focus_ = false;
     const float opacity = reveal_.value;
     const float slide = 6 * scale * (1 - opacity);
     const float right = top_center_ ? (compositor.Width() + width) * 0.5f : compositor.Width() - margin;
@@ -227,11 +241,11 @@ void NotificationToast::Draw(Compositor& compositor, const Theme& theme, float s
         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::Matrix3x2F::Identity(), opacity), nullptr);
     painter_.DrawInfoBar(spec);
     details_ = {};
-    if (overflow_) {
+    if (overflow_ || !action_text_.empty()) {
         const auto band = D2D1::RectF(card_.left + 4 * scale, card_.bottom - 44 * scale,
             card_.right - 4 * scale, card_.bottom - 4 * scale);
-        painter_.FillRoundedRect(band, 0, theme.surface_flyout);
-        const auto label = l10n::Get(l10n::StringId::OpDetails) + L" (F6)";
+        if (overflow_) painter_.FillRoundedRect(band, 0, theme.surface_flyout);
+        const auto label = (action_text_.empty() ? l10n::Get(l10n::StringId::OpDetails) : action_text_) + L" (F6)";
         details_ = painter_.FitButtonBounds(D2D1::RectF(card_.left + 52 * scale,
             card_.bottom - 40 * scale, card_.left + 52 * scale, card_.bottom - 8 * scale), label);
         details_.right = std::min(details_.right, card_.right - 8 * scale);

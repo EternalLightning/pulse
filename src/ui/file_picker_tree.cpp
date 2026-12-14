@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace pulse::ui {
 namespace {
@@ -117,6 +118,7 @@ void FilePickerTree::Fetch(Node& node) {
 }
 
 bool FilePickerTree::ApplyListing(UINT_PTR token, bool animate) {
+    const auto now = AnimationTimeMs();
     const bool places_ready = places_request_ && (!token || places_request_->token == token) &&
         places_request_->ready.load(std::memory_order_acquire);
     if (places_ready) {
@@ -145,6 +147,8 @@ bool FilePickerTree::ApplyListing(UINT_PTR token, bool animate) {
                 node->children.push_back(std::move(child));
             }
         }
+        if (std::exchange(node->reveal_on_load, false) && animate && node->expanded && !node->children.empty())
+            StartBranchMotion(*node, now);
         return true;
     });
     if (changed || places_ready) {
@@ -178,33 +182,79 @@ void FilePickerTree::SyncPath(bool animate) {
 }
 
 void FilePickerTree::AppendRows(Node& node) {
-    node.top = content_height_;
-    content_height_ += kRowDip;
     rows_.push_back(&node);
     if (node.expanded) for (const auto& child : node.children) AppendRows(*child);
 }
 
 void FilePickerTree::RebuildRows(bool animate) {
     rows_.clear();
-    last_draw_offset_ = -1.0f;
-    content_height_ = 0.0f;
     for (const auto& group : roots_) {
         if (group.empty()) continue;
         group.front()->divider = !rows_.empty();
-        if (group.front()->divider) content_height_ += kGroupGapDip;
         for (const auto& root : group) AppendRows(*root);
     }
     while (cursor_ && std::find(rows_.begin(), rows_.end(), cursor_) == rows_.end()) cursor_ = cursor_->parent;
-    Tick(AnimationTimeMs(), animate);
+    if (reveal_after_motion_) reveal_after_motion_ = cursor_;
+    last_draw_offset_ = -1.0f;
+    const auto now = AnimationTimeMs();
+    LayoutRows(now, animate);
+    scroll_.Tick(offset_, Maximum(), now, animate);
+}
+
+float FilePickerTree::AppendPaintedRows(Node& node, float top, bool interactive) {
+    const float children_top = top + kRowDip;
+    painted_rows_.push_back({&node, top, children_top, interactive});
+    const float expansion = node.branch.initialized ? node.branch.value : (node.expanded ? 1.0f : 0.0f);
+    if (expansion == 0.0f || node.children.empty()) return children_top;
+
+    const auto first_child = painted_rows_.size();
+    float bottom = children_top;
+    for (const auto& child : node.children)
+        bottom = AppendPaintedRows(*child, bottom, interactive && node.expanded);
+    if (expansion == 1.0f) return bottom;
+
+    // Reveal a single clipped strip of descendants while the following rows move with its edge.
+    bottom = std::lerp(children_top, bottom, expansion);
+    const auto cut = std::lower_bound(painted_rows_.begin() + first_child, painted_rows_.end(), bottom,
+        [](const Row& row, float edge) { return row.top < edge; });
+    painted_rows_.resize(static_cast<size_t>(cut - painted_rows_.begin()));
+    if (painted_rows_.size() > first_child) painted_rows_.back().bottom = std::min(painted_rows_.back().bottom, bottom);
+    return bottom;
+}
+
+void FilePickerTree::LayoutRows(uint64_t now, bool animate) {
+    std::erase_if(moving_branches_, [&](Node* node) {
+        node->branch.Tick(node->expanded, now, animate, BinaryTransition::kDisclosureMs);
+        if (node->branch.Pending()) return false;
+        node->branch = {};
+        return true;
+    });
+    painted_rows_.clear();
+    content_height_ = 0.0f;
+    for (const auto& group : roots_) {
+        if (group.empty()) continue;
+        if (group.front()->divider) content_height_ += kGroupGapDip;
+        for (const auto& root : group) content_height_ = AppendPaintedRows(*root, content_height_, true);
+    }
+    if (moving_branches_.empty() && reveal_after_motion_)
+        ScrollToRow(std::exchange(reveal_after_motion_, nullptr), now, animate);
+}
+
+void FilePickerTree::StartBranchMotion(Node& node, uint64_t now) {
+    if (node.branch.initialized) return;
+    node.branch.Tick(!node.expanded, now, false, BinaryTransition::kDisclosureMs);
+    moving_branches_.push_back(&node);
 }
 
 void FilePickerTree::Toggle(Node& node, bool animate) {
     if (!node.Expandable()) return;
     node.expanded = !node.expanded;
+    node.reveal_on_load = node.expanded && animate && !node.loaded;
     if (node.expanded) {
         node.failed = false;
         Fetch(node);
     } else resolving_initial_directory_ = false;
+    if (animate && !node.children.empty()) StartBranchMotion(node, AnimationTimeMs());
     RebuildRows(animate);
     Reveal(cursor_, animate);
 }
@@ -217,21 +267,20 @@ float FilePickerTree::Maximum() const {
 
 size_t FilePickerTree::FirstRowEndingAfter(float y) const {
     const float dip = (y - bounds_.top + offset_) / scale_;
-    const auto found = std::upper_bound(rows_.begin(), rows_.end(), dip,
-        [](float height, const Node* node) { return height < node->top + kRowDip; });
-    return static_cast<size_t>(found - rows_.begin());
+    const auto found = std::upper_bound(painted_rows_.begin(), painted_rows_.end(), dip,
+        [](float height, const Row& row) { return height < row.bottom; });
+    return static_cast<size_t>(found - painted_rows_.begin());
 }
 
-D2D1_RECT_F FilePickerTree::RowBounds(size_t row) const {
-    const float height = kRowDip * scale_;
-    const float top = bounds_.top + rows_[row]->top * scale_ - offset_;
-    return D2D1::RectF(bounds_.left, top, bounds_.right - kScrollbarDip * scale_, top + height);
+D2D1_RECT_F FilePickerTree::RowBounds(const Row& row) const {
+    return D2D1::RectF(bounds_.left, bounds_.top + row.top * scale_ - offset_,
+        bounds_.right - kScrollbarDip * scale_, bounds_.top + (row.top + kRowDip) * scale_ - offset_);
 }
 
-D2D1_RECT_F FilePickerTree::DisclosureBounds(const Node& node, size_t row) const {
+D2D1_RECT_F FilePickerTree::DisclosureBounds(const Row& row) const {
     auto bounds = RowBounds(row);
     int depth = 0;
-    for (auto* parent = node.parent; parent; parent = parent->parent) ++depth;
+    for (auto* parent = row.node->parent; parent; parent = parent->parent) ++depth;
     const float indent = std::max(0.0f, std::min(14.0f * static_cast<float>(depth) * scale_,
         bounds.right - bounds.left - 100.0f * scale_));
     bounds.left += indent;
@@ -256,16 +305,20 @@ bool FilePickerTree::Draw(Compositor& compositor, MainRenderer& renderer, fluent
     const auto previous_frame = draw_frame_++;
     auto* dc = compositor.Dc();
     dc->PushAxisAlignedClip(bounds_, D2D1_ANTIALIAS_MODE_ALIASED);
-    for (size_t row = FirstRowEndingAfter(bounds_.top); row < rows_.size(); ++row) {
+    for (size_t i = FirstRowEndingAfter(bounds_.top); i < painted_rows_.size(); ++i) {
+        const auto& row = painted_rows_[i];
         auto rect = RowBounds(row);
-        auto& node = *rows_[row];
+        auto& node = *row.node;
         if (node.divider) {
             const float y = std::round(rect.top - kGroupGapDip * scale_ * 0.5f);
             painter.FillRoundedRect(D2D1::RectF(rect.left + 9.0f * scale_, y,
                 rect.right - 5.0f * scale_, y + std::max(1.0f, scale_)), 0.0f, theme.stroke_divider);
         }
         if (rect.top >= bounds_.bottom) break;
-        const auto disclosure = DisclosureBounds(node, row);
+        const auto disclosure = DisclosureBounds(row);
+        const bool clipped = row.bottom < row.top + kRowDip;
+        if (clipped) dc->PushAxisAlignedClip(D2D1::RectF(rect.left, rect.top, rect.right,
+            bounds_.top + row.bottom * scale_ - offset_), D2D1_ANTIALIAS_MODE_ALIASED);
         rect.left = disclosure.right - 3.0f * scale_;
         fluent::SidebarItemSpec item{};
         item.bounds = rect;
@@ -292,7 +345,7 @@ bool FilePickerTree::Draw(Compositor& compositor, MainRenderer& renderer, fluent
                 rect.right - 8.0f * scale_, rect.bottom - 8.0f * scale_), color);
         }
         if (node.Expandable()) {
-            node.disclosure.Tick(node.expanded, now, animate && was_visible, 180.0f);
+            node.disclosure.Tick(node.expanded, now, animate && was_visible, BinaryTransition::kDisclosureMs);
             pending |= node.disclosure.Pending();
             auto color = !enabled || node.listing ? theme.text_disabled : node.failed ? theme.danger : theme.text_secondary;
             const auto glyph = D2D1::RectF(disclosure.left + 4 * scale_, disclosure.top + 7 * scale_,
@@ -304,6 +357,7 @@ bool FilePickerTree::Draw(Compositor& compositor, MainRenderer& renderer, fluent
             painter.DrawGlyph(L"\xE76C", glyph, color);
             dc->SetTransform(transform);
         }
+        if (clipped) dc->PopAxisAlignedClip();
     }
     painter.DrawScrollbar(Scrollbar());
     dc->PopAxisAlignedClip();
@@ -311,12 +365,17 @@ bool FilePickerTree::Draw(Compositor& compositor, MainRenderer& renderer, fluent
 }
 
 void FilePickerTree::Reveal(Node* node, bool animate) {
-    const auto row = std::find(rows_.begin(), rows_.end(), node);
-    if (row == rows_.end()) return;
-    const auto now = AnimationTimeMs();
-    Tick(now, animate);
+    reveal_after_motion_ = moving_branches_.empty() ? nullptr : node;
+    ScrollToRow(node, AnimationTimeMs(), animate);
+}
+
+void FilePickerTree::ScrollToRow(Node* node, uint64_t now, bool animate) {
+    if (!node) return;
+    const auto row = std::find_if(painted_rows_.begin(), painted_rows_.end(),
+        [node](const Row& entry) { return entry.node == node; });
+    if (row == painted_rows_.end()) return;
     scroll_.Reset();
-    const auto rect = RowBounds(static_cast<size_t>(row - rows_.begin()));
+    const auto rect = RowBounds(*row);
     const float delta = rect.top < bounds_.top ? rect.top - bounds_.top
         : std::max(0.0f, rect.bottom - bounds_.bottom);
     const float viewport = Viewport();
@@ -364,11 +423,12 @@ bool FilePickerTree::OnScrollbar(float x, float y) const {
 
 FilePickerTree::Node* FilePickerTree::Hit(float x, float y, bool* disclosure) const {
     if (!Contains(bounds_, x, y) || OnScrollbar(x, y)) return nullptr;
-    const auto row = FirstRowEndingAfter(y);
-    if (row >= rows_.size() || !Contains(RowBounds(row), x, y)) return nullptr;
-    auto* node = rows_[row];
-    if (disclosure) *disclosure = node->Expandable() && Contains(DisclosureBounds(*node, row), x, y);
-    return node;
+    const auto i = FirstRowEndingAfter(y);
+    if (i >= painted_rows_.size()) return nullptr;
+    const auto& row = painted_rows_[i];
+    if (!row.interactive || !Contains(RowBounds(row), x, y)) return nullptr;
+    if (disclosure) *disclosure = row.node->Expandable() && Contains(DisclosureBounds(row), x, y);
+    return row.node;
 }
 
 void FilePickerTree::DragScrollbar(float y, bool high_contrast) {
@@ -378,6 +438,7 @@ void FilePickerTree::DragScrollbar(float y, bool high_contrast) {
 }
 
 void FilePickerTree::MouseDown(float x, float y, bool high_contrast) {
+    reveal_after_motion_ = nullptr;
     scroll_.Reset();
     pressed_ = Hit(x, y, &pressed_disclosure_);
     if (pressed_) cursor_ = pressed_;
@@ -410,10 +471,24 @@ void FilePickerTree::CancelPointer() {
 }
 
 void FilePickerTree::Scroll(float wheel_steps, UINT lines, bool animate) {
+    reveal_after_motion_ = nullptr;
     const float step = lines == WHEEL_PAGESCROLL ? Viewport() : kRowDip * scale_ * static_cast<float>(lines);
     if (step > 0.0f) scroll_.ScrollBy(offset_, wheel_steps * step, Maximum(), Viewport(), AnimationTimeMs(), animate);
 }
 
-bool FilePickerTree::Tick(uint64_t now, bool animate) { return scroll_.Tick(offset_, Maximum(), now, animate); }
+bool FilePickerTree::Tick(uint64_t now, bool animate) {
+    const bool layout_changed = !moving_branches_.empty();
+    if (layout_changed) LayoutRows(now, animate);
+    return scroll_.Tick(offset_, Maximum(), now, animate) || layout_changed;
+}
+
+void FilePickerTree::Stop() {
+    reveal_after_motion_ = nullptr;
+    scroll_.Reset();
+    Tick(AnimationTimeMs(), false);
+    scrollbar_hover_ = {};
+    ++draw_frame_;
+    CancelPointer();
+}
 
 } // namespace pulse::ui

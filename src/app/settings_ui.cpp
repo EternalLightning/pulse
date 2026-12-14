@@ -76,7 +76,8 @@ constexpr SettingDestination destinations[]={
     {I::GlobalSearch,1,0},{I::GlobalSearchHotkey,10,0},{I::SearchPinyin,1,0},
     {I::ContentIndexManage,1,0},{I::IndexLocation,1,2},{I::LocalDrives,1,2},
     {I::Exclusions,1,2},{I::ServerFolders,1,2},{I::SettingsContextMenu,2,0},
-    {I::SettingsDuplicates,4,0},{I::SettingsCreateLink,12,0},{I::SettingsAboutDiagnostics,3,0},{I::SettingsSystemContextMenu,5,0},
+    {I::SettingsDuplicates,4,0},{I::SettingsCreateLink,12,0},{I::SettingsLinkMigration,12,0},
+    {I::SettingsAboutDiagnostics,3,0},{I::SettingsSystemContextMenu,5,0},
 };
 std::vector<ui::FluentMenuItem> FilterSettings(const std::wstring& query) {
     std::wstring needle=query;std::transform(needle.begin(),needle.end(),needle.begin(),towlower);

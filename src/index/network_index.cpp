@@ -9,7 +9,7 @@
 #include "index_transport_security.h"
 #include "index_config.h"
 #include "../common/user_storage.h"
-#include "../model/search_expression.h"
+#include "../model/filename_match.h"
 #include "../common/utf8_file.h"
 #include "../common/json_utils.h"
 #include <algorithm>
@@ -375,41 +375,7 @@ bool MatchNetworkRecord(const NetworkRecord& record, std::wstring_view path,
                         bool folders_only) {
     const bool is_dir = (record.flags & kRecordDirectory) != 0;
     if (folders_only && !is_dir) return false;
-    if (query.groups.empty()) return true;
-    auto match_term = [&](const Term& term) {
-        if (!term.exts.empty()) {
-            bool ok = MatchExt(name.data(), static_cast<uint32_t>(name.size()), term);
-            if (term.ext_not) ok = !ok;
-            if (!ok) return false;
-        }
-        if (term.size_how != SizeHow::Any) {
-            bool ok = MatchSize(record.size, term);
-            if (term.size_not) ok = !ok;
-            if (!ok) return false;
-        }
-        if (term.date_how != DateHow::Any) {
-            bool ok = record.mtime && MatchDate(record.mtime, term);
-            if (term.date_not) ok = !ok;
-            if (!ok) return false;
-        }
-        bool name_ok = true;
-        if (term.name_how != NameHow::Any)
-            name_ok = term.name_in_path ? MatchPath(path, term) :
-                MatchName(name.data(), static_cast<uint32_t>(name.size()), term);
-        if (!MatchNameAndType(name_ok, is_dir, term)) return false;
-        return true;
-    };
-    for (const auto& group : query.groups) {
-        bool matched = true;
-        for (const auto& term : group) {
-            if (!match_term(term)) {
-                matched = false;
-                break;
-            }
-        }
-        if (matched) return true;
-    }
-    return false;
+    return MatchFilename(query, {name, is_dir, record.size, record.mtime}, [&] { return path; });
 }
 
 } // namespace
@@ -1376,9 +1342,9 @@ void NetworkIndex::SearchLoop() {
         auto better = [&](const Candidate& a, const Candidate& b) {
             if (query.rank && a.score != b.score) return a.score > b.score;
             const int comparison = query.rank ? 0 : CompareSearchOrder(
-                name_of(a), (a.record->flags & kRecordDirectory) != 0, a.record->size, a.record->mtime,
-                name_of(b), (b.record->flags & kRecordDirectory) != 0, b.record->size, b.record->mtime,
-                query.sort, query.sort_desc);
+                (a.record->flags & kRecordDirectory) != 0, a.record->size, a.record->mtime,
+                (b.record->flags & kRecordDirectory) != 0, b.record->size, b.record->mtime,
+                query.sort, query.sort_desc, [&] { return CompareSearchNames(name_of(a), name_of(b)); });
             if (comparison) return comparison < 0;
             if (a.shard_order != b.shard_order) return a.shard_order < b.shard_order;
             return a.record_order < b.record_order;
@@ -1387,8 +1353,8 @@ void NetworkIndex::SearchLoop() {
             ? SIZE_MAX : query.offset + query.limit;
         std::priority_queue<Candidate, std::vector<Candidate>, decltype(better)> top(better);
         std::vector<Candidate> in_order;
-        if (!query.rank && query.sort == ResultSort::Index)
-            in_order.reserve((std::min)(wanted, static_cast<size_t>(4096)));
+        const bool natural_order = !query.rank && query.sort == ResultSort::Index;
+        if (natural_order) in_order.reserve((std::min)(query.limit, static_cast<size_t>(4096)));
         size_t total = 0;
         for (size_t shard_index = 0; shard_index < shards.size(); ++shard_index) {
             const auto& shard = shards[shard_index];
@@ -1399,43 +1365,35 @@ void NetworkIndex::SearchLoop() {
                 if (!StartsWithPath(path, prefix)) continue;
                 const std::wstring_view name(path.data() + record.name_off, record.name_len);
                 if (!MatchNetworkRecord(record, path, name, compiled, query.folders_only)) continue;
-                Candidate candidate{shard.get(), &record, shard_index, i,
-                    query.rank ? RankName(name.data(), static_cast<uint32_t>(name.size()),
-                                          (record.flags & kRecordDirectory) != 0, compiled) : 0};
                 ++total;
-                if (!query.rank && query.sort == ResultSort::Index) {
-                    if (total > query.offset && in_order.size() < query.limit)
-                        in_order.push_back(candidate);
-                } else if (wanted) {
-                    if (top.size() < wanted) top.push(candidate);
-                    else if (better(candidate, top.top())) {
-                        top.pop();
-                        top.push(candidate);
-                    }
+                if (!query.limit) continue;
+                Candidate candidate{shard.get(), &record, shard_index, i};
+                if (natural_order) {
+                    if (total > query.offset && in_order.size() < query.limit) in_order.push_back(candidate);
+                    continue;
+                }
+                if (query.rank) candidate.score = RankName(name.data(), static_cast<uint32_t>(name.size()),
+                    (record.flags & kRecordDirectory) != 0, compiled);
+                if (top.size() < wanted) top.push(candidate);
+                else if (better(candidate, top.top())) {
+                    top.pop();
+                    top.push(candidate);
                 }
             }
             if (latest_search_id_.load() != id) break;
         }
         if (latest_search_id_.load() != id) continue;
         result.total = total;
-        std::vector<Candidate> selected;
-        if (!query.rank && query.sort == ResultSort::Index) {
-            selected = std::move(in_order);
-        } else {
-            std::vector<Candidate> ranked;
-            ranked.reserve(top.size());
-            while (!top.empty()) {
-                ranked.push_back(top.top());
+        if (top.size() > query.offset) {
+            in_order.reserve(top.size() - query.offset);
+            while (top.size() > query.offset) {
+                in_order.push_back(top.top());
                 top.pop();
             }
-            std::sort(ranked.begin(), ranked.end(), better);
-            const size_t begin = (std::min)(query.offset, ranked.size());
-            const size_t end = (std::min)(ranked.size(), begin + query.limit);
-            selected.reserve(end - begin);
-            for (size_t i = begin; i < end; ++i) selected.push_back(ranked[i]);
+            std::reverse(in_order.begin(), in_order.end());
         }
-        result.hits.reserve(selected.size());
-        for (const auto& candidate : selected) {
+        result.hits.reserve(in_order.size());
+        for (const auto& candidate : in_order) {
             Hit hit;
             hit.path.assign(path_of(candidate));
             hit.name.assign(name_of(candidate));

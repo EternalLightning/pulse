@@ -46,6 +46,91 @@ bool Exact(const std::filesystem::path& path) {
     if (find == INVALID_HANDLE_VALUE) return false;
     FindClose(find); return path.filename().wstring() == data.cFileName;
 }
+void CheckNameRetry(OpsManager& ops, const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    const auto source = root / L"original.txt", first = root / L"first.txt", second = root / L"second.txt";
+    const auto result = root / L"result.txt", moved = root / L"moved.txt";
+    std::ofstream(source) << "original";
+    std::ofstream(first) << "first";
+    std::ofstream(second) << "second";
+    const auto contents = [](const fs::path& path) {
+        std::ifstream file(path);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto rename = [&](bool cancel, bool replace_source) {
+        OpRequest request;
+        request.type = OpType::Rename;
+        request.sources = {source.wstring()};
+        request.new_name = first.filename().wstring();
+        request.name_input = std::make_shared<NameInput>(NameInput{3, 0, root.wstring(), request.new_name});
+        const auto before = ops.Status().completed_ops;
+        const auto id = ops.Submit(std::move(request));
+        const auto deadline = GetTickCount64() + 10000;
+        uint64_t token = 0;
+        int count = 0;
+        while (GetTickCount64() < deadline && ops.Status().completed_ops == before) {
+            if (const auto conflict = ops.PendingConflict(); conflict && conflict->token != token) {
+                token = conflict->token;
+                const auto& target = count ? second : first;
+                Check(conflict->task_id == id && conflict->rename && conflict->name_input &&
+                    conflict->name_input->text == target.filename().wstring() &&
+                    conflict->source == source.wstring(), "each rename conflict retains its input and original source");
+                if (replace_source && !count) {
+                    fs::rename(source, moved);
+                    std::ofstream(source) << "changed";
+                }
+                const auto next = count || replace_source ? result : second;
+                ops.ResolveConflict(token, ConflictChoice::EditName, false,
+                    cancel ? std::wstring{} : next.filename().wstring());
+                ++count;
+            }
+            Sleep(5);
+        }
+        if (ops.Status().completed_ops == before) ops.CancelCurrent();
+        return Wait(ops, before) && count == (cancel || replace_source ? 1 : 2);
+    };
+    Check(rename(true, false) && ops.Status().phase == OpPhase::Cancelled && contents(source) == "original",
+        "cancelling manual naming leaves the source in place");
+    Check(rename(false, false) && ops.Status().phase == OpPhase::Completed &&
+        !fs::exists(source) && contents(result) == "original" && contents(first) == "first" && contents(second) == "second",
+        "rename through two collisions cannot change either existing file");
+    const auto done = ops.DrainCompletions();
+    Check(done.size() == 1 && done.front().destinations == std::vector<std::wstring>{result.wstring()},
+        "only the successful edited name is reported");
+    auto before = ops.Status().completed_ops;
+    Check(ops.Undo() && Wait(ops, before) && !fs::exists(result) && contents(source) == "original",
+        "undo restores the original item after a name retry");
+    if (fs::exists(source)) {
+        Check(rename(false, true) && ops.Status().phase == OpPhase::Failed &&
+            contents(moved) == "original" && contents(source) == "changed" && !fs::exists(result),
+            "a different object replacing the source during editing cannot be renamed");
+    }
+    for (const bool directory : {false, true}) {
+        const auto target = directory ? root / L"child" : first;
+        const auto alternate = directory ? root / L"child-2" : root / L"another.txt";
+        OpRequest create;
+        create.type = directory ? OpType::CreateFolder : OpType::CreateTextFile;
+        create.sources = {target.wstring()};
+        create.name_input = std::make_shared<NameInput>(NameInput{2, 0, root.wstring(),
+            directory ? L"child" : L"first", !directory, directory});
+        before = ops.Status().completed_ops;
+        const auto id = ops.Submit(create);
+        Check(Wait(ops, before) && ops.Status().phase == OpPhase::Failed && IsNameCollision(ops.Status().failure_hr),
+            "exclusive create reports an existing name");
+        auto conflict = ops.TakeNameConflict();
+        Check(conflict && conflict->task_id == id && conflict->request.name_input &&
+            conflict->request.name_input->text == create.name_input->text && conflict->request.name_input->retry_anchor.Valid(),
+            "file and folder conflicts preserve the entered text and original parent");
+        if (!conflict) continue;
+        before = ops.Status().completed_ops;
+        conflict->request.sources = {alternate.wstring()};
+        Check(ops.Submit(std::move(conflict->request)) && Wait(ops, before) &&
+            ops.Status().phase == OpPhase::Completed && fs::exists(alternate) &&
+            fs::is_directory(alternate) == directory && contents(first) == "first" && fs::is_directory(root / L"child"),
+            "a corrected file or folder name succeeds without overwriting");
+    }
+}
+
 void CheckRenameConflicts(OpsManager& ops, const std::filesystem::path& root) {
     const auto source = root / L"conflict-source.txt", target = root / L"conflict-target.txt";
     const auto displaced = root / L"displaced.txt";
@@ -362,10 +447,11 @@ int main(int argc, char** argv) {
         (L"rename-ops-" + std::to_wstring(GetCurrentProcessId())));
     std::filesystem::create_directories(root / L"child");
     auto make = [&](const wchar_t* name) { std::ofstream(root / name) << "fixture"; };
-    if (argc == 2 && std::string_view(argv[1]) == "--conflict-only") {
+    if (argc == 2 && (std::string_view(argv[1]) == "--conflict-only" || std::string_view(argv[1]) == "--name-retry")) {
         OpsManager ops;
         ops.Start([] {});
-        CheckRenameConflicts(ops, root);
+        if (std::string_view(argv[1]) == "--name-retry") CheckNameRetry(ops, root);
+        else CheckRenameConflicts(ops, root);
         ops.Stop();
         std::filesystem::remove_all(root);
         return failures ? 1 : 0;

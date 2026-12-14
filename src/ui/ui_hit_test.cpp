@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "search_banner_layout.h"
+#include "listing_recovery.h"
 #include "banner_reveal.h"
 #include "toolbar_layout.h"
 #include "toolbar_command_state.h"
@@ -53,8 +54,15 @@ bool MainRenderer::TabGroupChipRect(const WindowViewModel& vm, float window_w,
     return false;
 }
 
-float MainRenderer::TabPitchPx(const WindowViewModel& vm, float window_w) const {
-    return ComputeTabStrip(vm, window_w).pitch;
+const TabCloseAnimation::Item* MainRenderer::TabStripMetrics::Tab(int index) const {
+    if (index < 0 || index >= static_cast<int>(slots.size()) || slots[index].hidden) return nullptr;
+    return &items[index];
+}
+
+const TabCloseAnimation::Item* MainRenderer::TabStripMetrics::ChipById(int group_id) const {
+    for (size_t i = slots.size(); i < slots.size() + chips.size(); ++i)
+        if (items[i].group == group_id) return &items[i];
+    return nullptr;
 }
 
 bool MainRenderer::TagItemRect(const WindowViewModel& vm, float w, float h, int group,
@@ -85,6 +93,41 @@ bool MainRenderer::SidebarRowRect(const WindowViewModel& vm, float w, float h, i
         return true;
     }
     return false;
+}
+
+void MainRenderer::HitTestColumnHeader(const PaneViewModel& pane, const D2D1_RECT_F& bounds,
+                                       float x, HitTestResult& out) const {
+    out.index = -1;
+    out.column.reset();
+    if (pane.curated_order) {
+        out.region = HitTestResult::Pane;
+        return;
+    }
+    const DetailsColumnLayout columns = DetailsColumns(bounds, pane);
+    for (int divider = 0; divider < columns.count - 1; ++divider) {
+        if (std::abs(x - columns.DividerX(divider)) <= 4.0f * scale_) {
+            out.region = HitTestResult::ColumnDivider;
+            out.index = divider;
+            return;
+        }
+    }
+    out.region = HitTestResult::ColumnHeader;
+    int col = 0;
+    while (col < columns.count - 1 && x >= columns.DividerX(col)) ++col;
+    switch (columns.kinds[static_cast<size_t>(col)]) {
+    case ColumnKind::Name: out.column = SortColumn::Name; break;
+    case ColumnKind::Path:
+        if (pane.content_results || pane.flat_view) out.column = SortColumn::Path;
+        else out.region = HitTestResult::Pane;
+        break;
+    case ColumnKind::Date: out.column = SortColumn::Mtime; break;
+    case ColumnKind::Type: out.column = SortColumn::Type; break;
+    case ColumnKind::Size: out.column = SortColumn::Size; break;
+    case ColumnKind::Cloud:
+    case ColumnKind::Dimensions:
+    case ColumnKind::Duration:
+    case ColumnKind::DateTaken: break;
+    }
 }
 
 HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F& rect, float x, float y) const {
@@ -904,6 +947,18 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             paneRc = PaneBodyBounds(paneVm, paneRect);
         }
         const float banner = PaneBannerHeight(paneVm, paneRc.right - paneRc.left, scale_, compositor_);
+        if (paneVm.listing_failed && y >= paneRc.top + pane_header_height_ &&
+            y < paneRc.top + pane_header_height_ + banner &&
+            BannerRevealOpacity(paneVm.banner_expansion, banner / scale_) > 0.05f) {
+            const auto recovery = MakeListingBannerAction(paneVm, PaneListRect(paneVm, paneRect),
+                paneRc.top + pane_header_height_, banner, scale_);
+            if (recovery.region != HitTestResult::None && RectContains(recovery.bounds, x, y)) {
+                out.region = recovery.region;
+                out.index = paneIndex;
+                out.control_bounds = recovery.bounds;
+                return out;
+            }
+        }
         if ((paneVm.is_content_search || !paneVm.network_search_root.empty()) && banner > 0 &&
             BannerRevealOpacity(paneVm.banner_expansion, banner / scale_) > 0.05f) {
             const float action_width = SearchBannerActionWidth(paneRc.right - paneRc.left - 16 * scale_, scale_, !paneVm.network_search_root.empty());
@@ -971,35 +1026,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             return out;
         }
         if (ShowsColumnHeader(paneVm.view_mode) && y >= columnTop && y < listTop) {
-            if (paneVm.curated_order) {
-                out.region = HitTestResult::Pane;
-                return out;
-            }
-            const DetailsColumnLayout columns = DetailsColumns(paneRc, paneVm);
-            for (int divider = 0; divider < columns.count - 1; ++divider) {
-                if (std::abs(x - columns.DividerX(divider)) <= 4.0f * scale_) {
-                    out.region = HitTestResult::ColumnDivider;
-                    out.index = divider;
-                    return out;
-                }
-            }
-            out.region = HitTestResult::ColumnHeader;
-            int col = 0;
-            while (col < columns.count - 1 && x >= columns.DividerX(col)) ++col;
-            switch (columns.kinds[static_cast<size_t>(col)]) {
-            case ColumnKind::Name: out.column = SortColumn::Name; break;
-            case ColumnKind::Path:
-                if (paneVm.content_results || paneVm.flat_view) out.column = SortColumn::Path;
-                else out.region = HitTestResult::Pane;
-                break;
-            case ColumnKind::Date: out.column = SortColumn::Mtime; break;
-            case ColumnKind::Type: out.column = SortColumn::Type; break;
-            case ColumnKind::Size: out.column = SortColumn::Size; break;
-            case ColumnKind::Cloud:
-            case ColumnKind::Dimensions:
-            case ColumnKind::Duration:
-            case ColumnKind::DateTaken: out.column = SortColumn::Name; out.index = -2; break;
-            }
+            HitTestColumnHeader(paneVm, paneRc, x, out);
             return out;
         }
         if (y >= listTop && y < paneRc.bottom) {
@@ -1010,11 +1037,11 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             if (!paneVm.loading && paneVm.EntryCount() == 0 && !paneVm.date_groups && !paneVm.is_changes &&
                 (paneVm.listing_failed || !paneVm.filter_text.empty() ||
                  (paneVm.is_file_system && paneVm.can_create))) {
-                const PaneEmptyLayout emptyLayout = MakePaneEmptyLayout(
-                    D2D1::RectF(paneRc.left, listTop, paneRc.right, paneRc.bottom),
-                    scale_, true);
+                const auto rows = D2D1::RectF(paneRc.left, listTop, paneRc.right, paneRc.bottom);
+                const PaneEmptyLayout emptyLayout = paneVm.listing_failed ?
+                    MakeListingFailureLayout(rows, scale_) : MakePaneEmptyLayout(rows, scale_, true);
                 if (emptyLayout.show_action && RectContains(emptyLayout.action, x, y)) {
-                    out.region = paneVm.listing_failed ? HitTestResult::PaneEmptyRetry :
+                    out.region = paneVm.listing_failed ? ListingPrimaryAction(paneVm) :
                         !paneVm.filter_text.empty() ? HitTestResult::FilterClear : HitTestResult::PaneEmptyNewFolder;
                     out.index = paneIndex;
                     out.control_bounds = emptyLayout.action;

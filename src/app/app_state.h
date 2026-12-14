@@ -19,6 +19,7 @@
 #include "../fs/fs_snapshot.h"
 #include "../fs/fs_watch.h"
 #include "app_model.h"
+#include "tab_drag.h"
 #include "device_navigation.h"
 #include "app_core.h"
 #include "sidebar_scrollbar_fade.h"
@@ -348,7 +349,7 @@ struct AppState : AppCoreOwner {
     app::DuplicateScanSession duplicateScan;
     uint64_t dup_view_epoch = 0;
     std::wstring dup_view_language;
-    std::vector<ui::DuplicateGroupView> dup_view_cache;
+    std::shared_ptr<const ui::DuplicateGroupList> dup_view_cache;
     std::vector<index::VolumeInfo> dup_volume_cache;
     ULONGLONG dup_volume_cache_tick = 0;
     bool dup_volume_cache_pending = false;
@@ -433,9 +434,13 @@ struct AppState : AppCoreOwner {
     app::SplitOrientation splitterOrientation = app::SplitOrientation::Vertical;
     std::vector<app::SplitContainer*> splitterNodes;
 
-    bool columnResizing = false;
-    int columnResizeIndex = -1;
-    int columnResizePane = -1;
+    struct {
+        ui::MainRenderer::ColumnResize drag;
+        int pane = -1;
+        uint64_t tab = 0;
+        uint64_t navigation_revision = 0;
+        uint64_t view_mode_revision = 0;
+    } columnResize;
 
     // Column view divider drag and click bookkeeping (app_column_view.cpp).
     bool stripResizing = false;
@@ -449,30 +454,13 @@ struct AppState : AppCoreOwner {
     float stripHScrollRatio = 0.0f;      // strip px per thumb px
     float stripHScrollMaxDip = 0.0f;
 
-    bool tabDragPending = false;
-    bool tabDragging = false;
+    TabDrag tabDrag;
     bool window_caption_dragging = false;
     bool paneDragPending = false;
     bool paneDragging = false;
     int paneDragLayoutIndex = -1;
     int paneDragPaneIndex = -1;
     POINT paneDragStartPt{};
-    int tabDragIndex = -1;               // window_tabs.items index of the dragged tab
-    POINT tabDragStartPt{};
-    int tabDragLastX = 0;
-    float tabDragPressLeft = 0.0f;       // rest-slot left at press (for grab-offset follow)
-    float tabDragFloatLeft = 0.0f;       // dragged tab left (px, cursor-delta driven)
-    float tabFlowLeft = 0.0f;            // tab strip rest range / slot geometry (px)
-    float tabFlowRight = 0.0f;
-    float tabSlotW = 0.0f;
-    float tabPitch = 0.0f;
-    std::vector<int> tabOrder;           // display position -> window_tabs.items index
-    int tabDragRunPos = 0;               // run start within tabOrder (group drags)
-    int tabDragRunLen = 1;               // >1: the whole group run moves as a block
-    bool tabDragFromChip = false;        // drag started on the group chip
-    int tabDragGroupId = 0;              // chip drag: app::TabGroup::id
-    float tabDragSlots = 1.0f;           // visual width of the drag block in slots
-    float tabDragBlockW = 0.0f;          // >0: collapsed chip drag block (chip+gap, px)
     struct TabTrack { float start = 0.0f; int durationMs = 150; std::chrono::steady_clock::time_point t0; };
     std::unordered_map<const app::LayoutTab*, TabTrack> tabTracks;
     std::unordered_map<const app::LayoutTab*, float> tabOffsets;
@@ -866,7 +854,7 @@ struct AppState : AppCoreOwner {
     std::unordered_set<int> marqueeBase;
 
     // Cut state mirrored into list rows (ui.md §5.2 rule 6: 55% opacity).
-    std::vector<std::wstring> cutPaths;
+    app::CutSelection cutSelection;
     DWORD pendingCutClipboardSequence = 0;
     std::vector<std::wstring> pendingCutClipboardPaths;
     std::vector<std::wstring> completedCutClipboardPaths;
@@ -874,7 +862,6 @@ struct AppState : AppCoreOwner {
     // After a "new folder/file" op lands, select it and start renaming.
     std::wstring pendingRenameName;
 
-    float columnResizeLastX = 0.0f;
     bool folder_size_sort_pending = false;
     ULONGLONG folder_size_sort_due = 0;
     std::shared_ptr<FolderSizesUiCache> folder_sizes_ui_cache;

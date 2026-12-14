@@ -21,6 +21,7 @@
 #include "column_navigation_cases.h"
 #include "navigation_motion_cases.h"
 #include "additional_motion_cases.h"
+#include "tooltip_motion_cases.h"
 #include "interaction_feedback_cases.h"
 
 LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);

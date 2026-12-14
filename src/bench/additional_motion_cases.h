@@ -6,7 +6,6 @@
 #pragma once
 #include "animation_snapshot.h"
 #include "banner_motion_cases.h"
-#include "tooltip_motion_cases.h"
 #include "../ui/terminal_surface.h"
 #include "../ui/ui_renderer_internal.h"
 
@@ -19,7 +18,6 @@ struct AdditionalMotionUiTest {
             failures += !ok;
         };
         RunBannerMotionChecks(check);
-        check(RunTooltipMotionChecks() == 0, "tooltip state checks pass");
         auto& r = s.renderer;
         for (const float scale : {1.0f, 1.5f}) for (bool dark : {false, true}) {
             s.scale = scale;

@@ -5,6 +5,7 @@
 
 #include "../ui/ui_renderer.h"
 #include "../ui/ui_compositor.h"
+#include "../ui/text_diff_window.h"
 #include "../common/localization.h"
 #include "../common/windows_compat.h"
 #include "../app/app_internal.h"

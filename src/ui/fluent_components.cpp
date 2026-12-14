@@ -265,6 +265,7 @@ void Painter::SetCompositor(Compositor* compositor) noexcept {
     round_stroke_.reset();
     svg_dc_.reset();
     svgs_.clear();
+    command_artwork_.clear();
     body_format_.reset();
     nav_format_.reset();
     caption_format_.reset();
@@ -278,6 +279,7 @@ void Painter::SetScale(float scale) noexcept {
     const float resolved = std::max(0.25f, scale);
     if (std::abs(scale_ - resolved) > 0.001f) {
         ClearTextLayoutCache();
+        command_artwork_.clear();
         scale_ = resolved;
         body_format_.reset();
         nav_format_.reset();
@@ -666,8 +668,39 @@ bool Painter::DrawCommandSvg(command_icons::Icon icon, const D2D1_RECT_F& bounds
     const float top = icon == I::NewItem ? std::floor(cy) + 0.5f - size * 0.5f : std::round(cy - size * 0.5f);
     const auto art = D2D1::RectF(left, top, left + size, top + size);
     const int color_resource = has_themed && !high_contrast_ && !monochrome ? (dark_ ? themed->dark : themed->light) : 0;
-    if (color_resource && DrawSvgResource(color_resource, art)) return true;
-    return DrawSvgResource(resource, art, &foreground);
+    if (!dc_) return false;
+    // One vector recording per embedded resource. Only record stable artwork,
+    // so a changing tint or a one-off menu icon does not allocate a list.
+    const auto draw = [&](int id, const D2D1_COLOR_F* tint) {
+        auto& cached = command_artwork_[id];
+        const auto color = tint ? *tint : D2D1_COLOR_F{};
+        if (cached.side != size || cached.color.r != color.r || cached.color.g != color.g ||
+            cached.color.b != color.b || cached.color.a != color.a) {
+            cached.commands.reset();
+            cached.side = size;
+            cached.color = color;
+            return DrawSvgResource(id, art, tint);
+        }
+        if (!cached.commands.get()) {
+            ComPtr<ID2D1CommandList> commands;
+            if (FAILED(dc_->CreateCommandList(&commands))) return DrawSvgResource(id, art, tint);
+            ComPtr<ID2D1Image> target;
+            D2D1_MATRIX_3X2_F previous;
+            dc_->GetTarget(&target);
+            dc_->GetTransform(&previous);
+            dc_->SetTarget(commands.get());
+            dc_->SetTransform(D2D1::IdentityMatrix());
+            const bool drawn = DrawSvgResource(id, {0, 0, size, size}, tint);
+            dc_->SetTransform(previous);
+            dc_->SetTarget(target.get());
+            if (FAILED(commands->Close()) || !drawn) return DrawSvgResource(id, art, tint);
+            cached.commands = std::move(commands);
+        }
+        dc_->DrawImage(cached.commands.get(), D2D1::Point2F(left, top));
+        return true;
+    };
+    if (color_resource && draw(color_resource, nullptr)) return true;
+    return draw(resource, &foreground);
 }
 
 bool Painter::DrawSvgResource(int resource_id, const D2D1_RECT_F& bounds,
@@ -1617,7 +1650,7 @@ void Painter::DrawMenuItem(const MenuItemSpec& spec) {
             cap->SetTrimming(&trim, ellipsis_sign_.get());
         }
         DrawText(spec.shortcut, shortcut_bounds,
-                 cap, highlighted ? foreground : theme_->text_secondary,
+                 cap, highlighted || !spec.state.enabled ? foreground : theme_->text_secondary,
                  spec.shortcut_inline ? HorizontalAlignment::Left : HorizontalAlignment::Right);
         if (cap) {
             cap->SetTrimming(&old_trim, old_sign.get());
@@ -2857,20 +2890,20 @@ void Painter::DrawInfoBar(const InfoBarSpec& spec) {
                       high_contrast_ ? theme_->stroke_card : theme_->stroke_card);
     FillRoundedAccent(dc_, ScratchBrush(accent), spec.bounds, radius, Px(3.0f), AccentEdge::Left);
     const bool stacked = Height(spec.bounds) >= Px(56.0f) && !spec.message.empty();
-    const float icon_top = stacked ? spec.bounds.top + Px(spec.show_icon_background ? 12.0f : 6.0f)
-        : (spec.bounds.top + spec.bounds.bottom - Px(28.0f)) * 0.5f;
-    const auto glyph_bounds = D2D1::RectF(spec.bounds.left + Px(14.0f), icon_top,
-                                          spec.bounds.left + Px(42.0f), icon_top + Px(28.0f));
-    if (spec.show_icon_background) {
-        auto icon_fill = accent;
-        icon_fill.a = dark_ ? 0.18f : 0.10f;
-        FillRoundedRect(glyph_bounds, Px(14.0f), icon_fill);
+    if (spec.show_icon) {
+        const float icon_top = stacked ? spec.bounds.top + Px(spec.show_icon_background ? 12.0f : 6.0f)
+            : (spec.bounds.top + spec.bounds.bottom - Px(28.0f)) * 0.5f;
+        const auto glyph_bounds = D2D1::RectF(spec.bounds.left + Px(14.0f), icon_top,
+                                              spec.bounds.left + Px(42.0f), icon_top + Px(28.0f));
+        if (spec.show_icon_background) {
+            auto icon_fill = accent;
+            icon_fill.a = dark_ ? 0.18f : 0.10f;
+            FillRoundedRect(glyph_bounds, Px(14.0f), icon_fill);
+        }
+        DrawGlyph(spec.glyph.empty() ? fallback_glyph : spec.glyph, glyph_bounds,
+                  spec.kind == InfoBarKind::Informational ? theme_->accent_ink : accent);
     }
-    DrawGlyph(spec.glyph.empty() ? fallback_glyph : spec.glyph, glyph_bounds,
-              spec.kind == InfoBarKind::Informational ? theme_->accent_ink : accent);
-    const float close_space = (spec.show_close ? Px(30.0f + spec.close_inset) : Px(8.0f)) + Px(spec.trailing_width);
-    const auto text_bounds = D2D1::RectF(glyph_bounds.right + Px(10.0f), spec.bounds.top,
-                                         spec.bounds.right - close_space, spec.bounds.bottom);
+    const auto text_bounds = spec.TextBounds(scale_);
     if (stacked) {
         DrawText(spec.title, D2D1::RectF(text_bounds.left, text_bounds.top + Px(10.0f),
                  text_bounds.right, text_bounds.top + Px(30.0f)), BodyFormat(), theme_->text);

@@ -4,6 +4,7 @@
 #include "../ui/file_picker_dialog.h"
 #include "../ui/ui_renderer.h"
 #include "animation_snapshot.h"
+#include "file_picker_list_cases.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -73,6 +74,7 @@ bool RunFileViewFeedback(const std::filesystem::path& output) {
             renderer.SetScale(1.0f);
             PaneViewModel vm;
             vm.view_mode = mode;
+            vm.embedded_picker = true;
             vm.path = L"C:\\Picker fixture";
             vm.is_file_system = false;
             ListEntryView entry;
@@ -82,6 +84,7 @@ bool RunFileViewFeedback(const std::filesystem::path& output) {
             const bool motion = renderer.MotionEnabled() && !IsHighContrast();
             const auto theme = MakeTheme(true, HexColor(0x0078D4));
             const auto bounds = D2D1::RectF(20, 20, 760, 410);
+            SurfaceTransition navigation;
             const auto prefix = mode == ViewMode::Details ? L"details-" : L"icons-";
             fluent::Painter painter(&compositor);
             painter.SetScale(1.0f);
@@ -90,7 +93,8 @@ bool RunFileViewFeedback(const std::filesystem::path& output) {
                 auto* dc = compositor.Dc();
                 dc->BeginDraw();
                 dc->Clear(theme.surface_card);
-                renderer.DrawEmbeddedFileView(vm, bounds, theme, true, 0);
+                renderer.DrawEmbeddedFileView(vm, bounds, theme, true, 0, -1, false,
+                    navigation, vm.path, motion, [] {});
                 painter.BeginFrame(theme);
                 fluent::ControlState field;
                 field.focused = focus > 0.0f;
@@ -122,6 +126,7 @@ bool RunFileViewFeedback(const std::filesystem::path& output) {
         }
     }
     renderer.SetCompositor(nullptr);
+    if (compositor.Dc()) passed &= CheckPickerList(compositor, output);
     compositor.Shutdown();
     DestroyWindow(window);
     return passed;
@@ -138,6 +143,13 @@ int main(int argc, char** argv) {
     }
     if (FAILED(OleInitialize(nullptr))) return 2;
     l10n::Initialize(GetModuleHandleW(nullptr), L"en-US");
+    if (argc == 2 && std::string_view(argv[1]) == "--columns-only") {
+        const bool passed = ui::CheckPickerDividerInput(registry.directory);
+        std::printf("[%s] picker moves the divider hit target and releases capture without submitting\n",
+            passed ? "PASS" : "FAIL");
+        OleUninitialize();
+        return passed ? 0 : 1;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--feedback-only") {
         const bool passed = RunFileViewFeedback(argv[2]);
         OleUninitialize();

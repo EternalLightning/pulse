@@ -99,6 +99,14 @@
                 "attribute patch reaches original file after replay");
             check(reader.vols_[0].next_usn == 1000 && reader.vols_[1].next_usn == 2000,
                 "successful replay retains each volume checkpoint");
+            usn(reader, 0, 200, 5, L"pulse_delta_again.txt", USN_REASON_RENAME_NEW_NAME);
+            check(reader.BuildPathLocked(c_file) == L"C:\\pulse_delta_again.txt" &&
+                reader.ResolvePathLocked(L"C:\\pulse_delta_again.txt") == c_file &&
+                reader.ResolvePathLocked(L"C:\\pulse_delta_renamed.txt") < 0,
+                "a subsequent rename replaces the replayed name and child lookup");
+            reader.SetAttrLocked(c_file, {321, 654});
+            check(reader.AttrAt(c_file).size == 654 && reader.AttrAt(c_file).mtime == 321,
+                "a subsequent attribute update supersedes replayed values on a new file");
         }
         int32_t later_id = -1;
         {

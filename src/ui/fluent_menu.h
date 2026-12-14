@@ -43,6 +43,7 @@ struct FluentMenuSwatch {
     // Non-empty => icon button (Segoe Fluent Icons codepoint) instead of a
     // tag color dot: wider hit target, hover pill, theme text color.
     std::wstring glyph;
+    std::wstring tooltip;
 };
 
 struct FluentMenuChoice {

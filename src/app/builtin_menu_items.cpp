@@ -30,10 +30,10 @@ std::optional<BuiltinMenuItem> ItemForCommand(int command) {
     case CmdSelectAll: case CmdInvertSelection: case CmdSelectWildcard:
         return BuiltinMenuItem::SelectCommands;
     case CmdUndo: return BuiltinMenuItem::Undo;
-    case CmdDetailsPanel: return BuiltinMenuItem::View;
+    case CmdFlatView: case CmdDetailsPanel: return BuiltinMenuItem::View;
     case CmdRefresh: return BuiltinMenuItem::Refresh;
     case CmdNewFolder: case CmdNewFile: case CmdNewTextFile: return BuiltinMenuItem::NewMenu;
-    case CmdPaste: case CmdPasteShortcut: return BuiltinMenuItem::Paste;
+    case CmdPaste: case CmdPasteShortcut: case CmdPasteAsFile: return BuiltinMenuItem::Paste;
     case CmdProperties: return BuiltinMenuItem::Properties;
     case CmdFolderProperties: return BuiltinMenuItem::FolderProperties;
     case CmdNewMenu: return BuiltinMenuItem::NewMenu;
@@ -51,10 +51,14 @@ std::optional<BuiltinMenuItem> ItemForRow(const ui::FluentMenuItem& row) {
     if (row.command != CmdNone || row.children.empty()) return std::nullopt;
     const auto owns_children = [&](BuiltinMenuItem owner) {
         return std::all_of(row.children.begin(), row.children.end(), [&](const auto& child) {
-            return ItemForCommand(child.command) == owner;
+            if (child.choices.empty()) return ItemForCommand(child.command) == owner;
+            return std::ranges::all_of(child.choices, [&](const auto& choice) {
+                return ItemForCommand(choice.command) == owner;
+            });
         });
     };
-    for (const auto owner : {BuiltinMenuItem::View, BuiltinMenuItem::Sort, BuiltinMenuItem::Group})
+    for (const auto owner : {BuiltinMenuItem::View, BuiltinMenuItem::Sort, BuiltinMenuItem::Group,
+                              BuiltinMenuItem::SelectCommands})
         if (owns_children(owner)) return owner;
     return std::nullopt;
 }

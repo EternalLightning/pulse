@@ -2,11 +2,78 @@
 #include "app_ui_schedule.h"
 #include "details_columns_ui.h"
 #include "app_commands.h"
+#include "app_hosted_edit.h"
 #include "app_navigation.h"
 #include "app_runtime.h"
-#include "../ui/details_column_labels.h"
+#include "../ui/details_column_menu.h"
 
 namespace pulse {
+namespace {
+app::Tab* ColumnTab(AppState& s, int pane_index) {
+    auto* pane = PaneAtSlot(s, pane_index);
+    return pane ? pane->ActiveTab() : nullptr;
+}
+
+app::Tab* ResizeTab(AppState& s) {
+    const auto& resize = s.columnResize;
+    auto* tab = ColumnTab(s, resize.pane);
+    return tab && tab->network_identity == resize.tab && tab->navigation_revision == resize.navigation_revision &&
+        tab->view_mode_revision == resize.view_mode_revision ? tab : nullptr;
+}
+
+ui::MainRenderer::ColumnWidths Widths(app::Tab& tab) {
+    return {tab.details_column_dividers, tab.PathColumnDividers(), tab.details_columns};
+}
+}
+
+void BeginColumnResize(AppState& s, const ui::WindowViewModel& vm, const ui::HitTestResult& hit, float x) {
+    if (hit.pane_index < 0 || hit.pane_index >= static_cast<int>(vm.pane_slots.size())) return;
+    const auto* tab = ColumnTab(s, hit.pane_index);
+    if (!tab) return;
+    const auto& slot = vm.pane_slots[static_cast<size_t>(hit.pane_index)];
+    auto drag = s.renderer.BeginColumnResize(s.renderer.PaneBodyBounds(slot.pane, slot.rect), slot.pane, hit.index, x);
+    if (!drag.Active()) return;
+    s.columnResize = {drag, hit.pane_index, tab->network_identity, tab->navigation_revision, tab->view_mode_revision};
+    s.hoverRegion = static_cast<int>(ui::HitTestResult::ColumnDivider);
+    s.hoverControlIndex = hit.index;
+    s.hoverPaneIndex = hit.pane_index;
+    SetCapture(s.hwnd);
+    InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
+void MoveColumnResize(AppState& s, float x) {
+    auto& drag = s.columnResize.drag;
+    if (!drag.Active() || drag.last_x == x) return;
+    auto* tab = ResizeTab(s);
+    if (!tab) return EndColumnResize(s);
+    s.renderer.ResizeColumn(drag, x, Widths(*tab));
+    if (s.renameIndex >= 0) LayoutRenameOverlay(s);
+    InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
+void EndColumnResize(AppState& s) {
+    const auto& drag = s.columnResize.drag;
+    if (!drag.Active()) return;
+    if (drag.moved && drag.mode != ui::MainRenderer::ColumnResize::Mode::Paths) {
+        if (auto* tab = ResizeTab(s)) RememberFolderColumns(s, *tab);
+    }
+    s.columnResize = {};
+    if (GetCapture() == s.hwnd) ReleaseCapture();
+    InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
+void AutoFitColumn(AppState& s, const ui::WindowViewModel& vm, const ui::HitTestResult& hit) {
+    EndColumnResize(s);
+    if (hit.pane_index < 0 || hit.pane_index >= static_cast<int>(vm.pane_slots.size())) return;
+    auto* tab = ColumnTab(s, hit.pane_index);
+    if (!tab) return;
+    const auto& slot = vm.pane_slots[static_cast<size_t>(hit.pane_index)];
+    s.renderer.AutoFitColumn(s.renderer.PaneBodyBounds(slot.pane, slot.rect), slot.pane, hit.index, Widths(*tab));
+    if (!slot.pane.HasPathColumn()) RememberFolderColumns(s, *tab);
+    if (s.renameIndex >= 0) LayoutRenameOverlay(s);
+    InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
 void ShowDetailsColumnsMenu(AppState& s, POINT point, int pane_index) {
     auto* pane = PaneAtSlot(s, pane_index);
     auto* tab = pane ? pane->ActiveTab() : nullptr;
@@ -14,49 +81,15 @@ void ShowDetailsColumnsMenu(AppState& s, POINT point, int pane_index) {
     ui::PaneViewModel vm;
     FillAppPaneViewModel(s, vm, *pane);
     if (vm.HasPathColumn()) return;
-    using K = model::DetailsColumnKind;
-    auto prefs = tab->details_columns.configured ? tab->details_columns : model::DefaultDetailsColumns();
-    if (!vm.ShowStatusColumn() && !prefs.show_cloud_on_local) std::erase(prefs.order, K::Cloud);
-    std::vector<ui::FluentMenuItem> items;
-    for (size_t index = 2; index < model::kDetailsColumnCount; ++index) {
-        const auto kind = static_cast<K>(index);
-        ui::FluentMenuItem item;
-        item.text = ui::DetailsColumnLabel(kind);
-        auto position = std::find(prefs.order.begin(), prefs.order.end(), kind);
-        const bool visible = position != prefs.order.end();
-        const auto visibility_action = visible ? l10n::Pick(L"隐藏", L"Hide") : l10n::Pick(L"显示", L"Show");
-        for (const auto& action : {std::pair{1, visibility_action},
-                                   std::pair{2, l10n::Pick(L"向前移动", L"Move earlier")},
-                                   std::pair{3, l10n::Pick(L"向后移动", L"Move later")}}) {
-            ui::FluentMenuItem child;
-            child.text = action.second; child.command = static_cast<int>(index) * 10 + action.first;
-            child.enabled = action.first == 1 || (visible && (action.first == 2
-                ? position != prefs.order.begin() + 1 : position + 1 != prefs.order.end()));
-            item.children.push_back(std::move(child));
-        }
-        items.push_back(std::move(item));
-    }
-    items.back().separator_after = true;
-    ui::FluentMenuItem reset; reset.command = 1;
-    reset.text = l10n::Pick(L"恢复默认列", L"Reset columns"); items.push_back(std::move(reset));
+    const auto identity = tab->network_identity;
+    const auto navigation = tab->navigation_revision;
     s.menu->SetTheme(s.darkMode, s.accentColor);
-    const int action = s.menu->TrackPopup(point, std::move(items));
-    if (!action) return;
-    if (action == 1) prefs = {};
-    else {
-        const auto kind = static_cast<K>(action / 10);
-        auto position = std::find(prefs.order.begin(), prefs.order.end(), kind);
-        if (action % 10 == 1) {
-            const bool show = position == prefs.order.end();
-            if (kind == K::Cloud) prefs.show_cloud_on_local = show && !vm.ShowStatusColumn();
-            if (show) prefs.order.push_back(kind);
-            else prefs.order.erase(position);
-        } else if (action % 10 == 2 && position != prefs.order.end() && position != prefs.order.begin() + 1)
-            std::iter_swap(position, position - 1);
-        else if (action % 10 == 3 && position != prefs.order.end() && position + 1 != prefs.order.end())
-            std::iter_swap(position, position + 1);
-    }
-    tab->details_columns = std::move(prefs);
+    auto columns = ui::TrackDetailsColumnMenu(*s.menu, point, tab->details_columns, vm.ShowStatusColumn());
+    if (!columns) return;
+    // The menu pumps messages. Its original tab may have navigated or closed.
+    tab = ColumnTab(s, pane_index);
+    if (!tab || tab->network_identity != identity || tab->navigation_revision != navigation) return;
+    Widths(*tab).ApplyLayout(std::move(*columns));
     RememberFolderColumns(s, *tab);
     PostMessageW(s.hwnd, WM_GIT_STATUS_CHANGED, 0, 0);
     InvalidateRect(s.hwnd, nullptr, FALSE);

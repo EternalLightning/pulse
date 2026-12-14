@@ -22,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
 
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "shell32.lib")
@@ -128,10 +129,6 @@ AppPrefsWriter& PrefsWriter() {
     return writer;
 }
 
-} // namespace
-
-namespace {
-
 void DeleteStoredWallpapers(const std::wstring& dir) {
     static constexpr const wchar_t* kExt[] = {
         L".jpg", L".jpeg", L".png", L".bmp", L".webp", L".jfif", L".img"
@@ -147,221 +144,132 @@ bool SamePath(const std::wstring& a, const std::wstring& b) {
 } // namespace
 
 void AppPrefs::ResetToDefaults() {
-    saves_enabled_ = true;
-    launch_on_startup = false;
-    terminal_shell = ops::TerminalShell::WindowsPowerShell;
-    terminal_pwsh_path.clear();
-    terminal_display = {};
-    terminal_panel_width = kDefaultTerminalPanelWidth;
-    close_last_tab_window = false;
-    keep_running_on_close = false;
-    open_folders_in_pulse = false;
-    take_over_win_e = false;
-    take_over_this_pc = false;
-    experimental_explorer_takeover = false;
-    foreground_file_dialog_takeover = false;
-    file_dialog_bridge_registered = false;
-    verify_copies = false;
-    show_status_performance = false;
-    text_compare_enabled = true;
-    show_pinned_tab_names = true;
-    new_tab_home = false;
-    home_quick_access = {};
-    external_open_mode = ExternalOpenMode::ReuseOpenedLocation;
-    list_smart_date = true;
-    list_zebra_rows = true;
-    list_size_bar = false;
-    auto_folder_size = true;
-    folder_sort_mode = 0;
-    folder_views.Clear();
-    search_pinyin = false;
-    global_search_enabled = false;
-    global_search_modifiers = 1;
-    global_search_key = 32;
-    command_shortcuts.clear();
-    toolbar_order.assign(ui::kDefaultToolbarOrder.begin(), ui::kDefaultToolbarOrder.end());
-    toolbar_programs.clear();
-    show_hidden_files = false;
-    show_protected_os_files = false;
-    blank_click_go_back = false;
-    change_tracking_enabled = false;
-    change_tracking_days = 7;
-    theme_mode = -1;
-    language = L"system";
-    window_effect = L"mica-alt";
-    background_image.clear();
-    lock_window_size = false;
-    wallpaper_visibility = 50;
-    wallpaper_blur = 1;
-    row_height = 34;
-    text_render = 0;
-    sidebar_width = 224;
-    address_search_current = false;
-    address_search_content = false;
-    staging_tray_enabled = true;
-    accent_rgb.clear();
-    accent_follow_system = false;
-    custom_tag_colors.clear();
-    duplicate_scan_scope = 0;
-    duplicate_scan_folder.clear();
-    duplicate_scan_drive.clear();
+    // Reset all settings together, preserving the current storage policy and pending save.
+    AppPrefs defaults;
+    defaults.persist = persist;
+    defaults.had_file = had_file;
+    defaults.save_due_ = save_due_;
+    *this = std::move(defaults);
 }
 
 std::wstring AppPrefs::ToJson() const {
-    std::wstring escaped_effect;
-    std::wstring escaped_image;
-    std::wstring escaped_language;
-    pulse::json::Escape(window_effect, escaped_effect);
-    pulse::json::Escape(background_image, escaped_image);
-    pulse::json::Escape(language, escaped_language);
-    std::wstring out = L"{\n  \"version\":7,\n  \"launch_on_startup\":";
-    out += launch_on_startup ? L"true" : L"false";
-    out += L",\n  \"terminal_shell\":" + std::to_wstring(static_cast<int>(terminal_shell));
-    out += L",\n  \"terminal_pwsh_path\":\"";
-    pulse::json::Escape(terminal_pwsh_path, out);
-    out += L"\",\n  \"terminal_font_family\":\"";
-    pulse::json::Escape(terminal_display.font_family, out);
-    out += L"\",\n  \"terminal_font_size\":" + std::to_wstring(terminal_display.font_size);
-    out += L",\n  \"terminal_follow_directory\":";
-    out += terminal_display.follow_directory ? L"true" : L"false";
-    out += L",\n  \"terminal_panel_width\":" + std::to_wstring(terminal_panel_width);
-    out += L",\n  \"close_last_tab_window\":";
-    out += close_last_tab_window ? L"true" : L"false";
-    out += L",\n  \"keep_running_on_close\":";
-    out += keep_running_on_close ? L"true" : L"false";
-    out += L",\n  \"open_folders_in_pulse\":";
-    out += open_folders_in_pulse ? L"true" : L"false";
-    out += L",\n  \"take_over_win_e\":";
-    out += take_over_win_e ? L"true" : L"false";
-    out += L",\n  \"take_over_this_pc\":";
-    out += take_over_this_pc ? L"true" : L"false";
-    out += L",\n  \"experimental_explorer_takeover\":";
-    out += experimental_explorer_takeover ? L"true" : L"false";
-    out += L",\n  \"foreground_file_dialog_takeover\":";
-    out += foreground_file_dialog_takeover ? L"true" : L"false";
-    out += L",\n  \"verify_copies\":";
-    out += verify_copies ? L"true" : L"false";
-    out += L",\n  \"show_status_performance\":";
-    out += show_status_performance ? L"true" : L"false";
-    out += L",\n  \"text_compare_enabled\":";
-    out += text_compare_enabled ? L"true" : L"false";
-    out += L",\n  \"show_pinned_tab_names\":";
-    out += show_pinned_tab_names ? L"true" : L"false";
-    out += L",\n  \"new_tab_home\":";
-    out += new_tab_home ? L"true" : L"false";
-    out += L",\n  \"external_open_mode\":" + std::to_wstring(static_cast<int>(external_open_mode));
-    out += L",\n  \"list_smart_date\":";
-    out += list_smart_date ? L"true" : L"false";
-    out += L",\n  \"list_zebra_rows\":";
-    out += list_zebra_rows ? L"true" : L"false";
-    out += L",\n  \"list_size_bar\":";
-    out += list_size_bar ? L"true" : L"false";
-    out += L",\n  \"auto_folder_size\":";
-    out += auto_folder_size ? L"true" : L"false";
-    out += L",\n  \"folder_sort_mode\":";
-    out += std::to_wstring(folder_sort_mode >= 0 && folder_sort_mode <= 2 ? folder_sort_mode : 0);
-    out += L",\n  \"show_hidden_files\":";
-    out += show_hidden_files ? L"true" : L"false";
-    out += L",\n  \"show_protected_os_files\":";
-    out += show_protected_os_files ? L"true" : L"false";
-    out += L",\n  \"search_pinyin\":";
-    out += search_pinyin ? L"true" : L"false";
-    out += L",\n  \"global_search_enabled\":";
-    out += global_search_enabled ? L"true" : L"false";
-    out += L",\n  \"global_search_modifiers\":" + std::to_wstring(global_search_modifiers);
-    out += L",\n  \"global_search_key\":" + std::to_wstring(global_search_key);
+    std::wstring out;
+    out.reserve(3072);
+    out = L"{\n  \"version\":7";
+    auto key = [&](std::wstring_view name) {
+        out += L",\n  \"";
+        out += name;
+        out += L"\":";
+    };
+    auto flag = [&](std::wstring_view name, bool value) {
+        key(name);
+        out += value ? L"true" : L"false";
+    };
+    auto number = [&](std::wstring_view name, auto value) {
+        key(name);
+        out += std::to_wstring(value);
+    };
+    auto string = [&](std::wstring_view name, const std::wstring& value) {
+        key(name);
+        json::AppendQuoted(value, out);
+    };
+
+    flag(L"launch_on_startup", launch_on_startup);
+    number(L"terminal_shell", static_cast<int>(terminal_shell));
+    string(L"terminal_pwsh_path", terminal_pwsh_path);
+    string(L"terminal_font_family", terminal_display.font_family);
+    number(L"terminal_font_size", terminal_display.font_size);
+    flag(L"terminal_follow_directory", terminal_display.follow_directory);
+    number(L"terminal_panel_width", terminal_panel_width);
+    flag(L"close_last_tab_window", close_last_tab_window);
+    flag(L"keep_running_on_close", keep_running_on_close);
+    flag(L"open_folders_in_pulse", open_folders_in_pulse);
+    flag(L"take_over_win_e", take_over_win_e);
+    flag(L"take_over_this_pc", take_over_this_pc);
+    flag(L"experimental_explorer_takeover", experimental_explorer_takeover);
+    flag(L"foreground_file_dialog_takeover", foreground_file_dialog_takeover);
+    flag(L"verify_copies", verify_copies);
+    flag(L"show_status_performance", show_status_performance);
+    flag(L"text_compare_enabled", text_compare_enabled);
+    flag(L"show_pinned_tab_names", show_pinned_tab_names);
+    flag(L"new_tab_home", new_tab_home);
+    number(L"external_open_mode", static_cast<int>(external_open_mode));
+    flag(L"list_smart_date", list_smart_date);
+    flag(L"list_zebra_rows", list_zebra_rows);
+    flag(L"list_size_bar", list_size_bar);
+    flag(L"auto_folder_size", auto_folder_size);
+    number(L"folder_sort_mode", folder_sort_mode >= 0 && folder_sort_mode <= 2 ? folder_sort_mode : 0);
+    flag(L"show_hidden_files", show_hidden_files);
+    flag(L"show_protected_os_files", show_protected_os_files);
+    flag(L"search_pinyin", search_pinyin);
+    flag(L"global_search_enabled", global_search_enabled);
+    number(L"global_search_modifiers", global_search_modifiers);
+    number(L"global_search_key", global_search_key);
     out += L",\n  \"command_shortcuts\":[";
     for (size_t i = 0; i < command_shortcuts.size(); ++i) {
-        const auto& entry = command_shortcuts[i];
-        if (i) out += L",";
-        out += L"{\"command\":" + std::to_wstring(entry.command) +
-            L",\"key\":" + std::to_wstring(entry.shortcut.key) +
-            L",\"ctrl\":" + (entry.shortcut.ctrl ? std::wstring(L"true") : std::wstring(L"false")) +
-            L",\"shift\":" + (entry.shortcut.shift ? std::wstring(L"true") : std::wstring(L"false")) +
-            L",\"alt\":" + (entry.shortcut.alt ? std::wstring(L"true") : std::wstring(L"false")) + L"}";
+        const auto& [command, shortcut] = command_shortcuts[i];
+        if (i) out += L',';
+        out += L"{\"command\":";
+        out += std::to_wstring(command);
+        out += L",\"key\":";
+        out += std::to_wstring(shortcut.key);
+        out += shortcut.ctrl ? L",\"ctrl\":true" : L",\"ctrl\":false";
+        out += shortcut.shift ? L",\"shift\":true" : L",\"shift\":false";
+        out += shortcut.alt ? L",\"alt\":true}" : L",\"alt\":false}";
     }
     out += L"],\n  \"toolbar_order\":[";
     for (size_t i = 0; i < toolbar_order.size(); ++i) {
-        if (i) out += L",";
+        if (i) out += L',';
         out += std::to_wstring(toolbar_order[i]);
     }
     out += L"],\n  \"toolbar_programs\":[";
     for (size_t i = 0; i < toolbar_programs.size(); ++i) {
         const auto& program = toolbar_programs[i];
-        if (i) out += L",";
-        out += L"{\"command\":" + std::to_wstring(program.command) + L",\"path\":\"";
-        pulse::json::Escape(program.path, out);
-        out += L"\"}";
+        if (i) out += L',';
+        out += L"{\"command\":";
+        out += std::to_wstring(program.command);
+        out += L",\"path\":";
+        json::AppendQuoted(program.path, out);
+        out += L'}';
     }
-    out += L"]";
-    out += L",\n  \"blank_click_go_back\":";
-    out += blank_click_go_back ? L"true" : L"false";
-    out += L",\n  \"change_tracking_enabled\":";
-    out += change_tracking_enabled ? L"true" : L"false";
-    out += L",\n  \"change_tracking_days\":";
-    out += std::to_wstring(change_tracking_days == 1 || change_tracking_days == 3 ? change_tracking_days : 7);
-    out += L",\n  \"theme_mode\":";
-    out += std::to_wstring(theme_mode);
-    out += L",\n  \"language\":\"";
-    out += escaped_language;
-    out += L"\"";
-    out += L",\n  \"window_effect\":\"";
-    out += escaped_effect;
-    out += L"\",\n  \"background_image\":\"";
-    out += escaped_image;
-    out += L"\",\n  \"lock_window_size\":";
-    out += lock_window_size ? L"true" : L"false";
-    out += L",\n  \"row_height\":";
-    out += std::to_wstring(row_height);
-    out += L",\n  \"text_render\":";
-    out += std::to_wstring(text_render >= 0 && text_render <= 2 ? text_render : 0);
-    out += L",\n  \"sidebar_width\":" + std::to_wstring(sidebar_width);
-    out += L",\n  \"address_search_current\":" + std::to_wstring(address_search_current);
-    out += L",\n  \"address_search_content\":" + std::to_wstring(address_search_content);
-    out += L",\n  \"staging_tray_enabled\":";
-    out += staging_tray_enabled ? L"true" : L"false";
-    out += L",\n  \"wallpaper_visibility\":";
-    out += std::to_wstring(wallpaper_visibility);
-    out += L",\n  \"wallpaper_blur\":";
-    out += std::to_wstring(wallpaper_blur);
-    out += L",\n  \"accent_rgb\":\"";
-    {
-        std::wstring escaped_accent;
-        pulse::json::Escape(accent_rgb, escaped_accent);
-        out += escaped_accent;
-    }
-    out += L"\",\n  \"accent_follow_system\":" + std::to_wstring(accent_follow_system);
+    out += L']';
+    flag(L"blank_click_go_back", blank_click_go_back);
+    flag(L"change_tracking_enabled", change_tracking_enabled);
+    number(L"change_tracking_days", change_tracking_days == 1 || change_tracking_days == 3 ? change_tracking_days : 7);
+    number(L"theme_mode", theme_mode);
+    string(L"language", language);
+    string(L"window_effect", window_effect);
+    string(L"background_image", background_image);
+    flag(L"lock_window_size", lock_window_size);
+    number(L"row_height", row_height);
+    number(L"text_render", text_render >= 0 && text_render <= 2 ? text_render : 0);
+    number(L"sidebar_width", sidebar_width);
+    number(L"address_search_current", address_search_current);
+    number(L"address_search_content", address_search_content);
+    flag(L"staging_tray_enabled", staging_tray_enabled);
+    number(L"wallpaper_visibility", wallpaper_visibility);
+    number(L"wallpaper_blur", wallpaper_blur);
+    string(L"accent_rgb", accent_rgb);
+    number(L"accent_follow_system", accent_follow_system);
     out += L",\n  \"custom_tag_colors\":[";
     for (size_t i = 0; i < custom_tag_colors.size(); ++i) {
         wchar_t hex[8]{};
         swprintf_s(hex, L"%06X", custom_tag_colors[i] & 0x00FFFFFFu);
-        if (i > 0) out += L",";
-        out += L"\"";
+        if (i) out += L',';
+        out += L'"';
         out += hex;
-        out += L"\"";
+        out += L'"';
     }
-    out += L"],\n  \"duplicate_scan_scope\":";
-    out += std::to_wstring(duplicate_scan_scope);
-    out += L",\n  \"duplicate_scan_folder\":\"";
-    {
-        std::wstring escaped;
-        pulse::json::Escape(duplicate_scan_folder, escaped);
-        out += escaped;
-    }
-    out += L"\",\n  \"duplicate_scan_drive\":\"";
-    {
-        std::wstring escaped;
-        pulse::json::Escape(duplicate_scan_drive, escaped);
-        out += escaped;
-    }
-    out += L"\"";
-    out += L",\n  \"home_quick_access\":{\"hidden\":" +
-        std::to_wstring(home_quick_access.hidden & model::kHomeQuickAccessHiddenMask) + L",\"folders\":[";
+    out += L']';
+    number(L"duplicate_scan_scope", duplicate_scan_scope);
+    string(L"duplicate_scan_folder", duplicate_scan_folder);
+    string(L"duplicate_scan_drive", duplicate_scan_drive);
+    out += L",\n  \"home_quick_access\":{\"hidden\":";
+    out += std::to_wstring(home_quick_access.hidden & model::kHomeQuickAccessHiddenMask);
+    out += L",\"folders\":[";
     for (size_t i = 0; i < home_quick_access.folders.size(); ++i) {
-        std::wstring escaped;
-        pulse::json::Escape(home_quick_access.folders[i], escaped);
-        if (i) out += L",";
-        out += L"\"" + escaped + L"\"";
+        if (i) out += L',';
+        json::AppendQuoted(home_quick_access.folders[i], out);
     }
     out += L"]}";
     folder_views.AppendJson(out);
@@ -373,7 +281,7 @@ bool AppPrefs::FromJson(const std::wstring& json, int legacy_terminal_panel_widt
     const pulse::json::Document doc(json);
     if (!doc.Is(pulse::json::Kind::Object)) return false;
     saves_enabled_ = true;
-    folder_views.ReadJson(json);
+    folder_views.ReadJson(doc);
     launch_on_startup = pulse::json::ExtractBool(doc, L"launch_on_startup", false);
     const int shell = pulse::json::ExtractInt(doc, L"terminal_shell", 0);
     terminal_shell = shell >= 0 && shell <= static_cast<int>(ops::TerminalShell::PowerShell7)

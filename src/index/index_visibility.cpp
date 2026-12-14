@@ -40,14 +40,7 @@ void Engine::RefreshSubtreeVisibilityLocked(int32_t root, DeltaLog* delta) {
                 ShouldSkipName(NameOf(id)) || IsExcludedPath(BuildPathLocked(id)))
                 flags |= kFlagHidden;
             if (flags != node.flags) {
-                if (id >= BaseCount()) {
-                    live_.nodes[static_cast<size_t>(id - BaseCount())].flags = flags;
-                } else {
-                    Patch& patch = patches_[id];
-                    patch.parent = node.parent;
-                    patch.flags = flags;
-                    patch.has_meta = true;
-                }
+                SetMetaLocked(id, node.parent, flags);
                 if (delta) delta->QueuePatch(id, static_cast<uint8_t>(PatchBits::Meta),
                                              node.parent, flags, 0, 0, {});
             }

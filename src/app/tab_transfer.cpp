@@ -163,31 +163,6 @@ AppState* WindowTransferTargetAtPoint(AppState& source, POINT screen_point, bool
     return nullptr;
 }
 
-bool CancelWindowTransferDrag(AppState& state) {
-    if (!state.tabDragPending && !state.tabDragging &&
-        !state.paneDragPending && !state.paneDragging) return false;
-    state.paneDragPending = false;
-    state.paneDragging = false;
-    state.paneDragLayoutIndex = state.paneDragPaneIndex = -1;
-    state.tabDragPending = false;
-    state.tabDragging = false;
-    state.tabDragIndex = -1;
-    state.tabDragRunPos = 0;
-    state.tabDragRunLen = 1;
-    state.tabDragFromChip = false;
-    state.tabDragGroupId = 0;
-    state.tabDragSlots = 1.0f;
-    state.tabDragBlockW = 0.0f;
-    state.tabOrder.clear();
-    state.tabTracks.clear();
-    state.tabOffsets.clear();
-    state.chipTracks.clear();
-    state.chipOffsets.clear();
-    if (GetCapture() == state.hwnd) ReleaseCapture();
-    InvalidateRect(state.hwnd, nullptr, FALSE);
-    return true;
-}
-
 void BeginWindowCaptionTransfer(HWND hwnd) {
     if (caption_drag_window) return;
     caption_drag_window = hwnd;

@@ -104,6 +104,14 @@ bool IsLinkDestinationPath(const std::wstring& value) {
     return !LinkDestination(value).empty();
 }
 
+std::wstring LinkMigrationPath(std::wstring value, bool source) {
+    value = CleanPath(std::move(value));
+    if (!AbsolutePath(value)) return {};
+    while (value.size() > 3 && value.back() == L'\\') value.pop_back();
+    if (source) return LinkDestination(value);
+    return FullPath(value);
+}
+
 DWORD CreateFileSystemLink(LinkType type, std::wstring link, std::wstring target) {
     link = LinkDestination(link);
     target = CleanPath(std::move(target));

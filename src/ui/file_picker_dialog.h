@@ -99,6 +99,7 @@ struct FilePickerSpec {
     bool external_handoff = false;
     model::FolderSortMode folder_sort = model::FolderSortMode::FoldersFirst;
     std::function<PickerFolderView(const std::wstring&)> folder_view;
+    bool (*is_cloud_path)(const std::wstring&) = nullptr;
 
     // Called on a worker when opening the picker.
     PickerPlacesLoader load_places;

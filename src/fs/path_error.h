@@ -7,12 +7,21 @@
 #include <windows.h>
 
 namespace pulse::fs {
-enum class PathError { None, Offline, AccessDenied, Cancelled, Busy, Provider };
+enum class PathError { None, Offline, AccessDenied, Missing, Cancelled, Busy, Provider };
 
 inline PathError ClassifyPathError(DWORD error) noexcept {
     switch (error) {
     case ERROR_SUCCESS: return PathError::None;
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_DIRECTORY: return PathError::Missing;
     case ERROR_ACCESS_DENIED:
+    case ERROR_NETWORK_ACCESS_DENIED:
+    case ERROR_PRIVILEGE_NOT_HELD:
+    case ERROR_ELEVATION_REQUIRED:
+    case ERROR_INVALID_PASSWORD:
+    case ERROR_NOT_AUTHENTICATED:
+    case ERROR_SESSION_CREDENTIAL_CONFLICT:
     case ERROR_LOGON_FAILURE:
     case ERROR_ACCOUNT_RESTRICTION:
     case ERROR_PASSWORD_EXPIRED: return PathError::AccessDenied;
@@ -22,6 +31,10 @@ inline PathError ClassifyPathError(DWORD error) noexcept {
     case ERROR_NOT_ENOUGH_MEMORY:
     case ERROR_NO_SYSTEM_RESOURCES: return PathError::Busy;
     case ERROR_BAD_NETPATH:
+    case ERROR_BAD_NET_NAME:
+    case ERROR_NO_NETWORK:
+    case ERROR_NOT_CONNECTED:
+    case ERROR_UNEXP_NET_ERR:
     case ERROR_NETNAME_DELETED:
     case ERROR_CONNECTION_UNAVAIL:
     case ERROR_NETWORK_UNREACHABLE:

@@ -192,7 +192,9 @@ bool EngineTestAccess::NamePoolFixture() {
         e.struct_changes_ = 0;
         check(reason_is(e.MaintenanceMergeReason(now, 64ull << 20), "delta_threshold"), "delta-size merge trigger remains active");
         e.deleted_ = static_cast<size_t>(e.LiveCount()) / 10 + 1;
-        check(reason_is(e.MaintenanceMergeReason(now, 0), "deleted_ratio"), "deletion-ratio merge has its own diagnostic reason");
+        const auto merge_due = e.last_merge_tick_ + 10ull * 60 * 1000;
+        check(!e.MaintenanceMergeReason(merge_due - 1, 0), "deletion ratio respects the ten-minute merge interval");
+        check(reason_is(e.MaintenanceMergeReason(merge_due, 0), "deleted_ratio"), "deletion-ratio merge has its own diagnostic reason");
         e.deleted_ = 1;
         e.struct_changes_ = 7;
         check(reason_is(e.MaintenanceMergeReason(now + 600001, 0), "quiet_changes"), "quiet pending changes can still publish a new base");

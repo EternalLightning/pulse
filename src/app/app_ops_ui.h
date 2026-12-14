@@ -23,6 +23,7 @@ void EnsureOperationWindow(AppState& s);
 void InitializeOperationCenter(AppState& s);
 void ToggleOperationCenter(AppState& s);
 void UpdateOperationCenter(AppState& s);
+ops::OpsManager::TaskActivity OperationCenterActivity(AppState& s);
 std::vector<ops::OpStatus> CollectOperationCenterTasks(AppState& s);
 AppState* ResolveOperationCenterTask(AppState& s, uint64_t& task);
 void SyncOperationCenters(AppState& s);

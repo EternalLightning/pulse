@@ -33,6 +33,8 @@ struct InputDialogSpec {
     std::wstring browse_text;
     std::function<bool(HWND, std::wstring&)> browse;
     std::function<InputDialogValidation(const std::vector<std::wstring>&)> validate;
+    bool select_stem = false;
+    std::function<bool()> still_valid;
 };
 
 struct InputDialogResult {
@@ -46,7 +48,7 @@ InputDialogResult ShowInputDialog(HWND owner, const InputDialogSpec& spec,
 
 inline constexpr size_t kNewTextDocumentNameLimit = 251;
 std::wstring PromptFileName(HWND owner, InputDialogSpec spec, std::wstring initial, size_t limit,
-                            bool dark, D2D1_COLOR_F accent);
+                            bool dark, D2D1_COLOR_F accent, bool conflict = false);
 
 #ifdef PULSE_UI_TEST_HOOKS
 // Nonzero wParam renders without Present so UI-thread readbacks retain the frame.

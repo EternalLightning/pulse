@@ -92,18 +92,24 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
         for (int i = 0; i < 2 + static_cast<int>(vm.settings_transfer_pending); ++i)
             add(l.transfer_action[i], H::SettingsDiagnosticsAction, i + 3, -1, !vm.settings_transfer_busy);
     } else if (vm.settings_page == 12) {
-        const auto link = [&](D2D1_RECT_F bounds, int index, bool enabled = true) {
-            const float offset = settings_content_surface_.IncomingOffset(L"12").value_or(0.0f);
-            bounds.left += offset;
-            bounds.right += offset;
-            add(bounds, H::SettingsCreateLink, index, -1, enabled);
-        };
-        link(l.link_type, LinkTypeChoice);
-        for (int path = 0; path < 2; ++path) {
-            link(l.link_path[path], LinkTargetPath + path);
-            link(l.link_browse[path], LinkBrowseTarget + path);
+        const float offset = settings_content_surface_.IncomingOffset(L"12").value_or(0.0f);
+        for (int card = 0; card < LinkCardCount; ++card) {
+            const auto& form = vm.settings_link_creation[card];
+            if (form.pending) continue;
+            const auto& c = l.link_cards[card];
+            const auto link = [&](D2D1_RECT_F bounds, int index) {
+                bounds.left += offset;
+                bounds.right += offset;
+                add(bounds, H::SettingsCreateLink, index, card);
+            };
+            if (card == LinkManualCard) link(l.link_type, LinkTypeChoice);
+            for (int path = 0; path < 2; ++path) {
+                link(c.path[path], LinkTargetPath + path);
+                link(c.browse[path], LinkBrowseTarget + path);
+                if (card == LinkMigrationCard && path == 0) link(l.link_source_folder, LinkBrowseSourceFolder);
+            }
+            if (form.ready) link(c.action, LinkCreate);
         }
-        link(l.link_action, LinkCreate, vm.settings_link_creation.ready);
     } else if (vm.settings_page == 11) {
         add(l.home_access_add, H::SettingsHomeQuickAccess, HomeAccessAddFolder);
         add(l.home_access_reset, H::SettingsHomeQuickAccess, HomeAccessReset);
@@ -192,16 +198,17 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
         add(l.dup_skip_small_row, H::SettingsDupSkipSmallFiles, -1, -1, !vm.dup_scanning);
         add(l.dup_scan, H::SettingsDupScan, -1, -1, vm.dup_can_scan && !vm.dup_scanning);
         add(l.dup_cancel, H::SettingsDupCancel, -1, -1, vm.dup_scanning);
+        const auto groups = vm.DuplicateGroups();
         for (size_t i = 0; i < l.dup_keep.size(); ++i) {
             const int group = l.dup_keep_group[i], file = l.dup_keep_file[i];
-            const auto& path = vm.dup_groups[static_cast<size_t>(group)].files[static_cast<size_t>(file)].path;
+            const auto& path = groups[static_cast<size_t>(group)].files[static_cast<size_t>(file)].path;
             add(l.dup_keep[i], H::SettingsDupKeep, group, file, !vm.dup_scanning, path);
             add(l.dup_open[i], H::SettingsDupOpen, group, file, true, path);
         }
         std::wstring all_groups;
-        for (size_t i = 0; i < vm.dup_groups.size(); ++i) {
+        for (size_t i = 0; i < groups.size(); ++i) {
             std::wstring identity;
-            for (const auto& file : vm.dup_groups[i].files) identity += file.path + L'\n';
+            for (const auto& file : groups[i].files) identity += file.path + L'\n';
             all_groups += identity;
             add(l.dup_group_ignore[i], H::SettingsDupGroupIgnore, static_cast<int>(i), -1,
                 !vm.dup_scanning, identity);

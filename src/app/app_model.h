@@ -9,6 +9,7 @@
 #include "../fs/git_status.h"
 #include "../fs/fs_recycle.h"
 #include "../fs/fs_snapshot.h"
+#include "../fs/path_error.h"
 #include "../model/details_columns.h"
 #include "../model/display_aliases.h"
 #include "../ui/binary_transition.h"
@@ -27,6 +28,7 @@
 #include <map>
 #include <atomic>
 #include <memory>
+#include <span>
 #include <array>
 #include <string>
 #include <string_view>
@@ -36,6 +38,7 @@
 #include <optional>
 #include <cstdint>
 #include <functional>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace pulse { struct ContentSizeSummary; struct ContentSelectionRestore; }
@@ -147,6 +150,13 @@ struct Tab {
     // Transient UI state.
     bool loading = false;
     bool listing_failed = false;
+    DWORD listing_error_code = ERROR_SUCCESS;
+    std::wstring listing_error_path;
+    bool listing_probe_failure = false;
+    void SetListingFailure(DWORD error, bool from_probe = false);
+    void ClearListingFailure();
+    fs::PathError ListingErrorKind() const;
+    std::wstring ListingFailureDetails() const;
     uint64_t pending_generation = 0;
     uint64_t applied_generation = 0;
     // A replaced Tab resets this watermark even when its address is reused.
@@ -359,8 +369,8 @@ struct Pane {
     Tab* ActiveTab() { return &view; }
     const Tab* ActiveTab() const { return &view; }
 
-    // Open this folder in the pane's single view (replaces the current path).
-    void NewTab(const std::wstring& path);
+    // Only list settings follow a split. Column-view navigation belongs to this pane.
+    void NewTab(const std::wstring& path, const Tab* list_source = nullptr);
 };
 
 enum class SplitOrientation { Horizontal, Vertical };
@@ -386,6 +396,15 @@ struct SplitContainer {
     static std::unique_ptr<SplitContainer> Join(SplitOrientation orient, float ratio,
                                                 std::unique_ptr<SplitContainer> first,
                                                 std::unique_ptr<SplitContainer> second);
+    template<typename Fn>
+    void ForEachPane(Fn&& visit) const {
+        if (is_leaf) {
+            if (pane) visit(*pane);
+            return;
+        }
+        if (first) first->ForEachPane(visit);
+        if (second) second->ForEachPane(visit);
+    }
     void CollectPanes(std::vector<Pane*>& out) const;
 };
 
@@ -445,6 +464,7 @@ struct WindowTabs {
 
     LayoutTab* Active() { return active < items.size() ? items[active].get() : nullptr; }
     const LayoutTab* Active() const { return active < items.size() ? items[active].get() : nullptr; }
+    std::vector<Pane*> VisiblePanes() const;
 
     void EnsureDefault();
     // An empty path opens This PC; callers choose any default folder explicitly.
@@ -457,16 +477,29 @@ struct WindowTabs {
 
 std::unique_ptr<LayoutTab> MakeSingleLayoutTab(const std::wstring& path,
                                                const Tab* source = nullptr);
-void RebuildLayoutRoot(LayoutTab& tab);
+std::vector<Pane*> RebuildLayoutRoot(LayoutTab& tab);
 std::wstring LayoutTabTitle(const LayoutTab& tab);
 std::wstring TabTitle(const std::wstring& path);
-void FillWindowTabStrip(ui::WindowViewModel& vm, const WindowTabs& tabs);
+void FillWindowTabStrip(ui::WindowViewModel& vm, const WindowTabs& tabs,
+                        std::span<const int> order = {});
 
 // Pull every group's members into one contiguous run (group order by first
 // appearance; member order preserved). Chromium keeps groups always
 // contiguous (TabGroup::ListTabs contract); call after membership changes
 // that can split a run. Remaps WindowTabs::active by pointer identity.
 void NormalizeGroupRuns(WindowTabs& tabs);
+
+// Published panes keep their own immutable snapshot across clipboard changes.
+class CutSelection {
+public:
+    using Names = std::unordered_set<std::wstring>;
+    void Set(const std::vector<std::wstring>& paths);
+    void Clear() { folders_.clear(); }
+    std::shared_ptr<const Names> InFolder(const std::wstring& folder) const;
+
+private:
+    std::unordered_map<std::wstring, std::shared_ptr<Names>> folders_;
+};
 
 // ---------------------------------------------------------------------------
 // Staging tray: collect file paths into batches.

@@ -24,6 +24,15 @@ inline int RunWorkspaceSnapshotChecks(const std::wstring& data_dir) {
     places.persist = false;
     const std::wstring root = L"C:\\Projects\\pulse";
     const auto normalized = fs::NormalizePath(root);
+    app::Pane reopened;
+    reopened.view.current_path = root;
+    reopened.view.view_mode = ui::ViewMode::SmallIcons;
+    reopened.view.column_layout = true;
+    reopened.view.column_widths_dip = {210, 180};
+    reopened.NewTab(reopened.view.current_path);
+    check(reopened.view.current_path == normalized && reopened.view.view_mode == ui::ViewMode::SmallIcons &&
+          reopened.view.column_layout && reopened.view.column_widths_dip == std::vector<float>{210, 180},
+          "reopening a pane from its own path retains the path and view settings");
     const std::vector<std::wstring> paths{L"C:\\Projects", L"C:\\Other", L"\\\\server\\share", L"C:\\Fourth"};
     const std::vector<ui::ViewMode> views{ui::ViewMode::Details, ui::ViewMode::LargeIcons,
         ui::ViewMode::SmallIcons, ui::ViewMode::Details};

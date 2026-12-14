@@ -477,6 +477,24 @@ int wmain(int argc, wchar_t** argv) {
     {
         Compositor compositor;
         Check(owner && compositor.Init(owner), "create menu rendering host");
+        if (argc == 2 && wcscmp(argv[1], L"--quick-actions") == 0) {
+            using Peer = FluentMenuTestPeer;
+            FluentMenuItem strip;
+            strip.quick_swatches = {{71, {}, false, false, L"\xE8C6", L"Cut"},
+                                    {72, {}, false, false, L"\xE8C8", L"Copy"},
+                                    {73, {}, false, false, L"\xE8AC", L"Rename"},
+                                    {74, {}, false, false, L"\xE74D", L"Delete"}};
+            for (const float scale : {1.0f, 1.5f}) {
+                FluentMenu menu;
+                Check(menu.Create(owner, &compositor, scale) &&
+                    Peer::Begin(menu, {strip, Item(80, L"Open")}), "create keyboard action strip");
+                for (const auto key : {VK_DOWN, VK_LEFT, VK_RIGHT, VK_RIGHT, VK_RIGHT, VK_RIGHT, VK_LEFT, VK_RETURN})
+                    Peer::Key(menu, key);
+                Check(Peer::Result(menu) == 73, "keyboard selection clamps at both ends and invokes Rename after reversal");
+            }
+            DestroyWindow(owner); CoUninitialize();
+            return failures ? 1 : 0;
+        }
         if (argc == 2 && wcscmp(argv[1], L"--filter-edit-animation") == 0) {
             using Peer = FluentMenuTestPeer;
             const auto previous_mode = typography::CurrentTextRenderMode();

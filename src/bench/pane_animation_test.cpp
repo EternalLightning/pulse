@@ -6,6 +6,8 @@
 #include "../app/pane_animations.h"
 #include "../app/ui_schedule_state.h"
 #include "../app/sidebar_scrollbar_fade.h"
+#include "../app/app_visual_animation.h"
+#include <cmath>
 #include <cstdio>
 
 namespace pulse::storage {
@@ -86,6 +88,37 @@ int main() {
     redirected.view.filter_text = L"retained";
     check(!TickPaneAnimations(redirected, false, false, 1410, false) && redirected.filter_expand == 1,
           "disabled motion preserves a populated filter's open state");
+    SidebarScrollbarFade animated;
+    check(!animated.Tick(100, 0, false, false) && animated.opacity == 0, "idle scrollbar stays hidden without scheduling frames");
+    animated.Tick(116, 30, false, false); animated.Tick(216, 30, false, false);
+    check(animated.opacity == 1 && animated.expand == 0, "scroll activity reveals a thin scrollbar");
+    check(!animated.Pending() && animated.NextWake() == 1016, "visible hold waits for its deadline without continuous frames");
+    animated.Tick(700, 30, true, false);
+    animated.Tick(800, 30, true, false);
+    check(animated.opacity == 1 && animated.expand == 1, "hover expands the draggable thumb");
+    animated.Tick(1600, 30, false, true);
+    check(animated.opacity == 1 && animated.expand == 1, "drag remains visible beyond the idle timeout");
+    animated.Tick(1800, 30, false, false);
+    check(animated.Pending() && animated.opacity == 1, "idle time before release does not skip the fade");
+    animated.Tick(2000, 30, false, false);
+    check(animated.opacity == 0 && animated.expand == 0, "released inactive scrollbar fades out");
+    check(!animated.Tick(2016, 30, false, false) && !animated.Pending() && !animated.NextWake(), "fully hidden state does not invalidate idle frames");
+    animated.Tick(2100, 30, true, false);
+    animated.Tick(2100.5, 30, true, false);
+    check(animated.opacity > 0 && animated.opacity < 0.01f && animated.expand > 0,
+          "hovering the hidden track reveals the thumb without a whole-frame jump");
+    SidebarScrollbarFade deadline;
+    deadline.Tick(100, 20, false, false);
+    deadline.Tick(200, 20, false, false);
+    deadline.Tick(1000, 20, false, false);
+    check(deadline.Pending() && deadline.opacity == 1 && !deadline.NextWake(), "auto-hide deadline starts an animated fade after dormant hold");
+    deadline.Tick(1100, 20, false, false);
+    check(std::abs(deadline.opacity - 0.5f) < 0.001f, "auto-hide progresses over its intended duration");
+    float low_rate = 0, high_rate = 0;
+    for (int i = 0; i < 6; ++i) low_rate = AdvanceScrollbarHover(low_rate, 20, 16);
+    for (int i = 0; i < 24; ++i) high_rate = AdvanceScrollbarHover(high_rate, 20, 4);
+    check(std::abs(low_rate - high_rate) < 0.0001f, "scrollbar hover speed is independent of frame rate");
+
     SidebarScrollbarFade fade;
     fade.Tick(1000, 40, false, false, false);
     check(fade.opacity == 1 && fade.expand == 0 && !fade.Pending() && fade.NextWake() == 1900,

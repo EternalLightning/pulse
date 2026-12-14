@@ -49,6 +49,7 @@ struct Term {
     uint64_t date_lo = 0; // FILETIME
     uint64_t date_hi = 0; // exclusive
     bool date_not = false;
+    bool operator==(const Term&) const = default;
 };
 
 struct ContentClause {
@@ -71,6 +72,7 @@ struct CompiledQuery {
 CompiledQuery ParseQuery(std::wstring_view raw);
 std::wstring FilenameQueryText(std::wstring_view raw);
 bool QueryCanNarrow(std::wstring_view prev, std::wstring_view next);
+bool QueryCanNarrow(const CompiledQuery& previous, const CompiledQuery& following);
 bool QueryUsesAttrs(const CompiledQuery& q);
 size_t QueryPrimaryNameLen(const CompiledQuery& q);
 bool QueryIsSimpleName(const CompiledQuery& q);

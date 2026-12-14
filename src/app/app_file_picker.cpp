@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "app_file_picker.h"
 #include "app_state.h"
+#include "cloud_roots.h"
 #include "file_picker_places.h"
 #include "file_picker_tabs.h"
 #include "link_resolve.h"
@@ -16,6 +17,7 @@
 namespace pulse {
 
 void app::SetFilePickerFolderViews(ui::FilePickerSpec& spec, const AppPrefs& prefs) {
+    spec.is_cloud_path = IsUnderCloudFilesRoot;
     spec.folder_sort = model::FolderSortModeFromInt(prefs.folder_sort_mode);
     spec.folder_view = [&views = prefs.folder_views](const std::wstring& path) {
         const auto* known = path::FindKnownFolderLabel(path, path::KnownFolderLabels());

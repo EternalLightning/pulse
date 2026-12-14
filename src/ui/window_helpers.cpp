@@ -100,6 +100,16 @@ void CenterOwnedWindow(HWND hwnd, HWND owner, int width, int height,
     SetWindowPos(hwnd, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
+bool PrepareDialogSurface(Compositor& compositor, fluent::Painter& painter, float scale) {
+    if (compositor.NeedsRecovery()) {
+        if (!compositor.Recover()) return false;
+        compositor.RecreateTextFormats(scale);
+        painter.SetCompositor(&compositor);
+        painter.SetScale(scale);
+    }
+    return compositor.Dc() != nullptr;
+}
+
 void BeginSurface(Compositor& compositor, fluent::Painter& painter,
                   const Theme& theme, bool dark, bool high_contrast,
                   bool backdrop_enabled, float scale) {

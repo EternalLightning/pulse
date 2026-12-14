@@ -245,7 +245,7 @@ struct InteractionFeedbackUiTest {
             s.scale = scale; r.SetScale(scale);
             s.compositor.Resize(static_cast<int>(1200 * scale), static_cast<int>(500 * scale));
             s.compositor.RecreateTextFormats(scale);
-            r.motion_enabled_ = true; r.hover_tracks_.clear(); r.painting_pane_ = 0;
+            r.motion_enabled_ = true; r.hover_tracks_.clear(); r.control_hover_tracks_.clear(); r.painting_pane_ = 0;
             WindowViewModel vm;
             vm.dark = dark;
             vm.pane.path = L"C:\\Hover";
@@ -261,12 +261,13 @@ struct InteractionFeedbackUiTest {
             const auto theme = MakeTheme(dark, HexColor(0x0078D4));
             const auto row_key = L"0:" + vm.pane.path + L":" + vm.pane.entries[0].path +
                 L":" + vm.pane.entries[0].name + L":0";
-            const auto control_key = [](const D2D1_RECT_F& rc) {
-                return L"control:0:" + std::to_wstring(rc.left) + L":" + std::to_wstring(rc.top) +
-                    L":" + std::to_wstring(rc.right) + L":" + std::to_wstring(rc.bottom);
+            const auto control_value = [&](const D2D1_RECT_F& rc) {
+                for (const auto& item : r.control_hover_tracks_)
+                    if (item.Matches(0, rc)) return item.state.animation.value;
+                return -1.0f;
             };
-            const auto address_key = control_key(r.AddressBarRect(bounds.right));
-            const auto search_key = control_key(r.SearchBarRect(bounds.right));
+            const auto address = r.AddressBarRect(bounds.right);
+            const auto search = r.SearchBarRect(bounds.right);
             const auto value = [&](const std::wstring& key) {
                 const auto found = r.hover_tracks_.find(key);
                 return found == r.hover_tracks_.end() ? -1.0f : found->second.animation.value;
@@ -316,13 +317,13 @@ struct InteractionFeedbackUiTest {
                 "row exit clears the action icons and releases animation scheduling");
             draw(2000, -1, HitTestResult::AddressBar, nullptr);
             draw(2045, -1, HitTestResult::AddressBar, L"address-middle");
-            check(value(address_key) > 0 && value(address_key) < 1,
+            check(control_value(address) > 0 && control_value(address) < 1,
                 "production address field uses an intermediate hover background");
             draw(2200, -1, HitTestResult::AddressBar, nullptr);
             draw(2250, -1, HitTestResult::AddressSearch, nullptr);
             draw(2295, -1, HitTestResult::AddressSearch, L"search-middle");
-            check(value(address_key) > 0 && value(address_key) < 1 &&
-                value(search_key) > 0 && value(search_key) < 1,
+            check(control_value(address) > 0 && control_value(address) < 1 &&
+                control_value(search) > 0 && control_value(search) < 1,
                 "address field exit and search field entrance both use the animated field painter");
             draw(2450, -1, HitTestResult::AddressSearch, L"search-end");
             draw(2500, -1, HitTestResult::None, nullptr);

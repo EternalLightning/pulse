@@ -10,6 +10,8 @@
 #include <iterator>
 #include <cmath>
 #include <cwchar>
+#include <span>
+#include <utility>
 
 namespace pulse::app {
 namespace {
@@ -65,6 +67,42 @@ bool ValidColumns(const std::array<float, 4>& columns) {
     });
 }
 
+template <class Map>
+std::optional<typename Map::mapped_type> Lookup(const Map& entries, const std::wstring& key) {
+    const auto it = entries.find(key);
+    return it == entries.end() ? std::nullopt : std::optional(it->second);
+}
+
+template <class Map>
+bool Store(Map& entries, std::wstring key, const typename Map::mapped_type& value) {
+    if (key.empty()) return false;
+    const auto [it, inserted] = entries.try_emplace(std::move(key), value);
+    if (inserted) return true;
+    if (it->second == value) return false;
+    it->second = value;
+    return true;
+}
+
+bool ReadWidths(const json::Value& array, std::span<float> widths) {
+    for (size_t i = 0; i < std::min(array.children.size(), widths.size()); ++i) {
+        const auto& value = array.children[i];
+        if (value.kind != json::Kind::Number) return false;
+        wchar_t* end = nullptr;
+        widths[i] = std::wcstof(value.text.c_str(), &end);
+        if (end == value.text.c_str() || *end) return false;
+    }
+    return true;
+}
+
+void AppendWidths(std::wstring& out, std::span<const float> widths) {
+    out += L",\"widths\":[";
+    for (size_t i = 0; i < widths.size(); ++i) {
+        if (i) out += L',';
+        out += std::to_wstring(widths[i]);
+    }
+    out += L']';
+}
+
 } // namespace
 
 bool FolderViewPrefs::PathLess::operator()(const std::wstring& a, const std::wstring& b) const {
@@ -73,172 +111,117 @@ bool FolderViewPrefs::PathLess::operator()(const std::wstring& a, const std::wst
 }
 
 std::optional<ui::ViewMode> FolderViewPrefs::Find(const std::wstring& path) const {
-    const auto it = views_.find(ViewKey(path));
-    return it == views_.end() ? std::nullopt : std::optional(it->second);
+    return Lookup(views_, ViewKey(path));
 }
 
 bool FolderViewPrefs::Set(const std::wstring& path, ui::ViewMode mode) {
-    const auto key = ViewKey(path);
-    if (key.empty() || static_cast<unsigned>(mode) >= 8) return false;
-    const auto [it, inserted] = views_.try_emplace(key, mode);
-    if (!inserted && it->second == mode) return false;
-    it->second = mode;
-    return true;
+    return static_cast<unsigned>(mode) < 8 && Store(views_, ViewKey(path), mode);
 }
 
 std::optional<FolderSortPrefs> FolderViewPrefs::FindSort(const std::wstring& path) const {
-    const auto it = sorts_.find(SortKey(path));
-    return it == sorts_.end() ? std::nullopt : std::optional(it->second);
+    return Lookup(sorts_, SortKey(path));
 }
 
 bool FolderViewPrefs::SetSort(const std::wstring& path, model::SortColumn column,
-                             model::SortDirection direction) {
-    const auto key = SortKey(path);
-    if (key.empty() || static_cast<unsigned>(column) >= std::size(kSortColumns) ||
+                              model::SortDirection direction) {
+    if (static_cast<unsigned>(column) >= std::size(kSortColumns) ||
         (direction != model::SortDirection::Asc && direction != model::SortDirection::Desc)) return false;
-    const FolderSortPrefs sort{column, direction};
-    const auto [it, inserted] = sorts_.try_emplace(key, sort);
-    if (!inserted && it->second == sort) return false;
-    it->second = sort;
-    return true;
+    return Store(sorts_, SortKey(path), {column, direction});
 }
 
 std::optional<FolderGroupPrefs> FolderViewPrefs::FindGroup(const std::wstring& path) const {
-    const auto it = groups_.find(FolderKey(path));
-    return it == groups_.end() ? std::nullopt : std::optional(it->second);
+    return Lookup(groups_, FolderKey(path));
 }
 
 bool FolderViewPrefs::SetGroup(const std::wstring& path, ui::GroupMode mode,
-                              model::SortDirection direction) {
-    const auto key = FolderKey(path);
-    if (key.empty() || static_cast<unsigned>(mode) > static_cast<unsigned>(ui::GroupMode::Size) ||
+                               model::SortDirection direction) {
+    if (static_cast<unsigned>(mode) > static_cast<unsigned>(ui::GroupMode::Size) ||
         (direction != model::SortDirection::Asc && direction != model::SortDirection::Desc)) return false;
-    const FolderGroupPrefs prefs{mode, direction};
-    const auto [it, inserted] = groups_.try_emplace(key, prefs);
-    if (!inserted && it->second == prefs) return false;
-    it->second = prefs;
-    return true;
+    return Store(groups_, FolderKey(path), {mode, direction});
 }
 
 std::optional<std::array<float, 4>> FolderViewPrefs::FindColumns(const std::wstring& path) const {
-    const auto it = columns_.find(FolderKey(path));
-    return it == columns_.end() ? std::nullopt : std::optional(it->second);
+    return Lookup(columns_, FolderKey(path));
 }
 
 bool FolderViewPrefs::SetColumns(const std::wstring& path, const std::array<float, 4>& columns) {
-    const auto key = FolderKey(path);
-    if (key.empty() || !ValidColumns(columns)) return false;
-    const auto [it, inserted] = columns_.try_emplace(key, columns);
-    if (!inserted && it->second == columns) return false;
-    it->second = columns;
-    return true;
+    return ValidColumns(columns) && Store(columns_, FolderKey(path), columns);
 }
 
 std::optional<model::DetailsColumnPrefs> FolderViewPrefs::FindColumnLayout(const std::wstring& path) const {
-    const auto it = column_layouts_.find(FolderKey(path));
-    return it == column_layouts_.end() ? std::nullopt : std::optional(it->second);
+    return Lookup(column_layouts_, FolderKey(path));
 }
 
 bool FolderViewPrefs::SetColumnLayout(const std::wstring& path, const model::DetailsColumnPrefs& columns) {
-    const auto key = FolderKey(path);
-    if (key.empty() || !model::ValidDetailsColumns(columns)) return false;
-    if (!columns.configured) return column_layouts_.erase(key) != 0;
-    const auto [it, inserted] = column_layouts_.try_emplace(key, columns);
-    if (!inserted && it->second == columns) return false;
-    it->second = columns;
-    return true;
+    if (!model::ValidDetailsColumns(columns)) return false;
+    if (!columns.configured) return column_layouts_.erase(FolderKey(path)) != 0;
+    return Store(column_layouts_, FolderKey(path), columns);
 }
 
 void FolderViewPrefs::AppendJson(std::wstring& out) const {
-    // Group paths by stable view names, using the existing string-array codec.
+    auto append_paths = [&](const std::wstring& key, const auto& entries, const auto& value) {
+        out += L",\n  \"";
+        out += key;
+        out += L"\":[";
+        bool first = true;
+        for (const auto& [path, saved] : entries) {
+            if (saved != value) continue;
+            if (!first) out += L',';
+            first = false;
+            json::AppendQuoted(path, out);
+        }
+        out += L']';
+    };
     for (int i = 0; i < 8; ++i) {
         const auto mode = ui::ViewModeFromIndex(i);
-        out += L",\n  \"" + JsonKey(mode) + L"\":[";
-        bool first = true;
-        for (const auto& [path, saved_mode] : views_) {
-            if (saved_mode != mode) continue;
-            if (!first) out += L",";
-            first = false;
-            out += L"\"";
-            json::Escape(path, out);
-            out += L"\"";
-        }
-        out += L"]";
+        append_paths(JsonKey(mode), views_, mode);
     }
     for (const auto column : kSortColumns) {
-        for (const auto direction : {model::SortDirection::Asc, model::SortDirection::Desc}) {
-            out += L",\n  \"" + SortJsonKey(column, direction) + L"\":[";
-            bool first = true;
-            for (const auto& [path, sort] : sorts_) {
-                if (sort != FolderSortPrefs{column, direction}) continue;
-                if (!first) out += L",";
-                first = false;
-                out += L"\"";
-                json::Escape(path, out);
-                out += L"\"";
-            }
-            out += L"]";
-        }
+        for (const auto direction : {model::SortDirection::Asc, model::SortDirection::Desc})
+            append_paths(SortJsonKey(column, direction), sorts_, FolderSortPrefs{column, direction});
     }
     for (unsigned i = 0; i <= static_cast<unsigned>(ui::GroupMode::Size); ++i) {
-        for (const auto direction : {model::SortDirection::Asc, model::SortDirection::Desc}) {
-            const auto mode = static_cast<ui::GroupMode>(i);
-            out += L",\n  \"" + GroupJsonKey(mode, direction) + L"\":[";
-            bool first = true;
-            for (const auto& [path, group] : groups_) {
-                if (group != FolderGroupPrefs{mode, direction}) continue;
-                if (!first) out += L",";
-                first = false;
-                out += L"\"";
-                json::Escape(path, out);
-                out += L"\"";
-            }
-            out += L"]";
-        }
+        const auto mode = static_cast<ui::GroupMode>(i);
+        for (const auto direction : {model::SortDirection::Asc, model::SortDirection::Desc})
+            append_paths(GroupJsonKey(mode, direction), groups_, FolderGroupPrefs{mode, direction});
     }
     out += L",\n  \"folder_columns\":[";
     bool first = true;
     for (const auto& [path, columns] : columns_) {
-        if (!first) out += L",";
+        if (!first) out += L',';
         first = false;
-        out += L"{\"path\":\"";
-        json::Escape(path, out);
-        out += L"\",\"widths\":[";
-        for (size_t i = 0; i < columns.size(); ++i) {
-            if (i) out += L",";
-            out += std::to_wstring(columns[i]);
-        }
-        out += L"]}";
+        out += L"{\"path\":";
+        json::AppendQuoted(path, out);
+        AppendWidths(out, columns);
+        out += L'}';
     }
-    out += L"]";
-    out += L",\n  \"folder_column_layouts\":[";
+    out += L"],\n  \"folder_column_layouts\":[";
     first = true;
     for (const auto& [path, columns] : column_layouts_) {
-        if (!first) out += L",";
+        if (!first) out += L',';
         first = false;
-        out += L"{\"path\":\"";
-        json::Escape(path, out);
-        out += L"\",\"order\":[";
+        out += L"{\"path\":";
+        json::AppendQuoted(path, out);
+        out += L",\"order\":[";
         for (size_t i = 0; i < columns.order.size(); ++i) {
-            if (i) out += L",";
-            out += L"\"";
+            if (i) out += L',';
+            out += L'"';
             out += model::DetailsColumnToken(columns.order[i]);
-            out += L"\"";
+            out += L'"';
         }
-        out += L"],\"widths\":[";
-        for (size_t i = 0; i < columns.widths.size(); ++i) {
-            if (i) out += L",";
-            out += std::to_wstring(columns.widths[i]);
-        }
-        out += L"]";
+        out += L']';
+        AppendWidths(out, columns.widths);
         if (columns.show_cloud_on_local) out += L",\"show_cloud_on_local\":true";
-        out += L"}";
+        out += L'}';
     }
-    out += L"]";
+    out += L']';
 }
 
 void FolderViewPrefs::ReadJson(const std::wstring& input) {
-    const json::Document doc(input);
+    ReadJson(json::Document(input));
+}
+
+void FolderViewPrefs::ReadJson(const json::Document& doc) {
     Clear();
     for (int i = 0; i < 8; ++i) {
         const auto mode = ui::ViewModeFromIndex(i);
@@ -266,14 +249,7 @@ void FolderViewPrefs::ReadJson(const std::wstring& input) {
                 widths->kind != json::Kind::Array ||
                 (widths->children.size() != 3 && widths->children.size() != 4)) continue;
             std::array<float, 4> columns{};
-            bool valid = true;
-            for (size_t i = 0; i < widths->children.size(); ++i) {
-                const auto& value = widths->children[i];
-                wchar_t* end = nullptr;
-                columns[i] = std::wcstof(value.text.c_str(), &end);
-                if (value.kind != json::Kind::Number || end == value.text.c_str() || *end) valid = false;
-            }
-            if (valid) SetColumns(path->text, columns);
+            if (ReadWidths(*widths, columns)) SetColumns(path->text, columns);
         }
     }
     const auto* layouts = doc.Find(L"folder_column_layouts");
@@ -293,16 +269,9 @@ void FolderViewPrefs::ReadJson(const std::wstring& input) {
                     if (value.text == model::DetailsColumnToken(kind)) columns.order.push_back(kind);
                 }
             }
-            bool valid = true;
-            if (const auto* widths = item.Find(L"widths"); widths && widths->kind == json::Kind::Array) {
-                for (size_t i = 0; i < std::min(widths->children.size(), columns.widths.size()); ++i) {
-                    const auto& value = widths->children[i];
-                    wchar_t* end = nullptr;
-                    columns.widths[i] = std::wcstof(value.text.c_str(), &end);
-                    if (value.kind != json::Kind::Number || end == value.text.c_str() || *end) valid = false;
-                }
-            }
-            if (valid) SetColumnLayout(path->text, columns);
+            if (const auto* widths = item.Find(L"widths"); widths && widths->kind == json::Kind::Array &&
+                !ReadWidths(*widths, columns.widths)) continue;
+            SetColumnLayout(path->text, columns);
         }
     }
 }

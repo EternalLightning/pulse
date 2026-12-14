@@ -281,8 +281,21 @@ int RunOperationCenterMultiwindowTest() {
     };
     check(local_task == foreign_task && local_task != 0, "fixture reproduces duplicate per-window task IDs");
     check(wait([&] { return source->ops.PendingConflict().has_value(); }), "real 32 MiB copy waits at destination conflict");
-    RequestAppWindowClose(*source);
-    check(!IsWindowVisible(source->hwnd) && IsWindow(source->hwnd) && source->ops.HasPendingFileOperations(),
+    // Closing with a pending copy asks whether to keep it running in the background.
+    const auto confirm = SetTimer(source->hwnd, 1, 50, [](HWND owner, UINT, UINT_PTR timer, DWORD) {
+        const HWND dialog = GetWindow(owner, GW_ENABLEDPOPUP);
+        wchar_t name[64]{};
+        if (!GetClassNameW(dialog, name, ARRAYSIZE(name)) || wcscmp(name, L"PulseConfirmWindow") ||
+            !IsWindowVisible(dialog)) return;
+        KillTimer(owner, timer);
+        SendMessageW(dialog, WM_KEYDOWN, VK_TAB, 0);
+        SendMessageW(dialog, WM_KEYDOWN, VK_RETURN, 0);
+    });
+    if (confirm) {
+        RequestAppWindowClose(*source);
+        KillTimer(source->hwnd, confirm);
+    }
+    check(confirm && !IsWindowVisible(source->hwnd) && IsWindow(source->hwnd) && source->ops.HasPendingFileOperations(),
         "closing the copy window keeps its task running in a hidden registered window");
     SyncOperationCenters(*source);
     auto tasks = CollectOperationCenterTasks(*viewer);
@@ -304,7 +317,7 @@ int RunOperationCenterMultiwindowTest() {
     ui::OperationCenterTestPeer::Pause(*viewer->operationCenter, display_id);
     if (const auto conflict = source->ops.PendingConflict())
         source->ops.ResolveConflict(conflict->token, ops::ConflictChoice::Replace, true);
-    check(wait([&] { return source->ops.Status().phase == ops::OpPhase::Paused; }),
+    check(wait([&] { return !source->ops.PendingConflict() && source->ops.Status().phase == ops::OpPhase::Paused; }),
         "pause from visible operation center reaches hidden copy");
     SetEnvironmentVariableW(L"PULSE_TEST_HIDDEN_SHOT", L"1");
     SyncOperationCenters(*source);
