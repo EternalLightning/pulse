@@ -7,6 +7,7 @@
 #include "file_operation_dialog.h"
 #include "dialog_keyboard.h"
 #include "../ops/delete_service.h"
+#include "../ops/ops_manager.h"
 #include "../ops/operation_presentation.h"
 #include "../common/localization.h"
 #include "../common/display_path.h"
@@ -31,13 +32,43 @@
 
 namespace pulse::ui {
 namespace {
-std::wstring SummarizeDeletePath(std::wstring path) {
+std::wstring SummarizeOperationPath(std::wstring path) {
     path = pulse::path::FriendlyPathText(path);
     std::replace(path.begin(), path.end(), L'\n', L' ');
     std::replace(path.begin(), path.end(), L'\r', L' ');
     std::replace(path.begin(), path.end(), L'\t', L' ');
     return path;
 }
+}
+
+ConfirmDialogSpec BuildRecoveryConfirmationSpec(const ops::RecoverySnapshot& recovery) {
+    using I = l10n::StringId;
+    ConfirmDialogSpec spec;
+    spec.title = l10n::Get(I::RecoveryTitle);
+    spec.cancel_text = l10n::Get(I::RecoveryLater);
+    spec.cancel_is_default = true;
+    spec.fit_to_work_area = true;
+    if (recovery.retryable_count) {
+        spec.message = l10n::Format(I::RecoveryPromptFormat, recovery.entries.size(), recovery.retryable_count);
+        spec.confirm_text = l10n::Get(I::LockedItemRetry);
+        spec.alternate_text = l10n::Get(I::RecoveryClear);
+    } else {
+        spec.message = l10n::Format(I::RecoveryReviewFormat, recovery.entries.size());
+        spec.confirm_text = l10n::Get(I::RecoveryClear);
+        spec.danger = true;
+    }
+    if (recovery.has_uncertain_destructive) spec.message += l10n::Get(I::RecoveryDestructiveWarning);
+    size_t total = 0;
+    for (const auto& entry : recovery.entries) {
+        total += entry.request.sources.size();
+        for (const auto& source : entry.request.sources) {
+            if (spec.rows.size() == 5) break;
+            spec.rows.push_back({SummarizeOperationPath(source), true});
+        }
+    }
+    if (total > spec.rows.size())
+        spec.note = l10n::Format(I::DeleteMoreFormat, static_cast<unsigned long long>(total - spec.rows.size()));
+    return spec;
 }
 
 ConfirmDialogSpec BuildDeleteConfirmationSpec(const ops::DeleteConfirmation& confirmation) {
@@ -71,7 +102,7 @@ ConfirmDialogSpec BuildDeleteConfirmationSpec(const ops::DeleteConfirmation& con
     spec.message += L"\n\n" + l10n::Get(I::DeletePathHeading);
     const size_t shown = std::min<size_t>(5, pending->plan.targets.size());
     for (size_t i = 0; i < shown; ++i)
-        spec.rows.push_back({SummarizeDeletePath(pending->plan.targets[i].path), true});
+        spec.rows.push_back({SummarizeOperationPath(pending->plan.targets[i].path), true});
     if (shown < pending->plan.targets.size()) {
         wchar_t more[128]{};
         swprintf_s(more, l10n::Get(I::DeleteMoreFormat).c_str(),
@@ -1351,6 +1382,10 @@ void FileOperationWindow::Update(const ops::OpStatus& status) {
         if (hwnd_) KillTimer(hwnd_, kScrollTimer);
     }
     if (entering_failure) detailed_ = true;
+    if (new_task || entering_failure || (detail_changed && disclosure_.Pending())) {
+        disclosure_frames_.Cancel(hwnd_);
+        disclosure_.Tick(detailed_, AnimationTimeMs(), false, BinaryTransition::kDisclosureMs);
+    }
     if (new_task) {
         cancel_requested_ = false;
         speed_history_.clear();
@@ -1358,7 +1393,7 @@ void FileOperationWindow::Update(const ops::OpStatus& status) {
     }
     if (hwnd_) {
         if (options_.use_summary_title && title_changed) SetWindowTextW(hwnd_, status_.summary.c_str());
-        if (entering_failure || detail_changed) ResizeForDetails(false);
+        if (new_task || detail_changed) ResizeForDetails(false);
         if (presentation_changed) InvalidateRect(hwnd_, nullptr, FALSE);
         SyncRenderTimer();
     }
@@ -1382,6 +1417,7 @@ void FileOperationWindow::Show(bool activate) {
 }
 
 void FileOperationWindow::Hide() {
+    if (disclosure_.Pending()) TickDisclosure(false);
     completion_reveal_.Sample(AnimationTimeMs(), false);
     failure_scroll_animation_.Tick(failure_scroll_, failure_scroll_max_, AnimationTimeMs(), false);
     if (hwnd_) {
@@ -1408,20 +1444,33 @@ float FileOperationWindow::DetailBlockHeight() const {
         ops::OperationFailureDetails(status_), width) + 48.0f * scale_);
 }
 
+void FileOperationWindow::TickDisclosure(bool animate) {
+    const auto now = AnimationTimeMs();
+    disclosure_.Tick(detailed_, now, animate && animations_enabled_ && IsVisible() && !IsIconic(hwnd_),
+        BinaryTransition::kDisclosureMs);
+    if (disclosure_.Pending() && !disclosure_frames_.Request(hwnd_))
+        disclosure_.Tick(detailed_, now, false, BinaryTransition::kDisclosureMs);
+    if (!disclosure_.Pending()) disclosure_frames_.Cancel(hwnd_);
+    ResizeForDetails(true);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void FileOperationWindow::ResizeForDetails(bool preserve_center) {
     if (!hwnd_) return;
     RECT rect{};
     GetWindowRect(hwnd_, &rect);
     const int width = rect.right - rect.left;
     const int old_height = rect.bottom - rect.top;
-    int height = static_cast<int>(std::ceil(kCollapsedH * scale_ +
-        (detailed_ ? DetailBlockHeight() : 0.0f)));
+    const float fraction = disclosure_.Pending() ? disclosure_.value : (detailed_ ? 1.0f : 0.0f);
+    const float collapsed = kCollapsedH * scale_;
+    float extra = fraction > 0 ? DetailBlockHeight() : 0.0f;
     MONITORINFO monitor{sizeof(monitor)};
-    const bool fit_failure = detailed_ && status_.phase == ops::OpPhase::Failed &&
+    const bool fit_failure = fraction > 0 && status_.phase == ops::OpPhase::Failed &&
         GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor);
     if (fit_failure)
-        height = std::min(height, static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top - 24));
-    int y = preserve_center ? rect.top - (height - old_height) / 2 : rect.top;
+        extra = std::clamp(monitor.rcWork.bottom - monitor.rcWork.top - 24.0f - collapsed, 0.0f, extra);
+    const int height = static_cast<int>(std::ceil(collapsed + fraction * extra));
+    int y = preserve_center ? rect.top + old_height / 2 - height / 2 : rect.top;
     if (fit_failure) y = std::clamp(y, static_cast<int>(monitor.rcWork.top + 12),
         static_cast<int>(monitor.rcWork.bottom - height - 12));
     if (height == old_height && y == rect.top) return;
@@ -1465,6 +1514,7 @@ void FileOperationWindow::RefreshAnimationSettings() {
     BOOL animations = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
     animations_enabled_ = animations && !IsHighContrast();
+    if (!animations_enabled_ && disclosure_.Pending()) TickDisclosure(false);
     completion_reveal_.Sample(AnimationTimeMs(), animations_enabled_);
     failure_scroll_animation_.Tick(failure_scroll_, failure_scroll_max_, AnimationTimeMs(), animations_enabled_);
     UpdateFailureScrollTimer();
@@ -1473,7 +1523,7 @@ void FileOperationWindow::RefreshAnimationSettings() {
 bool FileOperationWindow::NeedsAnimationFrame() const {
     if (!animations_enabled_ || !IsVisible() || IsIconic(hwnd_)) return false;
     return completion_reveal_.pending || (TransferStatisticsActive(status_) && status_.percent < 0.0f &&
-        (status_.phase == ops::OpPhase::Scanning || status_.type == ops::OpType::EmptyRecycle));
+        (status_.phase == ops::OpPhase::Scanning || ops::IsDeleteOperation(status_.type)));
 }
 
 void FileOperationWindow::SyncRenderTimer() {
@@ -1558,6 +1608,7 @@ void FileOperationWindow::Render(bool present) {
         subtitle = emptying ? title : src;
         if (!emptying && !status_.destination_label.empty()) subtitle += L" → " + dst;
     }
+    else if (scanning && (deleting || emptying)) subtitle = l10n::Get(l10n::StringId::OpScanning);
     else if (emptying) subtitle = l10n::Get(l10n::StringId::OpEmptyingSub);
     else if (deleting) subtitle = l10n::Get(l10n::StringId::OpDeletingPrefix).c_str() + src;
     else if (restoring) subtitle = l10n::Get(l10n::StringId::OpRestoringPrefix).c_str() + src;
@@ -1600,7 +1651,9 @@ void FileOperationWindow::Render(bool present) {
         badge_text = l10n::Get(l10n::StringId::OpCompleted).c_str();
         badge_kind = fluent::BadgeKind::Success;
     } else if (scanning) {
-        file_line = l10n::Get(l10n::StringId::OpScanning);
+        if (deleting || emptying)
+            file_line = status_.current_item.empty() ? status_.summary : status_.current_item;
+        else file_line = l10n::Get(l10n::StringId::OpScanning);
         badge_text = l10n::Get(l10n::StringId::OpPreparing).c_str();
         badge_kind = fluent::BadgeKind::Neutral;
     } else if (emptying) {
@@ -1634,7 +1687,7 @@ void FileOperationWindow::Render(bool present) {
     const auto track = Rect(scale_, kPadX, kProgressY, dip_w - kPadX * 2.0f, 10);
     painter_.FillRoundedRect(track, ScaleDip(scale_, 5.0f),
         dark_ ? HexColor(0xFFFFFF, 0.10f) : HexColor(0x000000, 0.10f));
-    const bool indeterminate = (emptying || scanning) && status_.active && !failed && !completed
+    const bool indeterminate = (emptying || deleting || scanning) && TransferStatisticsActive(status_)
         && status_.percent < 0.0f;
     if (indeterminate) {
         fluent::ProgressSpec bar;
@@ -1670,6 +1723,7 @@ void FileOperationWindow::Render(bool present) {
         : completed ? l10n::Get(l10n::StringId::OpCompleted).c_str()
         : paused ? l10n::Get(l10n::StringId::OpPaused).c_str()
         : waiting ? l10n::Get(l10n::StringId::OpWaiting).c_str()
+        : scanning && (emptying || deleting) ? l10n::Get(l10n::StringId::OpPreparing)
         : emptying ? l10n::Get(l10n::StringId::OpEmptying)
         : !byte_transfer ? l10n::Get(l10n::StringId::OpNoEstimate).c_str()
         : status_.eta_seconds == 0 ? l10n::Get(l10n::StringId::OpEstimating).c_str()
@@ -1713,14 +1767,19 @@ void FileOperationWindow::Render(bool present) {
     painter_.DrawText(speed_text, Rect(scale_, 32 + 2 * column, kStatsY + 26, column - 8, 24),
                       compositor_.TextFormat(), sky);
 
-    if (detailed_ && failed) {
+    const bool show_details = detailed_ || disclosure_.Pending();
+    if (show_details) {
+        compositor_.Dc()->PushAxisAlignedClip(D2D1::RectF(0, kDetailY * scale_, width,
+            std::max(kDetailY * scale_, height - (kFooterH + 12.0f) * scale_)), D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+    if (show_details && failed) {
         const auto box = Rect(scale_, kPadX, kDetailY, dip_w - kPadX * 2.0f,
             std::max(kGraphBlockH, height / scale_ - kFooterH - kDetailY - 12.0f));
         painter_.FillRoundedRect(box, ScaleDip(scale_, 12.0f), theme.surface_card);
         painter_.DrawText(l10n::Get(l10n::StringId::OpErrorDetails), Rect(scale_, 32, kDetailY + 12, dip_w - 64, 20),
                           compositor_.HeaderFormat(), theme.text);
         const auto text_bounds = D2D1::RectF(32 * scale_, kDetailTextY * scale_,
-            width - 32 * scale_, height - (kFooterH + 24.0f) * scale_);
+            width - 32 * scale_, std::max(kDetailTextY * scale_, height - (kFooterH + 24.0f) * scale_));
 #ifdef PULSE_UI_TEST_HOOKS
         progress_inspection_.failure_text = text_bounds;
 #endif
@@ -1737,7 +1796,7 @@ void FileOperationWindow::Render(bool present) {
             D2D1::RectF(text_bounds.left, text_bounds.top - failure_scroll_, text_bounds.right,
                 text_bounds.top - failure_scroll_ + text_height), text, theme.text_secondary);
         compositor_.Dc()->PopAxisAlignedClip();
-        if (failure_scroll_max_ > 0.0f) {
+        if (failure_scroll_max_ > 0.0f && failure_viewport_ > 0.0f) {
             fluent::ScrollbarSpec scrollbar;
             scrollbar.viewport = D2D1::RectF(text_bounds.right + 3 * scale_, text_bounds.top,
                 text_bounds.right + 13 * scale_, text_bounds.bottom);
@@ -1746,7 +1805,7 @@ void FileOperationWindow::Render(bool present) {
             scrollbar.offset = failure_scroll_;
             painter_.DrawScrollbar(scrollbar);
         }
-    } else if (detailed_) {
+    } else if (show_details) {
         const auto card = Rect(scale_, kPadX, kDetailY, dip_w - kPadX * 2.0f, 140);
         painter_.FillRoundedRect(card, ScaleDip(scale_, 12.0f), theme.surface_card);
         painter_.StrokeRoundedRect(card, ScaleDip(scale_, 12.0f), theme.stroke_card);
@@ -1771,6 +1830,7 @@ void FileOperationWindow::Render(bool present) {
 #endif
     }
 
+    if (show_details) compositor_.Dc()->PopAxisAlignedClip();
     DrawDialogFooter(compositor_, painter_, theme, height - ScaleDip(scale_, kFooterH));
 
     fluent::ControlState detail_state{};
@@ -1875,12 +1935,18 @@ void FileOperationWindow::ActivateControl(int id) {
     } else if (id == 5) {
         failure_scroll_animation_.Tick(failure_scroll_, failure_scroll_max_, AnimationTimeMs(), false);
         KillTimer(hwnd_, kScrollTimer);
+        if (!disclosure_.Pending())
+            disclosure_.Tick(detailed_, AnimationTimeMs(), false, BinaryTransition::kDisclosureMs);
         detailed_ = !detailed_;
-        ResizeForDetails(true);
+        TickDisclosure(true);
     }
 }
 
 LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == EditMotionFrameMessage()) {
+        if (disclosure_frames_.Consume(hwnd_, wparam)) TickDisclosure(true);
+        return 0;
+    }
     switch (message) {
     case WM_CREATE:
         scale_ = static_cast<float>(pulse::compat::WindowDpi(hwnd_)) / 96.0f;
@@ -1901,7 +1967,7 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
                 std::max(ScaleDip(scale_, 80.0f), painter_.MeasureButtonWidth(labels.pause)) + ScaleDip(scale_, 8.0f) : 0.0f);
         info->ptMinTrackSize = {static_cast<LONG>(std::ceil(std::max(ScaleDip(scale_, kDlgW),
             controls + ScaleDip(scale_, 2 * kPadX + 8)))),
-            static_cast<LONG>(std::ceil(ScaleDip(scale_, kCollapsedH + (detailed_ ? kGraphBlockH : 0.0f))))};
+            static_cast<LONG>(std::ceil(ScaleDip(scale_, kCollapsedH + (detailed_ && !disclosure_.Pending() ? kGraphBlockH : 0.0f))))};
         return 0;
     }
     case WM_NCHITTEST: {
@@ -1914,6 +1980,7 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
     }
     case WM_SIZE:
         if (wparam == SIZE_MINIMIZED) {
+            disclosure_frames_.Cancel(hwnd_);
             completion_reveal_.Sample(AnimationTimeMs(), false);
         }
         SyncRenderTimer();
@@ -1921,7 +1988,9 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
         KillTimer(hwnd_, kScrollTimer);
         if (compositor_.Dc() && wparam != SIZE_MINIMIZED)
             compositor_.Resize(LOWORD(lparam), HIWORD(lparam));
-        if (wparam != SIZE_MINIMIZED && detailed_ && status_.phase == ops::OpPhase::Failed &&
+        if (wparam != SIZE_MINIMIZED && disclosure_.Pending() && !disclosure_frames_.Request(hwnd_))
+            TickDisclosure(false);
+        if (wparam != SIZE_MINIMIZED && !disclosure_.Pending() && detailed_ && status_.phase == ops::OpPhase::Failed &&
             static_cast<float>(HIWORD(lparam)) < kCollapsedH * scale_ + DetailBlockHeight())
             ResizeForDetails(false);
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1933,6 +2002,7 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
         return 0;
     case WM_SHOWWINDOW:
         if (!wparam) {
+            if (disclosure_.Pending()) TickDisclosure(false);
             failure_scroll_animation_.Tick(failure_scroll_, failure_scroll_max_, AnimationTimeMs(), false);
             KillTimer(hwnd_, kScrollTimer);
             KillTimer(hwnd_, kRenderTimer);
@@ -2070,6 +2140,7 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
     case WM_ERASEBKGND:
         return 1;
     case WM_DESTROY:
+        disclosure_frames_.Cancel(hwnd_);
         KillTimer(hwnd_, kRenderTimer);
         render_timer_active_ = false;
         KillTimer(hwnd_, kScrollTimer);
@@ -2176,7 +2247,7 @@ LockedItemChoice ShowLockedItemDialog(HWND owner, const ops::OpStatus& status,
     if (batch_delete) {
         spec.message = l10n::Pick(L"这些项目暂时无法删除。处理后可以重试。",
             L"These items could not be deleted. Resolve the issue and retry them.");
-        for (const auto& file : status.pending_delete_paths) spec.rows.push_back({SummarizeDeletePath(file), true});
+        for (const auto& file : status.pending_delete_paths) spec.rows.push_back({SummarizeOperationPath(file), true});
     }
     const auto marker = spec.message.find(L"{name}");
     if (marker != std::wstring::npos) spec.message.replace(marker, 6, name);

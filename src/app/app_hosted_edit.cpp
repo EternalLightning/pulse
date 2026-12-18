@@ -8,6 +8,9 @@
 #include "../ui/file_name_edit_paste.h"
 // app_hosted_edit.cpp — extracted from app_main.cpp.
 #include "app_internal.h"
+#include "command_catalog.h"
+#include "shell_selection.h"
+#include "../ui/dialog_keyboard.h"
 #include "path_aliases_ui.h"
 #include "app_ui_schedule.h"
 #include "tab_shortcuts.h"
@@ -46,6 +49,7 @@
 #include <cwctype>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 
 using namespace pulse;
 
@@ -237,10 +241,11 @@ void ApplyFilterCue(AppState& s) {
 void LayoutFilterEditor(AppState& s) {
     if (!s.hwndFilterEdit || !s.hwnd || !s.filterEditing) return;
     const float expand = s.pane ? s.pane->filter_expand : 0.0f;
+    const auto* tab = ActiveTab(s);
     PlaceHostedEdit(s.hwndFilterEdit, s.hwnd,
                     s.renderer.FilterEditRect(D2D1::RectF(0,0,static_cast<float>(s.compositor.Width()),
                         static_cast<float>(s.compositor.Height())), expand,
-                        ActiveTab(s) && !ActiveTab(s)->filter_text.empty()),
+                        tab && !tab->filter_text.empty(), IsRecycleTab(tab)),
                     s.scale, 0, 0);
 }
 
@@ -369,8 +374,17 @@ void HideFilterEditor(AppState& s, bool commit) {
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
 
+// Incremental directory notifications remap selection independently of a full listing refresh.
+static void RemapRenameIndex(AppState& s) {
+    const auto* tab = ActiveTab(s);
+    if (tab && tab->selected_index >= 0 && tab->selected_index != s.renameIndex &&
+        !s.renameEditPath.empty() && EntryFullPath(*tab, tab->selected_index) == s.renameEditPath)
+        s.renameIndex = tab->selected_index;
+}
+
 void LayoutRenameOverlay(AppState& s) {
     if (!s.hwndRenameEdit || s.renameIndex < 0 || !s.hwnd) return;
+    RemapRenameIndex(s);
     ui::WindowViewModel vm = BuildVm(s, false);
     D2D1_RECT_F field{};
     for (const auto& slot : vm.pane_slots) {
@@ -389,10 +403,10 @@ void LayoutRenameOverlay(AppState& s) {
     field.bottom -= insetY;
     PlaceHostedEdit(s.hwndRenameEdit, s.hwnd, field, s.scale, 4, 4);
 }
-void ShowRenameOverlay(AppState& s) {
+void ShowRenameOverlay(AppState& s, bool advance) {
     const auto context = BuildCommandContext(s);
     if (context.shell_selection || (context.device_selection && !app::IsCommandEnabled(app::CmdRename, context))) return;
-    if(DeferContentSelection(s,[](AppState& v){ShowRenameOverlay(v);})) return;
+    if (DeferContentSelection(s, [advance](AppState& v) { ShowRenameOverlay(v, advance); })) return;
     app::Tab* tab = ActiveTab(s);
     if (!tab || !tab->snapshot || tab->selected_index < 0) return;
     if (tab->selected_index < static_cast<int>(tab->EntryCount()) &&
@@ -406,8 +420,9 @@ void ShowRenameOverlay(AppState& s) {
     if (!s.tagRenameId.empty()) HideTagRenameOverlay(s, true);
     if (s.addressEditing) HideAddressEditor(s, false);
     if (s.filterEditing) HideFilterEditor(s, true);
+    s.renameStep = {};
     s.renameIndex = tab->selected_index;
-    EnsureRowVisible(s, *tab, s.renameIndex);
+    EnsureRowVisible(s, *tab, s.renameIndex, advance);
 
     // Protect the new model index before tearing down a focused old editor.
     s.renameIgnoreKillFocus = true;
@@ -426,12 +441,13 @@ void ShowRenameOverlay(AppState& s) {
 
     const auto entry = tab->EntryAt(s.renameIndex);
     const auto full = EntryFullPath(*tab, s.renameIndex);
+    s.renameEditPath = full;
     const std::wstring name = path::IsDriveRootPath(full)
         ? app::DriveLabelFromDisplayName(full, entry.name) : entry.name;
     SetWindowTextW(s.hwndRenameEdit, name.c_str());
     LayoutRenameOverlay(s);
     ShowWindow(s.hwndRenameEdit, SW_SHOW);
-    SetForegroundWindow(GetAncestor(s.hwndRenameEdit, GA_ROOT));
+    if (!advance) SetForegroundWindow(GetAncestor(s.hwndRenameEdit, GA_ROOT));
     SetFocus(s.hwndRenameEdit);
     int stem = (int)name.find_last_of(L'.');
     bool isDir = tab->EntryAt(s.renameIndex).is_dir;
@@ -440,28 +456,108 @@ void ShowRenameOverlay(AppState& s) {
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
 
-void HideRenameOverlay(AppState& s, bool commit) {
+static AppState::RenameStep AdjacentRenameItem(AppState& s, const app::Tab& tab, int index, int direction) {
+    const auto& pane = BuildVm(s, false).pane;
+    const int count = static_cast<int>(pane.EntryCount());
+    int row = pane.ViewIndex(index);
+    if (row < 0 || row >= count) return {};
+    for (int scanned = 1; scanned < count; ++scanned) {
+        row += direction;
+        if (row < 0) row = count - 1;
+        if (row >= count) row = 0;
+        const int source = pane.SourceIndex(row);
+        if (!tab.EntryVisible(source)) continue;
+        const auto entry = tab.EntryAt(source);
+        // An unloaded content-search page has no reliable identity yet.
+        if (tab.content_results && entry.change_record_only) break;
+        if (fs::IsDevicePath(entry.full_path) && (!app::IsDeviceTab(&tab) ||
+            !(entry.device_actions & fs::DeviceRename) || entry.shell_id.empty())) continue;
+        auto path = EntryFullPath(tab, source);
+        if (!path.empty()) return {0, tab.network_identity, tab.navigation_revision, source, std::move(path), {}};
+    }
+    return {};
+}
+
+static void OpenRenameStep(AppState& s, const AppState::RenameStep& step) {
+    auto* tab = ActiveTab(s);
+    if (!tab || step.index < 0 || tab->network_identity != step.tab ||
+        tab->navigation_revision != step.navigation || s.exit_requested ||
+        s.renameIndex >= 0 || GetFocus() != s.hwnd) return;
+    int index = step.index;
+    if (EntryFullPath(*tab, index) != step.path) {
+        if (tab->content_results) return;
+        index = app::FindShellSelectionRow(*tab, step.path);
+        if (index < 0 || EntryFullPath(*tab, index) != step.path) return;
+    }
+    if (!tab->EntryVisible(index) || BuildVm(s, false).pane.ViewIndex(index) < 0) return;
+    tab->SelectOnly(index);
+    ShowRenameOverlay(s, true);
+}
+
+void ContinueRenameSequence(AppState& s, const ops::OpStatus& status,
+                            const std::vector<ops::CompletedOperation>& completions) {
+    if (!s.renameStep.task) return;
+    const auto completed = std::find_if(completions.begin(), completions.end(), [&](const auto& op) {
+        return op.type == ops::OpType::Rename && op.task_id == s.renameStep.task;
+    });
+    if (completed == completions.end()) {
+        if (!status.active && status.task_id == s.renameStep.task) s.renameStep = {};
+        return;
+    }
+    const auto step = std::exchange(s.renameStep, {});
+    const auto* tab = ActiveTab(s);
+    if (!tab || tab->SelectedCount() != 1 || completed->sources.empty()) return;
+    // The directory watcher may have already moved the source in the sorted list.
+    const auto selected = EntryFullPath(*tab, tab->selected_index);
+    if (!app::SameShellPath(selected, completed->sources.front()) &&
+        (completed->destinations.empty() || !app::SameShellPath(selected, completed->destinations.front()))) return;
+    OpenRenameStep(s, step);
+}
+
+bool ContinueDeviceRenameSequence(AppState& s, const app::DeviceOperationResult& result) {
+    if (!s.renameStep.device_request || !result.request_id ||
+        result.request_id != s.renameStep.device_request->load()) return false;
+    const auto step = std::exchange(s.renameStep, {});
+    const auto* tab = ActiveTab(s);
+    if (result.cancelled || FAILED(result.error) || result.names.empty() ||
+        !app::IsDeviceTab(tab) || result.folder != tab->current_path || tab->SelectedCount() != 1 ||
+        EntryFullPath(*tab, tab->selected_index) != s.renameEditPath) return false;
+    OpenRenameStep(s, step);
+    return s.renameIndex >= 0;
+}
+
+static void FinishRenameOverlay(AppState& s, bool commit, int direction) {
     if (!s.hwndRenameEdit) return;
     if (s.renameIndex < 0) {
         if (IsWindow(s.hwndRenameEdit) && IsWindowVisible(s.hwndRenameEdit))
             ShowWindow(s.hwndRenameEdit, SW_HIDE);
         return;
     }
+    if (commit) RemapRenameIndex(s);
     const int index = s.renameIndex;
+    AppState::RenameStep unchanged;
     s.renameIndex = -1;
     if (commit) {
         app::Tab* tab = ActiveTab(s);
         wchar_t buf[512];
         GetWindowTextW(s.hwndRenameEdit, buf, ARRAYSIZE(buf));
-        if (tab && index < (int)(tab->snapshot ? tab->EntryCount() : 0)) {
-            std::wstring full = EntryFullPath(*tab, index);
+        // A notification may have replaced the edited row before the key arrived.
+        const auto full = tab ? EntryFullPath(*tab, index) : std::wstring{};
+        if (tab && !full.empty() && full == s.renameEditPath) {
             const bool drive = path::IsDriveRootPath(full);
             const auto entry = tab->EntryAt(index);
             const auto old_name = drive ? app::DriveLabelFromDisplayName(full, entry.name) : entry.name;
-            if (fs::IsDevicePath(entry.full_path)) {
-                if (app::IsDeviceTab(tab) && (entry.device_actions & fs::DeviceRename) && buf[0] && buf != old_name)
-                    app::QueueDeviceOperation(s, L"rename", {entry.shell_id}, buf);
-            } else if (!full.empty() && (drive || buf[0]) && buf != old_name) {
+            if (buf == old_name) {
+                if (direction) unchanged = AdjacentRenameItem(s, *tab, index, direction);
+            } else if (fs::IsDevicePath(entry.full_path)) {
+                if (app::IsDeviceTab(tab) && (entry.device_actions & fs::DeviceRename) && buf[0]) {
+                    if (direction) s.renameStep = AdjacentRenameItem(s, *tab, index, direction);
+                    if (s.renameStep.index >= 0)
+                        s.renameStep.device_request = std::make_shared<std::atomic<uint32_t>>(0);
+                    app::QueueDeviceOperation(s, L"rename", {entry.shell_id}, buf, s.renameStep.device_request);
+                }
+            } else if (drive || buf[0]) {
+                if (direction) s.renameStep = AdjacentRenameItem(s, *tab, index, direction);
                 ops::OpRequest req;
                 req.type = ops::OpType::Rename;
                 req.sources.push_back(full);
@@ -481,7 +577,8 @@ void HideRenameOverlay(AppState& s, bool commit) {
                 }
                 tab->pending_selected_name = std::move(new_key);
                 tab->pending_selected_names = { tab->pending_selected_name };
-                s.ops.Submit(std::move(req));
+                const auto task = s.ops.Submit(std::move(req));
+                if (s.renameStep.index >= 0) s.renameStep.task = task;
             }
         }
     }
@@ -490,6 +587,11 @@ void HideRenameOverlay(AppState& s, bool commit) {
     if (s.hwnd) SetFocus(s.hwnd);
     s.renameIgnoreKillFocus = false;
     InvalidateRect(s.hwnd, nullptr, FALSE);
+    if (unchanged.index >= 0) OpenRenameStep(s, unchanged);
+}
+
+void HideRenameOverlay(AppState& s, bool commit) {
+    FinishRenameOverlay(s, commit, 0);
 }
 
 bool TagRenameCell(AppState& s, const app::TagId& tag_id, D2D1_RECT_F& cell) {
@@ -718,6 +820,21 @@ LRESULT CALLBACK FilterEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 LRESULT CALLBACK RenameEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                        UINT_PTR /*uIdSubclass*/, DWORD_PTR dwRefData) {
     AppState* s = reinterpret_cast<AppState*>(dwRefData);
+    ui::TrackDialogEditComposition(hwnd, msg);
+    if (ui::DialogEditComposing(hwnd) &&
+        (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_CHAR || msg == WM_SYSCHAR))
+        return DefPresentedHostedEditProc(s, hwnd, msg, wParam, lParam);
+    if (s && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) {
+        const auto command = app::LookupRenameShortcut(static_cast<unsigned>(wParam),
+            (GetKeyState(VK_CONTROL) & 0x8000) != 0, (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+            (GetKeyState(VK_MENU) & 0x8000) != 0);
+        if (command == app::CmdRenameNext || command == app::CmdRenamePrevious) {
+            FinishRenameOverlay(*s, true, command == app::CmdRenameNext ? 1 : -1);
+            return 0;
+        }
+    }
+    // TranslateMessage can still target the old EDIT after an asynchronous submission.
+    if (s && s->renameIndex < 0 && (msg == WM_CHAR || msg == WM_SYSCHAR)) return 0;
     if (ui::HandleFileNamePaste(hwnd, msg, wParam)) return 0;
     LRESULT handled = 0;
     if (s && HandleHostedEditMessage(*s, hwnd, msg, wParam, lParam, handled)) return handled;

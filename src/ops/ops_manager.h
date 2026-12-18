@@ -174,6 +174,7 @@ struct RecoveryEntry {
 struct RecoverySnapshot {
     std::vector<RecoveryEntry> entries;
     bool has_uncertain_destructive = false;
+    size_t retryable_count = 0;
 };
 
 using ShellMenuItem = pulse::ShellMenuItem;

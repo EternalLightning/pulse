@@ -103,7 +103,8 @@ int main() {
     preferences.command_shortcuts = {{app::CmdCopy, {}}};
     preferences.toolbar_order = {app::CmdPathAliases, app::CmdCopy, app::CmdLibraries};
     auto columns = model::DefaultDetailsColumns();
-    columns.order = {K::Name, K::Dimensions, K::Duration, K::DateTaken, K::Size};
+    columns.order = {K::Name, K::Dimensions, K::Duration, K::DateTaken, K::Bitrate, K::SampleRate, K::Size};
+    columns.widths[static_cast<size_t>(K::SampleRate)] = 110;
     columns.widths[static_cast<size_t>(K::Dimensions)] = 142;
     Check(preferences.folder_views.SetColumnLayout(L"C:\\Projects", columns), "persist column visibility and order");
     app::AppPrefs restored;

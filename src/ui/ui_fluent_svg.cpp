@@ -176,7 +176,7 @@ bool CreateSvgFromBytes(ID2D1DeviceContext5* dc, const void* bytes, DWORD byte_c
 }
 
 struct SvgRasterCache {
-    using Key = std::tuple<ID2D1SvgDocument*, UINT32, float, float, float, float>;
+    using Key = std::tuple<ID2D1SvgDocument*, UINT32, float, float, float, float, float, float>;
     ComPtr<ID2D1Device> device;
     ComPtr<ID2D1DeviceContext5> dc;
     std::map<Key, ComPtr<ID2D1Bitmap1>> images;
@@ -187,12 +187,17 @@ thread_local bool svg_raster_cache_enabled = true;
 bool DrawRasterSvg(const MainRenderer* renderer, ID2D1DeviceContext5* source, ID2D1SvgDocument* svg,
                    float left, float top, float art, float opacity) {
     if (!svg_raster_cache_enabled) return false;
-    // Keep fractional positions and transformed artwork on the vector path.
+    // At 175% the sidebar's 10 DIP inset lands on a half pixel. Bake the
+    // stationary phase into the padded image and always blit on whole pixels.
+    // Arbitrary positions during animated layout still use the vector path.
+    const float x = std::floor(left), y = std::floor(top);
+    const float dx = left - x, dy = top - y;
     D2D1_MATRIX_3X2_F transform;
     source->GetTransform(&transform);
     float dpi_x = 0, dpi_y = 0;
     source->GetDpi(&dpi_x, &dpi_y);
-    if (opacity != 1 || art > 64 || art != std::floor(art) || left != std::floor(left) || top != std::floor(top) ||
+    if (opacity != 1 || art > 64 || art != std::floor(art) ||
+        dx * 4 != std::floor(dx * 4) || dy * 4 != std::floor(dy * 4) ||
         transform._11 != 1 || transform._12 != 0 || transform._21 != 0 || transform._22 != 1 ||
         transform._31 != 0 || transform._32 != 0 || dpi_x != 96 || dpi_y != 96 ||
         source->GetAntialiasMode() != D2D1_ANTIALIAS_MODE_PER_PRIMITIVE ||
@@ -215,7 +220,7 @@ bool DrawRasterSvg(const MainRenderer* renderer, ID2D1DeviceContext5* source, ID
     if (root.get() && SUCCEEDED(root->GetAttributeValue(L"fill", IID_PPV_ARGS(&fill))) && fill.get())
         fill->GetColor(&color);
     const UINT32 size = static_cast<UINT32>(art) + 2;
-    const SvgRasterCache::Key key{svg, size, color.r, color.g, color.b, color.a};
+    const SvgRasterCache::Key key{svg, size, dx, dy, color.r, color.g, color.b, color.a};
     auto found = cache.images.find(key);
     if (found == cache.images.end()) {
         if (!cache.dc.get()) {
@@ -229,7 +234,8 @@ bool DrawRasterSvg(const MainRenderer* renderer, ID2D1DeviceContext5* source, ID
         if (FAILED(cache.dc->CreateBitmap({size, size}, nullptr, 0, properties, &bitmap))) return false;
         cache.dc->SetTarget(bitmap.get());
         cache.dc->BeginDraw(); cache.dc->Clear(D2D1::ColorF(0, 0));
-        cache.dc->SetTransform(D2D1::Matrix3x2F::Scale(art / 24, art / 24) * D2D1::Matrix3x2F::Translation(1, 1));
+        cache.dc->SetTransform(D2D1::Matrix3x2F::Scale(art / 24, art / 24) *
+            D2D1::Matrix3x2F::Translation(1 + dx, 1 + dy));
         cache.dc->DrawSvgDocument(svg);
         const HRESULT result = cache.dc->EndDraw();
         cache.dc->SetTarget(nullptr);
@@ -238,7 +244,7 @@ bool DrawRasterSvg(const MainRenderer* renderer, ID2D1DeviceContext5* source, ID
         if (cache.images.size() >= 32) cache.images.clear();
         found = cache.images.emplace(key, std::move(bitmap)).first;
     }
-    const auto bounds = D2D1::RectF(left - 1, top - 1, left + art + 1, top + art + 1);
+    const auto bounds = D2D1::RectF(x - 1, y - 1, x + art + 1, y + art + 1);
     source->DrawBitmap(found->second.get(), &bounds, 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
     return true;
 }

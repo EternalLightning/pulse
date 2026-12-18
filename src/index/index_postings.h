@@ -10,6 +10,14 @@
 
 namespace pulse::index::postings {
 
+inline void AppendGap(std::vector<uint8_t>& bytes, uint32_t gap) {
+    while (gap >= 128) {
+        bytes.push_back(static_cast<uint8_t>((gap & 127) | 128));
+        gap >>= 7;
+    }
+    bytes.push_back(static_cast<uint8_t>(gap));
+}
+
 struct Encoded {
     std::vector<uint32_t> starts;
     std::vector<uint8_t> bytes;
@@ -33,11 +41,7 @@ inline bool Encode(std::span<const uint32_t> starts, std::span<const int32_t> id
                 (p != starts[bucket] && static_cast<uint32_t>(id) == previous)) return false;
             uint32_t gap = static_cast<uint32_t>(id) - previous;
             previous = static_cast<uint32_t>(id);
-            while (gap >= 128) {
-                out.bytes.push_back(static_cast<uint8_t>((gap & 127) | 128));
-                gap >>= 7;
-            }
-            out.bytes.push_back(static_cast<uint8_t>(gap));
+            AppendGap(out.bytes, gap);
         }
     }
     if (out.bytes.size() > UINT32_MAX) return false;
@@ -79,5 +83,18 @@ inline bool Validate(std::span<const uint32_t> starts, std::span<const uint8_t> 
     }
     return true;
 }
+
+// Append-only, increasing node IDs. No decoded copy is needed for a query.
+struct IdList {
+    std::vector<uint8_t> bytes;
+    uint32_t last = 0;
+    uint32_t count = 0;
+
+    void Append(uint32_t id) {
+        AppendGap(bytes, id - last);
+        last = id;
+        ++count;
+    }
+};
 
 } // namespace pulse::index::postings

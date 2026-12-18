@@ -155,6 +155,7 @@ public:
     void RowHeight(int index);
     void TextRendering(int index);
     void FolderSort(int index);
+    void ImageFolderView(int index);
     void WallpaperVisibility(int percent);
     void WallpaperBlur(int index);
     void Language(std::wstring_view language_id);

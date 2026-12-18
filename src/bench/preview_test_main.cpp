@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../common/preview_extensions.h"
+#include "pcm_fixture.h"
 #include "../fs/download_mark.h"
 #include "../ipc/preview_protocol.h"
 #include "../preview_host/video_codec.h"
@@ -591,6 +592,20 @@ int wmain(int argc, wchar_t** argv) {
         Check(host.Request(text, properties, MAXDWORD, 512, ipc::PreviewRequestKind::Properties) &&
             properties.response.status == 0 && properties.response.kind == ipc::PreviewContentKind::None,
             L"real property response passes whole schema admission");
+        // One second of mono PCM at 8000 Hz, 16 bits per sample.
+        const auto audio = root + L"\\rates.wav";
+        const auto wav = pulse::bench::PcmFixture();
+        Result rates;
+        Check(WriteBytes(audio, wav) &&
+              host.Request(audio, rates, MAXDWORD, 512, ipc::PreviewRequestKind::Properties) &&
+              rates.response.status == 0, L"read PCM properties through real preview host");
+        const auto has_rate = [&](const wchar_t* label, const wchar_t* value) {
+            return std::any_of(rates.properties.begin(), rates.properties.end(),
+                [&](const auto& item) { return item.first == label && item.second == value; });
+        };
+        Check(has_rate(L"Bit rate", L"128 kbps"), L"PCM bit rate in decimal kbps");
+        Check(has_rate(L"Sample rate", L"8000 Hz"), L"PCM sample rate in Hz");
+        DeleteFileW(audio.c_str());
         Check(host.Request(text, unsupported, 0x00400000 /* FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS */) && unsupported.response.status == 1 &&
             unsupported.response.kind == ipc::PreviewContentKind::Unsupported,
             L"real unavailable content remains a typed provider failure");

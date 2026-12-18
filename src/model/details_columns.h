@@ -10,8 +10,8 @@
 
 namespace pulse::model {
 
-enum class DetailsColumnKind : uint8_t { Name, Path, Date, Type, Size, Cloud, Dimensions, Duration, DateTaken };
-constexpr size_t kDetailsColumnCount = 9;
+enum class DetailsColumnKind : uint8_t { Name, Path, Date, Type, Size, Cloud, Dimensions, Duration, DateTaken, Bitrate, SampleRate };
+constexpr size_t kDetailsColumnCount = 11;
 
 struct DetailsColumnPrefs {
     bool configured = false;
@@ -24,7 +24,7 @@ struct DetailsColumnPrefs {
 
 inline constexpr std::wstring_view DetailsColumnToken(DetailsColumnKind kind) {
     constexpr std::wstring_view names[] = {L"name", L"path", L"date", L"type", L"size", L"cloud",
-                                          L"dimensions", L"duration", L"date_taken"};
+                                          L"dimensions", L"duration", L"date_taken", L"bitrate", L"sample_rate"};
     const auto index = static_cast<size_t>(kind);
     return index < kDetailsColumnCount ? names[index] : std::wstring_view{};
 }
@@ -51,7 +51,8 @@ inline bool ValidDetailsColumns(const DetailsColumnPrefs& prefs) {
 
 inline bool IsMediaDetailsColumn(DetailsColumnKind kind) {
     return kind == DetailsColumnKind::Dimensions || kind == DetailsColumnKind::Duration ||
-           kind == DetailsColumnKind::DateTaken;
+           kind == DetailsColumnKind::DateTaken || kind == DetailsColumnKind::Bitrate ||
+           kind == DetailsColumnKind::SampleRate;
 }
 
 } // namespace pulse::model

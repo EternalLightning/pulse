@@ -101,20 +101,6 @@ std::wstring InstalledFontPath(const wchar_t* file_name) {
     return FontPath(file_name);
 }
 
-std::wstring FontFamily(IDWriteTextFormat* format) {
-    if (!format) return {};
-    const UINT32 length = format->GetFontFamilyNameLength();
-    if (length == 0 || length > 256) return {};
-    std::wstring result(length + 1, L'\0');
-    if (FAILED(format->GetFontFamilyName(result.data(), length + 1))) return {};
-    result.resize(length);
-    return result;
-}
-
-bool Contains(const std::wstring& value, const wchar_t* fragment) {
-    return value.find(fragment) != std::wstring::npos;
-}
-
 } // namespace
 
 struct LumaTextRenderer::Impl {
@@ -168,6 +154,9 @@ struct LumaTextRenderer::Impl {
         bool dark = false;
         DWRITE_TEXT_ALIGNMENT alignment = DWRITE_TEXT_ALIGNMENT_LEADING;
         DWRITE_PARAGRAPH_ALIGNMENT paragraph = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
+        std::uint32_t split = 0;
+        std::uint32_t split_foreground = 0;
+        float split_phase = 0;
 
         bool operator==(const SurfaceKey&) const = default;
     };
@@ -188,6 +177,11 @@ struct LumaTextRenderer::Impl {
             combine(std::hash<std::uint32_t>{}(key.background));
             combine(std::hash<int>{}(static_cast<int>(key.alignment)));
             combine(std::hash<int>{}(static_cast<int>(key.paragraph)));
+            if (key.split) {
+                combine(key.split);
+                combine(key.split_foreground);
+                combine(std::hash<float>{}(key.split_phase));
+            }
             return value;
         }
     };
@@ -335,7 +329,7 @@ struct LumaTextRenderer::Impl {
     static constexpr size_t kSurfaceCountLimit = 512;
     static constexpr std::uint64_t kSurfaceCacheLimit = 8ull * 1024ull * 1024ull;
     static constexpr std::uint64_t kGlyphCacheLimit = 512ull * 1024ull;
-    static constexpr std::uint64_t kMaxCachedSurfaceBytes = 64ull * 1024ull;
+    static constexpr std::uint64_t kMaxCachedSurfaceBytes = 256ull * 1024ull;
     static constexpr std::int32_t kUnboundedWidth64 = 10000 * 64;
 
     static constexpr std::uint32_t Tag(char a, char b, char c, char d) noexcept {
@@ -762,9 +756,11 @@ struct LumaTextRenderer::Impl {
         return fitted;
     }
 
-    bool DrawOn(ID2D1DeviceContext* dc, std::wstring_view text, IDWriteTextFormat* format,
-                 const D2D1_RECT_F& bounds, const D2D1_COLOR_F& foreground,
-                 const D2D1_COLOR_F& background, DWRITE_TEXT_ALIGNMENT alignment) {
+    bool Draw(std::wstring_view text, IDWriteTextFormat* format,
+              const D2D1_RECT_F& bounds, const D2D1_COLOR_F& foreground,
+              const D2D1_COLOR_F& background, DWRITE_TEXT_ALIGNMENT alignment,
+              std::uint32_t split = 0, D2D1_COLOR_F split_foreground = {}) {
+        auto* dc = target_dc.Get();
         if (!dc || busy || !renderer || !format || text.empty() ||
             format->GetFontStyle() != DWRITE_FONT_STYLE_NORMAL ||
             format->GetFontStretch() != DWRITE_FONT_STRETCH_NORMAL ||
@@ -802,6 +798,8 @@ struct LumaTextRenderer::Impl {
         // glyph overhang shaved off ("File" → "Fil").
         const float ink = pulse::ui::typography::InkPad(format);
         if (metrics.width + ink > width + 0.5f) {
+            // A split refers to the caller's fitted layout, never an ellipsized substitute.
+            if (split) return false;
             key.width_64 = static_cast<std::int32_t>(
                 std::lround(std::max(1.0f, width - ink) * 64.0f));
             key.ellipsis = LT_TEXT_ELLIPSIS_END;
@@ -830,16 +828,10 @@ struct LumaTextRenderer::Impl {
             return static_cast<std::uint32_t>(std::clamp(
                 std::lround(value * 255.0f), 0l, 255l));
         };
-        const std::uint32_t packed_foreground =
-            color_byte(foreground.r) |
-            (color_byte(foreground.g) << 8) |
-            (color_byte(foreground.b) << 16) |
-            (color_byte(foreground.a) << 24);
-        const std::uint32_t packed_background =
-            color_byte(background.r) |
-            (color_byte(background.g) << 8) |
-            (color_byte(background.b) << 16) |
-            (color_byte(background.a) << 24);
+        const auto packed = [&](D2D1_COLOR_F color) {
+            return color_byte(color.r) | (color_byte(color.g) << 8) |
+                (color_byte(color.b) << 16) | (color_byte(color.a) << 24);
+        };
         const bool dark = 0.2126f * background.r + 0.7152f * background.g +
                           0.0722f * background.b < 0.5f;
         const SurfaceKey surface_key{
@@ -848,28 +840,37 @@ struct LumaTextRenderer::Impl {
             static_cast<std::int32_t>(std::lround(width * 64.0f)),
             static_cast<std::int32_t>(std::lround(height * 64.0f)),
             x_phase_8,
-            packed_foreground,
-            packed_background,
+            packed(foreground),
+            packed(background),
             dark,
             alignment,
             format->GetParagraphAlignment(),
+            split,
+            split ? packed(split_foreground) : 0,
+            split ? phase_x : 0.0f,
         };
+        const auto offset = D2D1::Point2F(floor_x + phase_x - cached_phase_x, snapped_y);
         if (auto cached = surfaces.find(surface_key); cached != surfaces.end()) {
-                TouchSurface(cached);
-                const auto offset = D2D1::Point2F(
-                    floor_x + phase_x - cached_phase_x,
-                    snapped_y);
-                // The command list already contains the canonical text clip;
-                // avoid repeating target clip state changes for every row.
-                dc->DrawImage(cached->second.commands.Get(), &offset, nullptr,
-                              D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                              D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                stats.surface_cache_hits++;
-                stats.draw_calls++;
-                return true;
+            TouchSurface(cached);
+            // Each recording includes its own clip, including the extension split.
+            dc->DrawImage(cached->second.commands.Get(), &offset, nullptr,
+                          D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                          D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            stats.surface_cache_hits++;
+            stats.draw_calls++;
+            return true;
         }
         stats.surface_cache_misses++;
 
+        // Both colours share one layout, caret position and cached recording.
+        float cut = 0;
+        if (split) {
+            float split_x = 0.0f, split_y = 0.0f;
+            auto hit = LumaText::Descriptor<lt_hit_test_metrics>();
+            if (lt_text_layout_hit_test_position(layout->get(), split, false,
+                    &split_x, &split_y, &hit) != LT_OK) return false;
+            cut = std::round(bounds.left + split_x) - bounds.left + cached_phase_x;
+        }
         Microsoft::WRL::ComPtr<ID2D1CommandList> commands;
         if (FAILED(recording_dc->CreateCommandList(&commands)) || !commands) return false;
         recording_dc->SetTarget(commands.Get());
@@ -907,7 +908,17 @@ struct LumaTextRenderer::Impl {
         // No render profile: it would pick a config by background and drop
         // the foreground-dependent dilation set above.
 
-        const lt_result result = lt_frame_draw_text_layout(frame.get(), layout->get(), &draw);
+        const float right = draw.clip.right;
+        if (split) draw.clip.right = std::min(cut, right);
+        lt_result result = draw.clip.right > draw.clip.left
+            ? lt_frame_draw_text_layout(frame.get(), layout->get(), &draw) : LT_OK;
+        if (split && cut < right && result == LT_OK) {
+            draw.clip.left = std::max(draw.clip.left, cut);
+            draw.clip.right = right;
+            draw.foreground = {split_foreground.r, split_foreground.g, split_foreground.b, split_foreground.a};
+            ApplySharpConfig(draw.render_config, split_foreground);
+            result = lt_frame_draw_text_layout(frame.get(), layout->get(), &draw);
+        }
         auto frame_stats = LumaText::Descriptor<lt_frame_stats>();
         if (result == LT_OK && lt_frame_get_stats(frame.get(), &frame_stats) == LT_OK) {
             stats.freetype_glyphs += frame_stats.freetype_glyphs;
@@ -922,26 +933,18 @@ struct LumaTextRenderer::Impl {
         }
 
         const float ink_width = std::min(width, std::max(1.0f, metrics.width + 2.0f));
+        // Charge the line of glyphs, excluding the row's vertical padding.
+        const float ink_height = std::min(height, std::max(1.0f, metrics.height + 2.0f));
         const std::uint64_t estimated_bytes = static_cast<std::uint64_t>(
             std::max(1l, std::lround(std::ceil(ink_width)))) *
-            static_cast<std::uint64_t>(std::max(1l, std::lround(std::ceil(height)))) * 4ull;
+            static_cast<std::uint64_t>(std::max(1l, std::lround(std::ceil(ink_height)))) * 4ull;
         StoreSurface(surface_key, commands, estimated_bytes);
 
-        const auto offset = D2D1::Point2F(
-            floor_x + phase_x - cached_phase_x,
-            snapped_y);
         dc->DrawImage(commands.Get(), &offset, nullptr,
                       D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
                       D2D1_COMPOSITE_MODE_SOURCE_OVER);
         stats.draw_calls++;
         return true;
-    }
-
-    bool Draw(std::wstring_view text, IDWriteTextFormat* format,
-              const D2D1_RECT_F& bounds, const D2D1_COLOR_F& foreground,
-              const D2D1_COLOR_F& background, DWRITE_TEXT_ALIGNMENT alignment) {
-        return DrawOn(target_dc.Get(), text, format, bounds, foreground, background,
-                      alignment);
     }
 
     // A DirectWrite layout keeps its own shaping, fallback fonts, wrapping and
@@ -991,61 +994,6 @@ struct LumaTextRenderer::Impl {
         return DrawLayoutOn(layout_renderer, target_dc.Get(), origin, layout, foreground, clip, optical_weight);
     }
 
-    // Two colours in one shaped line (a dimmed file extension): the same
-    // layout is drawn twice, clipped at the caret x of `split` in that layout,
-    // so glyph positions never depend on substring widths.
-    bool DrawSplit(std::wstring_view text, IDWriteTextFormat* format,
-                   const D2D1_RECT_F& bounds, const D2D1_COLOR_F& foreground,
-                   std::uint32_t split, const D2D1_COLOR_F& split_foreground,
-                   const D2D1_COLOR_F& background) {
-        ID2D1DeviceContext* dc = target_dc.Get();
-        if (!dc || busy || !renderer || !format || split == 0 || split >= text.size()) return false;
-        std::uint32_t family = 0;
-        LumaText::FontCascade* cascade = nullptr;
-        const float font_size = format->GetFontSize();
-        if (!(font_size > 0.0f) || !ResolveCascade(format, text, family, cascade) || !cascade) {
-            return false;
-        }
-        LayoutKey key;
-        key.text.assign(text);
-        key.family = family;
-        key.weight = static_cast<std::uint16_t>(std::clamp<int>(
-            static_cast<int>(format->GetFontWeight()), 1, 1000));
-        key.size_64 = static_cast<std::int32_t>(std::lround(font_size * 64.0f));
-        key.width_64 = kUnboundedWidth64;
-        key.alignment = DWRITE_TEXT_ALIGNMENT_LEADING;
-        LumaText::TextLayout* layout = GetLayout(key, font_size, *cascade);
-        if (!layout || !*layout) return false;
-        auto metrics = LumaText::Descriptor<lt_text_metrics>();
-        if (lt_text_layout_get_metrics(layout->get(), &metrics) != LT_OK) return false;
-        // DrawOn would ellipsize this line, and the split would no longer
-        // index the drawn glyphs.
-        const float ink = pulse::ui::typography::InkPad(format);
-        if (metrics.width + ink > bounds.right - bounds.left + 0.5f) return false;
-        float split_x = 0.0f, split_y = 0.0f;
-        auto hit = LumaText::Descriptor<lt_hit_test_metrics>();
-        if (lt_text_layout_hit_test_position(layout->get(), split, false,
-                                             &split_x, &split_y, &hit) != LT_OK) {
-            return false;
-        }
-        const float cut = std::round(bounds.left + split_x);
-        const float top = bounds.top - 8.0f, bottom = bounds.bottom + 8.0f;
-        dc->PushAxisAlignedClip(D2D1::RectF(std::floor(bounds.left) - 8.0f, top, cut, bottom),
-                                D2D1_ANTIALIAS_MODE_ALIASED);
-        const bool head = DrawOn(dc, text, format, bounds, foreground, background,
-                                 DWRITE_TEXT_ALIGNMENT_LEADING);
-        dc->PopAxisAlignedClip();
-        if (!head) return false;
-        dc->PushAxisAlignedClip(D2D1::RectF(cut, top, std::ceil(bounds.right) + 8.0f, bottom),
-                                D2D1_ANTIALIAS_MODE_ALIASED);
-        // Same layout and geometry as the head draw; it cannot fail where
-        // that one succeeded short of a device loss, which redraws anyway.
-        DrawOn(dc, text, format, bounds, split_foreground, background,
-               DWRITE_TEXT_ALIGNMENT_LEADING);
-        dc->PopAxisAlignedClip();
-        return true;
-    }
-
     static bool ContainsCjk(std::wstring_view text) noexcept {
         for (const wchar_t c : text) {
             if ((c >= 0x2E80 && c <= 0x9FFF) ||
@@ -1060,12 +1008,16 @@ struct LumaTextRenderer::Impl {
     bool ResolveCascade(IDWriteTextFormat* format, std::wstring_view text,
                         std::uint32_t& family, LumaText::FontCascade*& cascade) {
         if (!format) return false;
-        const std::wstring family_name = FontFamily(format);
-        const bool yahei = Contains(family_name, L"Microsoft YaHei");
-        const bool segoe_text = Contains(family_name, L"Segoe UI") &&
-                   !Contains(family_name, L"Icons") &&
-                   !Contains(family_name, L"Assets") &&
-                   !Contains(family_name, L"Emoji");
+        wchar_t name[257];
+        const UINT32 length = format->GetFontFamilyNameLength();
+        if (!length || length >= ARRAYSIZE(name) || FAILED(format->GetFontFamilyName(name, length + 1)))
+            return false;
+        const std::wstring_view family_name(name, length);
+        const bool yahei = family_name.find(L"Microsoft YaHei") != std::wstring_view::npos;
+        const bool segoe_text = family_name.find(L"Segoe UI") != std::wstring_view::npos &&
+            family_name.find(L"Icons") == std::wstring_view::npos &&
+            family_name.find(L"Assets") == std::wstring_view::npos &&
+            family_name.find(L"Emoji") == std::wstring_view::npos;
         if (!yahei && !segoe_text) return false;
         // Chinese runs shape as zh-CN even when the shell language (and the
         // DirectWrite family) is English / Segoe; the faces are the same.
@@ -2238,8 +2190,8 @@ bool LumaTextRenderer::DrawSplit(std::wstring_view text, IDWriteTextFormat* form
                                  std::uint32_t split, const D2D1_COLOR_F& split_foreground,
                                  const D2D1_COLOR_F& background) {
 #if defined(PULSE_HAS_LUMATEXT)
-    return impl_ && impl_->DrawSplit(text, format, bounds, foreground, split,
-                                     split_foreground, background);
+    return impl_ && split && split < text.size() && impl_->Draw(text, format, bounds, foreground,
+        background, DWRITE_TEXT_ALIGNMENT_LEADING, split, split_foreground);
 #else
     (void)text;
     (void)format;

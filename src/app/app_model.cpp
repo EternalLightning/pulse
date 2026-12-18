@@ -454,6 +454,17 @@ void Tab::SelectIndices(const std::vector<int>& indices) {
     }
     selected.clear();
     all_selected = false;
+    // Ctrl+A supplies source indices in order. Verify coverage before growing
+    // the hash table, since other callers can pass duplicates or hidden rows.
+    if (indices.size() == static_cast<size_t>(n)) {
+        int i = 0;
+        while (i < n && indices[i] == i && EntryVisible(i)) ++i;
+        if (i == n) {
+            all_selected = true;
+            selected_index = selection_anchor = 0;
+            return;
+        }
+    }
     selected.reserve(indices.size());
     int focus = -1;
     for (int index : indices) {

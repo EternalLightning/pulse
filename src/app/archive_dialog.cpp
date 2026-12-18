@@ -7,7 +7,7 @@
 #include "../ui/input_dialog.h"
 #include "../ui/edit_host.h"
 #include "../common/localization.h"
-#include "../common/path_utils.h"
+#include "../common/file_name.h"
 #include <filesystem>
 
 namespace pulse::app {
@@ -33,7 +33,7 @@ bool ShowArchiveExtractDialog(HWND owner, bool dark, COLORREF accent,
     spec.glyph = L"\xE896";
     spec.confirm_text = l10n::Get(l10n::StringId::ArchiveExtract);
     spec.width = 520;
-    spec.height = all ? 348.0f : 306.0f;
+    spec.height = all ? 408.0f : 348.0f;
     spec.close_id = 104;
     spec.fields.push_back({100, l10n::Get(l10n::StringId::ArchiveDestination), destination, {}, 100, 32767});
     spec.fields.push_back({101, l10n::Get(l10n::StringId::ArchiveOptionalPassword), options.password, {}, 192, 4096, true});
@@ -42,17 +42,24 @@ bool ShowArchiveExtractDialog(HWND owner, bool dark, COLORREF accent,
         return pick_folder && pick_folder(dialog, value);
     };
     if (all) {
-        spec.checkbox_text = l10n::Get(l10n::StringId::ArchiveCreateFolderPrefix) + SuggestedArchiveFolder(archive_path);
-        spec.checked = options.create_folder;
+        spec.fields.push_back({106, l10n::Get(l10n::StringId::ArchiveCreateFolderPrefix),
+            options.folder_name.empty() ? SuggestedArchiveFolder(archive_path) : options.folder_name, {}, 240});
+        spec.last_field_checked = options.create_folder;
     }
+    spec.checkbox_text = l10n::Get(l10n::StringId::ArchiveOpenAfterExtract);
+    spec.checked = options.open_after_extract;
     spec.validate = [](const std::vector<std::wstring>& values) {
+        if (values.size() == 3 && !path::IsValidFileName(values[2]))
+            return ui::InputDialogValidation{false, l10n::Get(l10n::StringId::InvalidName)};
         return ui::InputDialogValidation{!values.front().empty(), {}};
     };
     auto input = ui::ShowInputDialog(owner, spec, dark, ui::ChildEditColor(accent));
     if (!input.accepted) return false;
     options.destination = std::move(input.values[0]);
     options.password = std::move(input.values[1]);
-    options.create_folder = all && input.checked;
+    options.create_folder = input.values.size() == 3;
+    options.folder_name = options.create_folder ? std::move(input.values[2]) : std::wstring{};
+    options.open_after_extract = input.checked;
     return true;
 }
 

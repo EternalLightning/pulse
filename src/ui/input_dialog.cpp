@@ -17,7 +17,7 @@
 
 namespace pulse::ui {
 namespace {
-constexpr int kBrowse = 102, kCheckbox = 103;
+constexpr int kBrowse = 102, kCheckbox = 103, kFieldCheckbox = 105;
 
 class InputWindow {
 public:
@@ -81,10 +81,21 @@ private:
         return D2D1::RectF(right - width, spec_.fields.front().top * scale_, right,
             (spec_.fields.front().top + dialog_style::kControlHeight) * scale_);
     }
+    D2D1_RECT_F FieldCheckboxRect() const {
+        if (!spec_.last_field_checked.has_value()) return {};
+        const auto& field = spec_.fields.back();
+        const float left = dialog_style::kMargin * scale_;
+        // Replace the measured button's horizontal padding with the checkbox and label gap.
+        const float width = painter_.MeasureButtonWidth(field.label) + (18 + 8 - 16) * scale_;
+        return D2D1::RectF(left, field.top * scale_, std::ceil(left + width),
+            (field.top + dialog_style::kControlHeight) * scale_);
+    }
     D2D1_RECT_F FieldRect(size_t index) const {
         float right = Width() - dialog_style::kMargin * scale_;
         if (!index && spec_.browse) right = BrowseRect().left - dialog_style::kGap * scale_;
-        return D2D1::RectF(dialog_style::kMargin * scale_, spec_.fields[index].top * scale_,
+        const float left = index + 1 == edits_.size() && spec_.last_field_checked.has_value()
+            ? FieldCheckboxRect().right + dialog_style::kGap * scale_ : dialog_style::kMargin * scale_;
+        return D2D1::RectF(left, spec_.fields[index].top * scale_,
             right, (spec_.fields[index].top + dialog_style::kControlHeight) * scale_);
     }
     D2D1_RECT_F CheckboxRect() const {
@@ -93,7 +104,9 @@ private:
     }
     D2D1_RECT_F ErrorRect() const {
         const float top = (spec_.fields.back().top + 36) * scale_;
-        return D2D1::RectF(20 * scale_, top, Width() - 20 * scale_, FooterTop() - 4 * scale_);
+        const float bottom = spec_.checkbox_text.empty() ? FooterTop() - 4 * scale_ : CheckboxRect().top;
+        const float left = spec_.last_field_checked.has_value() ? FieldRect(edits_.size() - 1).left : 20 * scale_;
+        return D2D1::RectF(left, top, Width() - 20 * scale_, bottom);
     }
     void Invalidate(D2D1_RECT_F rect) const {
         if (!hwnd_) return;
@@ -104,6 +117,7 @@ private:
     std::vector<std::wstring> Values() const {
         std::vector<std::wstring> values;
         for (size_t i = 0; i < edits_.size(); ++i) {
+            if (i + 1 == edits_.size() && !spec_.last_field_checked.value_or(true)) break;
             if (!edits_[i]) { values.push_back(spec_.fields[i].text); continue; }
             const int count = GetWindowTextLengthW(edits_[i]);
             std::wstring text(static_cast<size_t>(count) + 1, L'\0');
@@ -126,6 +140,10 @@ private:
         if (font_) DeleteObject(font_);
         font_ = next;
     }
+    D2D1_COLOR_F EditForeground(HWND edit) const {
+        if (IsWindowEnabled(edit)) return ChildEditColor(ChildEditTextColor(dark_));
+        return (IsHighContrast() ? MakeHighContrastTheme() : MakeTheme(dark_, accent_)).text_disabled;
+    }
     void Layout() {
         if (!compositor_.Dc() || done_) return;
         LayoutDialogActions(painter_, scale_, Width(), Height() - 16 * scale_, spec_.confirm_text,
@@ -137,14 +155,17 @@ private:
                 static_cast<int>(std::lround((bounds.top + bounds.bottom - height) * 0.5f)),
                 static_cast<int>(std::lround(bounds.right - bounds.left - 16 * scale_)), height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            PresentChildEdit(compositor_, compositor_.TextFormat(), ChildEditColor(ChildEditTextColor(dark_)),
+            PresentChildEdit(compositor_, compositor_.TextFormat(), EditForeground(edits_[i]),
                 ChildEditColor(ChildEditBackColor(dark_)), edits_[i]);
         }
     }
     void MoveFocus(bool backwards) {
         std::vector<DialogFocusTarget> targets;
-        for (size_t i = 0; i < edits_.size(); ++i) targets.push_back({spec_.fields[i].id, edits_[i]});
-        if (spec_.browse) targets.push_back({kBrowse});
+        for (size_t i = 0; i < edits_.size(); ++i) {
+            if (i + 1 == edits_.size() && spec_.last_field_checked.has_value()) targets.push_back({kFieldCheckbox});
+            if (IsWindowEnabled(edits_[i])) targets.push_back({spec_.fields[i].id, edits_[i]});
+            if (!i && spec_.browse) targets.push_back({kBrowse});
+        }
         if (!spec_.checkbox_text.empty()) targets.push_back({kCheckbox});
         targets.push_back({IDCANCEL});
         if (validation_.enabled) targets.push_back({IDOK});
@@ -170,6 +191,13 @@ private:
         else if (id == kCheckbox && !spec_.checkbox_text.empty()) {
             checked_ = !checked_;
             Invalidate(CheckboxRect());
+        } else if (id == kFieldCheckbox && spec_.last_field_checked.has_value()) {
+            auto& checked = *spec_.last_field_checked;
+            checked = !checked;
+            EnableWindow(edits_.back(), checked);
+            InvalidateRect(edits_.back(), nullptr, TRUE);
+            SyncValidation();
+            InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (id == kBrowse && spec_.browse && !edits_.empty()) {
             auto values = Values();
             if (spec_.browse(hwnd_, values.front())) SetWindowTextW(edits_.front(), values.front().c_str());
@@ -181,6 +209,7 @@ private:
         if (ContainsRect(primary_, x, y)) return IDOK;
         if (ContainsRect(cancel_, x, y)) return IDCANCEL;
         if (!spec_.checkbox_text.empty() && ContainsRect(CheckboxRect(), x, y)) return kCheckbox;
+        if (spec_.last_field_checked.has_value() && ContainsRect(FieldCheckboxRect(), x, y)) return kFieldCheckbox;
         if (spec_.browse && ContainsRect(BrowseRect(), x, y)) return kBrowse;
         return 0;
     }
@@ -207,10 +236,17 @@ private:
         DrawDialogFooter(compositor_, painter_, theme, FooterTop());
         for (size_t i = 0; i < edits_.size(); ++i) {
             const auto bounds = FieldRect(i);
-            painter_.DrawText(spec_.fields[i].label,
-                D2D1::RectF(bounds.left, bounds.top - 36 * scale_, Width() - 20 * scale_, bounds.top - 8 * scale_),
-                compositor_.TextFormat(), theme.text);
+            if (i + 1 == edits_.size() && spec_.last_field_checked.has_value()) {
+                auto state = State(kFieldCheckbox);
+                state.checked = *spec_.last_field_checked;
+                painter_.DrawCheckBox(FieldCheckboxRect(), spec_.fields[i].label, state);
+            } else {
+                painter_.DrawText(spec_.fields[i].label,
+                    D2D1::RectF(bounds.left, bounds.top - 36 * scale_, Width() - 20 * scale_, bounds.top - 8 * scale_),
+                    compositor_.TextFormat(), theme.text);
+            }
             fluent::ControlState field{};
+            field.enabled = IsWindowEnabled(edits_[i]) != FALSE;
             field.focused = GetFocus() == edits_[i];
             painter_.DrawTextFieldFrame(bounds, field, true);
         }
@@ -243,7 +279,7 @@ private:
             }
             if (message == WM_CHAR && (wparam == VK_RETURN || wparam == VK_ESCAPE || wparam == VK_TAB)) return 0;
         }
-        const auto foreground = ChildEditColor(ChildEditTextColor(self.dark_));
+        const auto foreground = self.EditForeground(edit);
         const auto background = ChildEditColor(ChildEditBackColor(self.dark_));
         LRESULT result = 0;
         if (HandleChildEditMessage(self.compositor_, self.compositor_.TextFormat(), foreground, background,
@@ -283,6 +319,7 @@ private:
                 if (!field.cue.empty()) SendMessageW(edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(field.cue.c_str()));
                 SetWindowSubclass(edit, EditProc, 1, reinterpret_cast<DWORD_PTR>(this));
             }
+            if (!spec_.last_field_checked.value_or(true)) EnableWindow(edits_.back(), FALSE);
             Layout(); SyncValidation();
             return 0;
         case WM_NCCALCSIZE: return 0;
@@ -314,6 +351,7 @@ private:
             }
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
+        case WM_CTLCOLORSTATIC:
         case WM_CTLCOLOREDIT:
             SetBkColor(reinterpret_cast<HDC>(wparam), ChildEditBackColor(dark_));
             SetTextColor(reinterpret_cast<HDC>(wparam), ChildEditTextColor(dark_));
@@ -369,6 +407,7 @@ private:
                 auto& info = *reinterpret_cast<InputDialogInspection*>(lparam);
                 info = {};
                 info.scale = scale_; info.close = CloseRect(); info.primary = primary_; info.cancel = cancel_;
+                info.field_checkbox = FieldCheckboxRect();
                 info.checkbox = CheckboxRect(); info.browse = BrowseRect(); info.enabled = validation_.enabled;
                 info.checked = checked_; info.high_contrast = IsHighContrast(); info.focus = focus_;
                 info.checkbox_text = spec_.checkbox_text; info.error = validation_.error; info.compositor = &compositor_;

@@ -514,6 +514,13 @@ bool WatcherCase(const std::wstring& folder, NativeCase test, CancelInput cancel
             std::wstring reason;
             return pulse::app::InspectNativeFileDialog(native, inspected, reason);
         }, 3000);
+        if (success && test == NativeCase::CustomConfirm) {
+            pulse::app::NativeFileDialog inspected;
+            std::wstring reason;
+            success = !pulse::app::InspectNativeFileDialog(native, inspected, reason, true);
+            std::printf("[%s] PickerHost-only scope skips a regular dialog with a verified bridge mode\n",
+                success ? "PASS" : "FAIL");
+        }
         if (SUCCEEDED(com)) CoUninitialize();
         if (success && external_watcher) {
             command = L"\"" + std::wstring(executable) + L"\" --watch-native " + std::to_wstring(child.dwProcessId);

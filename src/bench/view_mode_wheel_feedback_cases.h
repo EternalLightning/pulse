@@ -5,6 +5,7 @@
 #pragma once
 #include "../app/app_internal.h"
 #include "../app/app_surface_scroll.h"
+#include "../common/frame_profile.h"
 #include "../ui/animation_clock.h"
 #include "animation_snapshot.h"
 
@@ -274,6 +275,46 @@ inline int pulse::ui::ItemReflowUiTest::RunWheelFeedback(const std::filesystem::
     Reset(s.renderer);
     SetViewMode(s, ViewMode::Details);
     tab.ClearSelection();
+    CancelScrollAnimation(s);
+    tab.scroll_x = 0.0f;
+    tab.scroll_y = s.scrollTargetY = MaxScrollForActivePane(s) * 0.5f;
+    wheel(WM_MOUSEWHEEL, MK_CONTROL, WHEEL_DELTA / 4);
+    check(s.viewWheelTab == &tab && s.viewWheelAccum != 0,
+        "a fractional view change stays pending until ordinary scrolling resumes");
+    profile::FrameProfileSample input{};
+    {
+        profile::ObserveFrameProfile observe(input);
+        wheel(WM_MOUSEWHEEL, 0, -WHEEL_DELTA / 4);
+    }
+    check(input.vm_builds == 0 && !s.viewWheelTab && s.viewWheelAccum == 0 &&
+        tab.view_mode == ViewMode::Details,
+        "details wheel clears the pending view change without building the window model");
+    UINT lines = 3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    if (lines != 0) {
+        const float start = tab.scroll_y;
+        check(s.scrollAnimating && s.scrollTargetY > start,
+            "a quarter detent starts smooth details scrolling");
+        s.scrollLastUpdateTime -= std::chrono::milliseconds(16);
+        wheel(WM_MOUSEWHEEL, 0, -2 * WHEEL_DELTA);
+        check(tab.scroll_y > start && s.scrollTargetY > tab.scroll_y && s.scrollVelocityY > 0,
+            "a multi-detent burst continues from the elapsed position");
+        wheel(WM_MOUSEWHEEL, 0, WHEEL_DELTA);
+        const float target = s.scrollTargetY;
+        check(s.scrollAnimating && target < tab.scroll_y && s.scrollVelocityY < 0,
+            "reversing inside the burst discards forward momentum");
+        s.scrollLastUpdateTime -= std::chrono::seconds(2);
+        UpdateSmoothScroll(s);
+        check(!s.scrollAnimating && !s.scrollVelocityY && std::abs(tab.scroll_y - target) < 0.01f,
+            "reversed scrolling settles on its target and releases the frame loop");
+        s.renderer.motion_enabled_ = false;
+        wheel(WM_MOUSEWHEEL, 0, -WHEEL_DELTA);
+        check(tab.scroll_y > target && s.scrollTargetY == tab.scroll_y && !s.scrollAnimating,
+            "disabled motion moves the details list immediately without scheduling a frame");
+        s.renderer.motion_enabled_ = true;
+    } else {
+        check(!s.scrollAnimating, "zero system wheel lines keep the details list at rest");
+    }
     tab.scroll_x = tab.scroll_y = 0.0f;
     tab.group_mode = GroupMode::DateModified;
     const auto header_visible = [&] {

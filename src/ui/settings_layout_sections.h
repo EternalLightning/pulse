@@ -457,6 +457,10 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
         l.folder_sort_card=row(narrow ? 98.0f : 64.0f); segments(l.folder_sort_card,l.folder_sort_row,3,282);
         l.auto_folder_size_row=toggle_row(I::AutoFolderSizeDesc);
         section(I::SettingsSecListLook);
+        const float image_caption = SettingsCaptionHeight(l10n::Get(I::ImageFolderViewDesc),
+            right - left - (narrow ? 70.0f : 397.0f) * scale, scale, painter);
+        l.image_view_card = row(std::max(narrow ? 98.0f : 64.0f, image_caption / scale + (narrow ? 91.0f : 45.0f)));
+        segments(l.image_view_card, l.image_view_row, 3, 315);
         l.density_card=row(narrow ? 98.0f : 64.0f); segments(l.density_card,l.density_row,3,282);
         const I list_descriptions[] = {I::ListSmartDateDesc, I::ListZebraRowsDesc, I::ListSizeBarDesc};
         for(size_t i=0;i<std::size(l.list_style_row);++i) l.list_style_row[i]=toggle_row(list_descriptions[i]);

@@ -30,6 +30,7 @@ struct FileOperationFailureProbe {
         std::vector<BYTE> bytes;
     };
     static HWND Window(const FileOperationWindow& window) { return window.hwnd_; }
+    static bool Disclosing(const FileOperationWindow& window) { return window.disclosure_.Pending(); }
     static bool Detailed(const FileOperationWindow& window) { return window.detailed_; }
     static const ops::OpStatus& Status(const FileOperationWindow& window) { return window.status_; }
     static float Scroll(const FileOperationWindow& window) { return window.failure_scroll_; }
@@ -487,6 +488,65 @@ static int RunMotionTests(HWND owner) {
     window.Update(status);
     SendMessageW(hwnd, WM_PAINT, 0, 0);
     check(!GetUpdateRect(hwnd, nullptr, FALSE), "known progress stops the continuous animation loop");
+
+    auto deletion = status;
+    deletion.task_id = 2;
+    deletion.type = ops::OpType::RecycleDelete;
+    deletion.total_items = 1;
+    deletion.current_item = L"fixture";
+    deletion.percent = -1;
+    window.Update(deletion);
+    auto view = FileOperationFailureProbe::Inspect(window);
+    check(view.indeterminate && view.percent.empty(), "unmeasured single-folder deletion avoids a frozen zero");
+    check(FileOperationFailureProbe::Capture(window, output / L"delete-unknown.png"),
+        "capture single-folder deletion");
+    deletion.phase = ops::OpPhase::Scanning;
+    deletion.current_item = L"7 / 20  fixture";
+    deletion.percent = 30;
+    window.Update(deletion);
+    check(FileOperationFailureProbe::Capture(window, output / L"delete-scan.png") &&
+        FileOperationFailureProbe::Inspect(window).percent == L"30%", "capture measured scan progress");
+    deletion.phase = ops::OpPhase::Running;
+    deletion.current_item = L"fixture";
+    deletion.percent = 35;
+    window.Update(deletion);
+    view = FileOperationFailureProbe::Inspect(window);
+    check(!view.indeterminate && view.percent == L"35%", "measured deletion switches to a real percentage");
+    const auto height = [&] {
+        RECT bounds{};
+        GetWindowRect(hwnd, &bounds);
+        return bounds.bottom - bounds.top;
+    };
+    const auto toggle = [&] {
+        FileOperationFailureProbe::Click(window, FileOperationFailureProbe::Inspect(window).details);
+    };
+    const auto closed = height();
+    const bool motion = FileOperationFailureProbe::AnimationsEnabled(window);
+    if (motion) {
+        toggle();
+        const auto deadline = GetTickCount64() + 500;
+        while (height() == closed && GetTickCount64() < deadline) PumpScrollMessages(hwnd, 5);
+        check(height() > closed && FileOperationFailureProbe::Disclosing(window),
+            "disclosure presents intermediate height before full expansion");
+        toggle();
+        PumpScrollMessages(hwnd, 280);
+        check(height() == closed && !FileOperationFailureProbe::Disclosing(window),
+            "reversal settles at original height and stops");
+        toggle();
+        PumpScrollMessages(hwnd, 280);
+        const auto opened = height();
+        toggle();
+        PumpScrollMessages(hwnd, 45);
+        check(height() < opened && height() > closed, "closing retains a visible intermediate panel");
+        PumpScrollMessages(hwnd, 250);
+        check(height() == closed && !FileOperationFailureProbe::Disclosing(window), "collapse settles");
+    }
+    FileOperationFailureProbe::SetAnimationPolicy(window, false);
+    toggle();
+    check(height() > closed && !FileOperationFailureProbe::Disclosing(window), "reduced motion opens immediately");
+    toggle();
+    FileOperationFailureProbe::SetAnimationPolicy(window, motion);
+    window.Update(status);
     for (const int dpi : {96, 168}) {
         const float scale = dpi / 96.0f;
         RECT rect{0, 0, static_cast<LONG>(460 * scale), static_cast<LONG>(424 * scale)};

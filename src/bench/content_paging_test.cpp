@@ -26,6 +26,45 @@ bool WaitRow(const std::shared_ptr<index::ContentResultStore>& store,size_t i,in
 std::wstring Name(int i) { wchar_t name[40]{}; swprintf_s(name,L"f%05d.%s",i,i%2 ? L"txt":L"md"); return name; }
 }
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--store-idle") {
+        using Store = index::ContentResultStore;
+        const auto directory = std::filesystem::absolute(std::filesystem::path(L"bench_data") /
+            (L"store-idle-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
+        std::filesystem::create_directories(directory);
+        SetEnvironmentVariableW(L"TEMP", directory.c_str());
+        SetEnvironmentVariableW(L"TMP", directory.c_str());
+        auto store = std::make_shared<Store>(nullptr, 0);
+        std::vector<index::ContentHit> hits;
+        for (int i = 0; i < 5 * static_cast<int>(Store::kPageSize); ++i)
+            hits.push_back({L"C:\\fixture\\" + Name(i), Name(i), L"sample", static_cast<uint64_t>(i)});
+        Check(store->Append(hits), "populate isolated result spool");
+        Store::Row row;
+        bool ready = true;
+        for (size_t i = 0; i < hits.size(); i += Store::kPageSize) ready &= WaitRow(store, i, row);
+        Check(ready && store->CachedRows() == hits.size(), "five visited pages are resident before timeout");
+        const auto revision = store->Revision();
+        Sleep(2000);
+        fs::DirEntry entry;
+        std::wstring snippet;
+        Check(store->Get(3, row) && store->GetForDisplay(2 * Store::kPageSize, entry, snippet),
+              "reading existing pages updates recency without a reload");
+        const auto start = GetTickCount64();
+        while (store->CachedRows() > 2 * Store::kPageSize && GetTickCount64() - start < 35000) Sleep(50);
+        const auto idle = GetTickCount64() - start;
+        std::printf("[METRIC] idle_ms=%llu resident_rows=%zu\n", idle, store->CachedRows());
+        Check(idle >= 29900 && store->CachedRows() == 2 * Store::kPageSize && store->Ready(3) &&
+              store->Ready(2 * Store::kPageSize) && !store->Ready(4 * Store::kPageSize),
+              "after 30 idle seconds only the two most recently viewed pages remain");
+        Check(store->Revision() == revision && store->Count() == hits.size() &&
+              WaitRow(store, hits.size() - 1, row) && row.entry.name == hits.back().name,
+              "idle trimming leaves results unchanged and evicted pages can be read again");
+        store.reset();
+        const auto deadline = GetTickCount64() + 5000;
+        while (!std::filesystem::is_empty(directory) && GetTickCount64() < deadline) Sleep(5);
+        std::error_code error;
+        Check(std::filesystem::remove(directory, error) && !error, "shutdown cancels the next idle deadline and releases the spool");
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--store-shutdown") {
         const auto directory = std::filesystem::absolute(std::filesystem::path(L"bench_data") /
             (L"store-shutdown-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));

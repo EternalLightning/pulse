@@ -168,6 +168,7 @@ struct DropTargetCallbacks {
 class WindowDropTarget final : public IDropTarget {
 public:
     WindowDropTarget(HWND hwnd, DropTargetCallbacks cb);
+    bool HasActiveDrag() const { return drag_allowed_ != DROPEFFECT_NONE; }
     DWORD RefreshDragFeedback();
 
     IFACEMETHODIMP QueryInterface(REFIID riid, void** out) override;

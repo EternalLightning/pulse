@@ -36,8 +36,8 @@ int main(int argc, char** argv) {
     loaded.persist = false;
     check(loaded.FromJson(prefs.ToJson()) && loaded.launch_on_startup && loaded.close_last_tab_window,
         "sign-in startup and last-tab options round trip without real preferences");
-    check(loaded.FromJson(L"{}") && !loaded.launch_on_startup && !loaded.close_last_tab_window,
-        "legacy preferences leave sign-in startup and last-tab closing off");
+    check(loaded.FromJson(L"{}") && !loaded.launch_on_startup && loaded.close_last_tab_window,
+        "missing settings keep sign-in startup off and close the window with its last tab");
     bool close_last = false;
     int close_requests = 0, layout_changes = 0;
     TabController::Callbacks callbacks;

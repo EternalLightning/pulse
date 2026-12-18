@@ -67,6 +67,7 @@ struct WorkResult {
     bool projection_only = false;
     bool final = true;
     uint64_t cache_unix = 0;
+    bool image_folder = false;
     bool flat = false;
 };
 

@@ -5,6 +5,7 @@
 
 #pragma once
 #include "delete_service.h"
+#include "../common/progress_percent.h"
 #include "../common/path_utils.h"
 #include <algorithm>
 #include <unordered_map>
@@ -30,6 +31,16 @@ public:
             pending_.erase(found);
         }
         return completed_;
+    }
+
+    float Percent(const std::wstring& root, float work) const {
+        if (!total_) return -1.0f;
+        const float partial = NormalizeProgressPercent(work);
+        const bool known = partial > 0 && pending_.contains(Key(root));
+        if (!known && !completed_) return -1.0f;
+        if (completed_ == total_) return 100.0f;
+        const double percent = (100.0 * completed_ + (known ? partial : 0.0f)) / total_;
+        return (std::min)(99.0f, static_cast<float>(percent));
     }
 
     uint64_t Completed() const { return completed_; }

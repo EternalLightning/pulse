@@ -106,9 +106,10 @@ public:
         HRESULT hr = Check();
         if (FAILED(hr)) return hr;
         const auto source_name = Name(source);
-        if (source) original_names_[source] = source_name;
-        if (batch_done_ && !SameName(source_name, item_.source)) return Error(E_UNEXPECTED);
-        if (item_.expected_identity.Valid() && SameName(source_name, item_.source)) {
+        if (source && !batch_done_) original_names_[source] = source_name;
+        const bool matches = SameName(source_name, item_.source);
+        if (batch_done_ && !matches) return Error(E_UNEXPECTED);
+        if (item_.expected_identity.Valid() && matches) {
             FileIdentity current;
             if (!ReadPathFileIdentity(item_.source, current) || current != item_.expected_identity)
                 return Error(HRESULT_FROM_WIN32(ERROR_FILE_INVALID), item_.source);
@@ -121,7 +122,7 @@ public:
                 ((flags & TSF_OVERWRITE_EXIST) || GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES))
                 return Error(HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS), target);
         }
-        if (item_.expected_destination_identity.Valid() && folder && SameName(source_name, item_.source)) {
+        if (item_.expected_destination_identity.Valid() && folder && matches) {
             FileIdentity current;
             if (!ReadPathFileIdentity(item_.destination, current) || current != item_.expected_destination_identity)
                 return Error(HRESULT_FROM_WIN32(ERROR_FILE_INVALID), item_.destination);
@@ -134,7 +135,9 @@ public:
         if (created) { PWSTR value = nullptr; const auto named = created->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &value); std::wprintf(L"CREATED pointer=%p parsingHr=%lx parsing=%ls\n", created, named, value ? value : L""); CoTaskMemFree(value); }
 #endif
         const auto original = original_names_.find(source);
-        const auto source_name = original == original_names_.end() ? Name(source) : original->second;
+        // Each batch sink belongs to a single source checked by Pre.
+        const auto source_name = batch_done_ ? std::wstring{} :
+            original == original_names_.end() ? Name(source) : original->second;
         const auto created_name = Name(created);
         const bool primary = batch_done_ || item_.source.empty() || request_.kind == ShellOperationKind::Rename ||
             request_.kind == ShellOperationKind::Recycle ||
@@ -219,7 +222,10 @@ public:
     HRESULT STDMETHODCALLTYPE PreNewItem(DWORD flags, IShellItem* folder, LPCWSTR name) override { return Pre(flags, nullptr, folder, name); }
     HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT hr, IShellItem* created) override { return Post(nullptr, hr, created); }
     HRESULT STDMETHODCALLTYPE UpdateProgress(UINT total, UINT done) override {
-        if (!batch_done_ && callbacks_.progress) callbacks_.progress(WorkProgressPercent(done, total),
+        // Only the final successful root notification may advance deletion counts.
+        if (request_.kind == ShellOperationKind::DeletePermanent && callbacks_.progress)
+            callbacks_.progress(WorkProgressPercent(done, total), item_.source, 0, 0);
+        else if (!batch_done_ && callbacks_.progress) callbacks_.progress(WorkProgressPercent(done, total),
             item_.source.empty() ? item_.destination : item_.source, index_, request_.items.size());
         return Check();
     }
@@ -314,6 +320,7 @@ ShellOperationResult CopyBatch(const ShellOperationRequest& request, const FileO
     };
     size_t completed = 0;
     std::vector<std::unique_ptr<ProgressSink>> sinks;
+    sinks.reserve(request.items.size());
     for (size_t i = 0; i < request.items.size(); ++i)
         sinks.push_back(std::make_unique<ProgressSink>(request, request.items[i], callbacks, i, &completed));
     ProgressDialog dialog(*sinks.front(), callbacks);
@@ -453,6 +460,7 @@ ipc::ShellOperationResult ExecuteFileOperation(const ipc::ShellOperationRequest&
         }
         const bool creating = request.kind == ShellOperationKind::CreateFolder || request.kind == ShellOperationKind::CreateFile;
         const bool deleting = request.kind == ShellOperationKind::DeletePermanent || request.kind == ShellOperationKind::Recycle;
+        if (SUCCEEDED(hr) && deleting && callbacks.progress) callbacks.progress(-1.0f, item.source, 0, 0);
         ComPtr<IShellItem> source, destination;
         if (SUCCEEDED(hr) && !creating) {
             IShellItem* parsed = nullptr; hr = MakeItem(item.source, &parsed); source.reset(parsed);
@@ -464,7 +472,7 @@ ipc::ShellOperationResult ExecuteFileOperation(const ipc::ShellOperationRequest&
         }
         if (SUCCEEDED(hr) && recycling) {
             IShellItem* recycled = nullptr;
-            hr = RecycleShellItem(source.get(), callbacks, &recycled,
+            hr = RecycleShellItem(source.get(), item.source, callbacks, &recycled,
                 [&] { return sink.PreDeleteItem(0, source.get()); });
             ComPtr<IShellItem> created(recycled);
             sink.PostDeleteItem(0, source.get(), hr, created.get());

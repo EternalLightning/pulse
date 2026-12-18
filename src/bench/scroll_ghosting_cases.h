@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "snapshot_output.h"
+#include "../ui/lumatext_renderer.h"
 
 inline std::vector<uint32_t> ReadScrollPixels(pulse::ui::Compositor& compositor, RECT bounds) {
     using Microsoft::WRL::ComPtr;
@@ -57,18 +58,40 @@ inline int pulse::ui::ItemReflowUiTest::RunScrollGhosting() {
             pane.entries.push_back(std::move(entry));
         }
     };
-    for (float scale : {1.0f, 1.25f, 1.5f, 2.0f}) for (bool dark : {false, true}) {
+    for (float scale : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) for (bool dark : {false, true}) {
         compositor.Resize(static_cast<UINT>(1100 * scale), static_cast<UINT>(820 * scale));
         compositor.RecreateTextFormats(scale);
         history.SetScale(scale); reference.SetScale(scale);
         Reset(history); Reset(reference);
         const auto theme = MakeTheme(dark, HexColor(0x0078D4));
         const auto bounds = D2D1::RectF(0, 0, 1100 * scale, 820 * scale);
+        if (scale == 1.75f && compositor.LumaTextEnabled()) {
+            const std::wstring name = L"设计资料 - Design notes and meeting minutes for the next iteration 512.txt";
+            const auto dot = static_cast<uint32_t>(name.rfind(L'.'));
+            const auto split_frame = [&](int y, uint32_t split, D2D1_COLOR_F tint) {
+                auto* dc = compositor.Dc();
+                dc->BeginDraw();
+                dc->Clear(theme.bg);
+                const auto rect = D2D1::RectF(8.5f, float(y), 1600, float(y + 60));
+                const bool drawn = compositor.DrawLumaTextSplit(name, compositor.FileNameFormat(),
+                    rect, theme.text, split, tint, theme.bg);
+                check(SUCCEEDED(dc->EndDraw()) && drawn, "long two-colour name renders with LumaText");
+                return ReadScrollPixels(compositor, {0, y, 1600, y + 60});
+            };
+            const auto first = split_frame(0, dot, theme.accent);
+            const auto* stats = compositor.GetLumaTextStats();
+            const auto hits = stats ? stats->surface_cache_hits : 0;
+            const auto scrolled = split_frame(83, dot, theme.accent);
+            check(!first.empty() && scrolled == first && stats && stats->surface_cache_hits == hits + 1,
+                "175% vertical scrolling reuses one recording for the full name and extension");
+            check(split_frame(0, dot, theme.text) != first && split_frame(0, dot - 3, theme.accent) != first &&
+                split_frame(0, dot, theme.accent) == first, "extension tint and split position select independent recordings");
+        }
         WindowViewModel vm;
         vm.dark = dark; vm.pane.is_file_system = true;
         vm.pane.path = L"C:\\scroll-ghosting-old"; vm.pane.navigation_owner = 1;
         vm.pane.navigation_revision = 1; vm.pane.view_mode = ViewMode::Details;
-        fill(vm.pane, L"OLD");
+        fill(vm.pane, scale == 1.75f ? L"设计资料 - A long file name that crosses the column boundary" : L"OLD");
         const auto list = history.PaneListRect(vm.pane, history.ContentRect(bounds.right, bounds.bottom));
         const RECT crop{static_cast<LONG>(std::ceil(list.left)) + 3,
             static_cast<LONG>(std::ceil(list.top)) + 3, static_cast<LONG>(list.right) - 18,

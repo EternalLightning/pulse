@@ -195,7 +195,9 @@ bool SameIdentity(const WIN32_FILE_ATTRIBUTE_DATA& a, const WIN32_FILE_ATTRIBUTE
         CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) == 0;
 }
 
-int ExtractionConflictUiTest() {
+enum class ExtractionCase { Conflict, All, Selected, Stay, Failure };
+
+int ExtractionUiTest(ExtractionCase scenario) {
     using namespace pulse;
     const auto fixture = stdfs::absolute(stdfs::path(L"bench_data") /
         (L"archive-conflict-ui-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
@@ -209,6 +211,7 @@ int ExtractionConflictUiTest() {
         .outcome != ops::ArchiveOutcome::Success) return 1;
     auto state = std::make_unique<AppState>();
     state->isolatedTest = true;
+    state->appPrefs.persist = state->places.persist = state->searchHistory.persist = state->ctxMenuPrefs.persist = false;
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpfnWndProc = WindowProc;
@@ -218,19 +221,32 @@ int ExtractionConflictUiTest() {
         -30000, -30000, 900, 600, nullptr, nullptr, wc.hInstance, state.get());
     if (!state->hwnd || !state->worker.Start([](app::WorkResult) {})) return 1;
     ShowWindow(state->hwnd, SW_SHOWNOACTIVATE);
-    struct ConflictWatch { HWND owner; HWND prompt = nullptr; bool failure = false; } watch{state->hwnd};
+    const auto destination = fixture / (scenario == ExtractionCase::Failure ? L"duplicate.exe" : L"output");
+    struct ExtractionWatch {
+        HWND owner;
+        ExtractionCase scenario;
+        std::wstring destination;
+        HWND prompt = nullptr;
+        bool failure = false;
+    } watch{state->hwnd, scenario, destination.wstring()};
     std::atomic_bool done{false};
     const auto ui_thread = GetCurrentThreadId();
     std::thread watchdog([&] {
         const auto deadline = GetTickCount64() + 15000;
         while (!done.load()) {
             EnumThreadWindows(ui_thread, [](HWND window, LPARAM opaque) -> BOOL {
-                auto& watch = *reinterpret_cast<ConflictWatch*>(opaque);
+                auto& watch = *reinterpret_cast<ExtractionWatch*>(opaque);
                 if (!IsWindowVisible(window)) return TRUE;
                 wchar_t class_name[128]{}, title[128]{};
                 GetClassNameW(window, class_name, ARRAYSIZE(class_name));
                 const auto owner = GetWindow(window, GW_OWNER);
-                if (std::wstring_view(class_name) == L"PulseFileConflictWindow" &&
+                if (std::wstring_view(class_name) == L"PulseArchiveDialog" && owner == watch.owner && !watch.prompt) {
+                    watch.prompt = window;
+                    SetWindowTextW(GetDlgItem(window, 100), watch.destination.c_str());
+                    if (const auto folder = GetDlgItem(window, 106)) SetWindowTextW(folder, L"自定义 v1.2");
+                    if (watch.scenario != ExtractionCase::Stay) SendMessageW(window, WM_COMMAND, 103, 0);
+                    PostMessageW(window, WM_COMMAND, IDOK, 0);
+                } else if (std::wstring_view(class_name) == L"PulseFileConflictWindow" &&
                     GetWindow(owner, GW_OWNER) == watch.owner && !watch.prompt) {
                     watch.prompt = window;
                     PostMessageW(window, WM_KEYDOWN, VK_RETURN, 0);
@@ -244,17 +260,43 @@ int ExtractionConflictUiTest() {
                 return TRUE;
             }, reinterpret_cast<LPARAM>(&watch));
             if (GetTickCount64() >= deadline) {
-                std::cerr << "[FAIL] archive conflict UI did not finish\n";
+                std::cerr << "[FAIL] archive extraction UI did not finish\n";
                 TerminateProcess(GetCurrentProcess(), 2);
             }
             Sleep(10);
         }
     });
-    ExtractArchiveFile(*state, archive.wstring(), ArchiveExtractMode::Here);
+    if (scenario == ExtractionCase::Conflict) {
+        ExtractArchiveFile(*state, archive.wstring(), ArchiveExtractMode::Here);
+    } else {
+        state->window_tabs.NewTab(ArchiveViewPath(archive.wstring()));
+        state->pane = state->window_tabs.Active()->FocusedPane();
+        auto& tab = *ActiveTab(*state);
+        tab.archive_file = archive.wstring();
+        auto entries = std::make_shared<std::vector<fs::DirEntry>>(1);
+        entries->front().name = L"duplicate.exe";
+        tab.SetSnapshot(entries);
+        tab.loading = false;
+        tab.SelectOnly(0);
+        ExtractArchiveSelection(*state, scenario != ExtractionCase::Selected);
+    }
     done.store(true);
     watchdog.join();
     state->worker.Stop();
     DestroyWindow(state->hwnd);
+    if (scenario != ExtractionCase::Conflict) {
+        const auto output = scenario == ExtractionCase::Selected ? destination : destination / L"自定义 v1.2";
+        const bool open = scenario == ExtractionCase::All || scenario == ExtractionCase::Selected;
+        const bool failed = scenario == ExtractionCase::Failure;
+        const bool success = watch.prompt && watch.failure == failed &&
+            (failed || stdfs::is_regular_file(output / L"duplicate.exe")) &&
+            state->window_tabs.items.size() == (open ? 2u : 1u) &&
+            ActiveTab(*state)->current_path == (open ? fs::NormalizePath(output.wstring()) : ArchiveViewPath(archive.wstring()));
+        std::cout << (success ? "[PASS] " : "[FAIL] ") << "extraction output and active tab: "
+            << (failed ? "failure" : !open ? "unchecked" : scenario == ExtractionCase::All ? "custom folder" : "selection") << '\n';
+        if (success) stdfs::remove_all(fixture);
+        return success ? 0 : 1;
+    }
     std::ifstream input(fixture / L"duplicate.exe", std::ios::binary);
     const std::string content(std::istreambuf_iterator<char>(input), {});
     input.close();
@@ -432,7 +474,14 @@ int wmain(int argc, wchar_t** argv) {
     if (!check(SUCCEEDED(ole), "initialize fixture UI apartment")) return 1;
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
     if (argc == 2 && std::wstring_view(argv[1]) == L"--conflict-only") {
-        const int result = ExtractionConflictUiTest();
+        const int result = ExtractionUiTest(ExtractionCase::Conflict);
+        OleUninitialize();
+        return result;
+    }
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--destination-only") {
+        int result = 0;
+        for (const auto scenario : {ExtractionCase::All, ExtractionCase::Selected, ExtractionCase::Stay, ExtractionCase::Failure})
+            result |= ExtractionUiTest(scenario);
         OleUninitialize();
         return result;
     }

@@ -9,6 +9,7 @@
 #include "index_transport_security.h"
 #include "index_config.h"
 #include "../common/user_storage.h"
+#include "../fs/drive_kind.h"
 #include "../model/filename_match.h"
 #include "../common/utf8_file.h"
 #include "../common/json_utils.h"
@@ -64,6 +65,25 @@ DWORD UniversalNetworkName(LPCWSTR path, DWORD level, LPVOID buffer, LPDWORD byt
         return testing::network_hooks->universal_name(path, level, buffer, bytes);
 #endif
     return WNetGetUniversalNameW(path, level, buffer, bytes);
+}
+
+std::wstring NetworkSearchScope(const std::wstring& scope) {
+    auto path = pulse::path::StripExtendedPathPrefix(scope);
+    if (path.empty()) return scope;
+    const auto letter = fs::DriveLetterOf(path);
+    if (!letter || path.size() < 3 || (path[2] != L'\\' && path[2] != L'/')) return path;
+    auto drive_type = &GetDriveTypeW;
+#ifdef PULSE_NETWORK_INDEX_TESTING
+    if (testing::network_hooks && testing::network_hooks->drive_type)
+        drive_type = testing::network_hooks->drive_type;
+#endif
+    const wchar_t root[] = {letter, L':', L'\\', L'\0'};
+    if (drive_type(root) != DRIVE_REMOTE) return path;
+    // Resolve the entire subfolder on the search worker. An empty prefix
+    // means all shares, so keep the original restriction if mapping fails.
+    auto unc = NormalizeNetworkRoot(path);
+    if (unc.empty()) return path;
+    return unc;
 }
 
 #pragma pack(push, 1)
@@ -1309,7 +1329,9 @@ void NetworkIndex::SearchLoop() {
         }
         SearchResult result;
         const CompiledQuery compiled = ParseQuery(query.needle);
-        const auto& prefix = query.path_prefix.empty() ? compiled.path_prefix : query.path_prefix;
+        const auto& scope = query.path_prefix.empty() ? compiled.path_prefix : query.path_prefix;
+        const auto prefix = roots.empty() ? scope : NetworkSearchScope(scope);
+        if (latest_search_id_.load() != id) continue;
         for (const auto& [info, shard] : roots) {
             if (!StartsWithPath(info.path, prefix) && !StartsWithPath(prefix, info.path))
                 continue;

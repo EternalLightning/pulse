@@ -557,6 +557,8 @@ int RunOperationResourceRegressions() {
     const HWND owner = CreateWindowExW(0, L"STATIC", L"Operation resource fixture", 0,
         0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     Check(owner != nullptr, L"isolated delete confirmation owner created");
+    const auto journal = root + L"\\operations.json";
+    g_ops.SetJournalPath(journal);
     g_ops.SetUiWindow(owner);
     g_ops.Start([] {
         if (const auto confirmation = g_ops.PendingDeleteConfirmation())
@@ -574,9 +576,17 @@ int RunOperationResourceRegressions() {
         status = RunOp(SimpleOp(ops::OpType::RealDelete, {source.c_str()}));
         Check(status.phase == ops::OpPhase::Failed && FAILED(status.failure_hr) &&
             status.failed_path == source && Exists(source), L"Shell delete failure transports exact object through OpsManager");
+        const auto deadline = GetTickCount64() + 5000;
+        while (g_ops.HasPendingFileOperations() && GetTickCount64() < deadline) Sleep(1);
+        Check(!g_ops.HasPendingFileOperations(), L"reported delete failure leaves no live work at exit");
     }
     if (locked != INVALID_HANDLE_VALUE) CloseHandle(locked);
+    g_ops.BeginShutdown();
     g_ops.Stop();
+    ops::OpsManager reopened;
+    reopened.SetJournalPath(journal);
+    Check(reopened.PendingRecovery().entries.empty() && !Exists(journal),
+        L"clean shutdown after a locked file failure leaves no recovery prompt on restart");
     if (owner) DestroyWindow(owner);
     std::filesystem::remove_all(root, error);
     Check(!error, L"isolated operation resource fixture cleaned");
@@ -1435,6 +1445,8 @@ int RunDeferredBatchRegressions(std::wstring_view mode) {
             Exists(locked[0]) && Exists(locked[1]), L"one deletion attempt processes every unblocked file");
         Check(status.lock_retry_available && status.pending_delete_paths == locked,
             L"one retry contains only the two outstanding files");
+        Check(g_ops.PendingRecovery().entries.empty(),
+            L"reported batch failures allow manual retry without leaving a startup recovery record");
         identity = {};
         const auto completed_before_retry = g_ops.Status().completed_ops;
         if (g_ops.RetryLockedOperation(status.task_id, false)) {

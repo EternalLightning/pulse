@@ -5,13 +5,19 @@
 #include "gpu_timestamp_profile.h"
 #include "presentation_statistics_profile.h"
 #include "../ui/fluent_svg_cache.h"
+#include "../ui/lumatext_renderer.h"
 
 inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
     using namespace pulse;
     using Clock = std::chrono::steady_clock;
     int failures = 0;
     wchar_t fixed_option[2]{}, cache_option[2]{}, browse_option[2]{}, warp_option[2]{};
-    const bool browsing = GetEnvironmentVariableW(L"PULSE_PROFILE_BROWSING", browse_option, 2) == 1 && browse_option[0] == L'1';
+    wchar_t scroll_option[2]{};
+    const bool detail_scroll = GetEnvironmentVariableW(L"PULSE_PROFILE_DETAIL_SCROLL", scroll_option, 2) == 1 &&
+        (scroll_option[0] == L'1' || scroll_option[0] == L'2');
+    const bool long_scroll = detail_scroll && scroll_option[0] == L'2';
+    const bool browsing = detail_scroll ||
+        (GetEnvironmentVariableW(L"PULSE_PROFILE_BROWSING", browse_option, 2) == 1 && browse_option[0] == L'1');
     const bool software = GetEnvironmentVariableW(L"PULSE_PROFILE_WARP", warp_option, 2) == 1 && warp_option[0] == L'1';
     const bool fixed_60 = GetEnvironmentVariableW(L"PULSE_PROFILE_FIXED_60", fixed_option, 2) == 1 && fixed_option[0] == L'1';
     const bool svg_cache = GetEnvironmentVariableW(L"PULSE_PROFILE_SVG_RASTER", cache_option, 2) != 1 || cache_option[0] != L'0';
@@ -21,9 +27,11 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
     auto& s = *owned;
     s.isolatedTest = s.shot.active = true;
     s.appPrefs.persist = s.places.persist = s.ctxMenuPrefs.persist = s.searchHistory.persist = false;
-    s.scale = 1; s.accentColor = HexColor(0x0078D4); s.showDetailsPanel = false;
+    s.scale = detail_scroll ? 1.75f : 1.0f;
+    s.accentColor = HexColor(0x0078D4); s.showDetailsPanel = false;
     s.hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"Pulse animation measurement",
-        WS_POPUP, presented ? 30 : -30000, presented ? 30 : -30000, 1100, 820,
+        WS_POPUP, presented ? 30 : -30000, presented ? 30 : -30000,
+        detail_scroll ? 2880 : 1100, detail_scroll ? 1880 : 820,
         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!s.hwnd || !s.compositor.Init(s.hwnd, software)) {
         std::printf("[FAIL] frame profile compositor initialization\n");
@@ -31,9 +39,10 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
         s.hwnd = nullptr;
         return 1;
     }
-    s.compositor.RecreateTextFormats(1);
+    s.compositor.RecreateTextFormats(s.scale);
     s.renderer.SetCompositor(&s.compositor);
-    s.renderer.SetScale(1); s.renderer.SetDetailsPanelVisible(false); s.renderer.motion_enabled_ = true;
+    s.renderer.SetScale(s.scale); s.renderer.SetDetailsPanelVisible(false); s.renderer.motion_enabled_ = true;
+    if (detail_scroll) s.backdropActive = s.compositor.UsesTransparentComposition();
     s.window_tabs.EnsureDefault(); s.pane = s.window_tabs.Active()->FocusedPane();
     auto& tab = *ActiveTab(s);
     tab.current_path = L"C:\\pulse-frame-profile";
@@ -41,17 +50,33 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
     auto entries = std::make_shared<std::vector<fs::DirEntry>>();
     for (int i = 0; i < 10000; ++i) {
         fs::DirEntry entry;
-        entry.name = (i % 3 ? L"match document " : L"other document ") + std::to_wstring(i);
+        if (detail_scroll) {
+            constexpr const wchar_t* extensions[]{L".txt", L".pdf", L".cpp", L".zip"};
+            entry.name = (i % 2 ? L"设计资料 第三次修订 - 项目备忘录 " :
+                L"长文件名和数字混合 - Design notes and meeting minutes for the next iteration ") +
+                std::to_wstring(i);
+            if (long_scroll && i % 4 == 0) {
+                // Keep the unique part before the ellipsis in a wide column.
+                entry.name += L" - Review materials and appendix - 会议纪要、验收记录与修改建议 - archived copy";
+            }
+            entry.name += extensions[i % std::size(extensions)];
+            entry.attrs = FILE_ATTRIBUTE_NORMAL;
+            entry.size = 1234ull * (i + 1);
+            const ULONGLONG stamp = 134385120000000000ull + 600000000ull * i;
+            entry.mtime = {static_cast<DWORD>(stamp), static_cast<DWORD>(stamp >> 32)};
+        } else {
+            entry.name = (i % 3 ? L"match document " : L"other document ") + std::to_wstring(i);
+            entry.attrs = FILE_ATTRIBUTE_DIRECTORY;
+            entry.is_dir = true;
+        }
         entry.full_path = tab.current_path + L"\\" + entry.name;
-        entry.attrs = FILE_ATTRIBUTE_DIRECTORY;
-        entry.is_dir = true;
         entries->push_back(std::move(entry));
     }
     tab.SetSnapshot(entries); tab.loading = false;
     const auto parent_path = tab.current_path;
     const auto child_path = parent_path + L"\\match document 1";
     auto child_entries = std::make_shared<std::vector<fs::DirEntry>>();
-    if (browsing) {
+    if (browsing && !detail_scroll) {
         *child_entries = *entries;
         for (auto& entry : *child_entries) {
             entry.name = L"Child " + entry.name;
@@ -125,11 +150,17 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
     std::vector<Row> rows;
     rows.reserve(16000);
     constexpr const char* scenarios[] = {"view", "filter", "scroll", "tabs", "tray", "navigation"};
-    const auto selected = [browsing](int scenario) {
+    const auto selected = [browsing, detail_scroll](int scenario) {
+        if (detail_scroll) return scenario == 2;
         return browsing ? scenario == 2 || scenario == 5 : scenario < 5;
     };
-    std::printf("[FRAME_WORKLOAD] warmup_ms=400 measurement_ms=2000 input_period_ms=240 repeats=2 pacing=%s\n",
-        fixed_60 ? "fixed-60" : "natural-render");
+    const int input_ms = detail_scroll ? 24 : 240;
+    constexpr int ticks[]{120, 120, 240, 60, 30, 120, 120, 240, 60, 30};
+    const int reverse_every = detail_scroll ? (long_scroll ? 40 : static_cast<int>(std::size(ticks))) : 4;
+    std::printf("[FRAME_WORKLOAD] warmup_ms=400 measurement_ms=2000 input_period_ms=%d repeats=2 pacing=%s\n",
+        input_ms, fixed_60 ? "fixed-60" : "natural-render");
+    if (detail_scroll) std::printf("[DETAIL_SCROLL] client=%dx%d scale=%.2f entries=%zu reverse_every=%d backdrop=%d\n",
+        s.compositor.Width(), s.compositor.Height(), s.scale, entries->size(), reverse_every, s.backdropActive);
     std::printf("[FRAME_LIMIT] Present duration is CPU call time; intervals are render-loop intervals, not display timestamps or GPU duration\n");
     std::printf("[FRAME_MODE] %s\n", presented ? "presented-render-workload" : "hidden-render-workload-not-desktop-performance");
     const bool waitable = presented && s.compositor.WaitableFramePacingEnabled();
@@ -181,6 +212,13 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
         while (s.window_tabs.items.size() > 1) s.window_tabs.CloseTab(s.window_tabs.items.size() - 1);
         s.window_tabs.SwitchTab(0);
         s.pane = s.window_tabs.Active()->FocusedPane();
+        if (detail_scroll) {
+            tab.scroll_y = s.scrollTargetY = 500 * s.renderer.RowHeight();
+            const auto list = ListRect(s);
+            s.mouseLeaveTracked = true;
+            s.hoverPoint = {static_cast<LONG>(list.left + 80 * s.scale),
+                static_cast<LONG>(list.top + 4.5f * s.renderer.RowHeight())};
+        }
         const auto started = Clock::now();
         auto previous = started;
         auto next_input = started + std::chrono::milliseconds(400);
@@ -188,7 +226,9 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
         int changes = 0;
         int frame = 0;
         int motion_frames = 0;
-        float previous_scroll = 0;
+        float previous_scroll = tab.scroll_y;
+        int rising = 0, falling = 0;
+        LumaTextStats warmed_text{};
         auto next_frame = started;
         while (Clock::now() < until) {
             const auto waiting_begin = Clock::now();
@@ -217,6 +257,9 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
             if (began >= until) break;
             const auto input_begin = Clock::now();
             if (began >= next_input) {
+                if (detail_scroll && !changes) {
+                    if (const auto* stats = s.compositor.GetLumaTextStats()) warmed_text = *stats;
+                }
                 if (scenario == 0) SetViewMode(s, changes % 2 ? ViewMode::Details : ViewMode::LargeIcons);
                 else if (scenario == 1) { tab.filter_text = changes % 2 ? L"" : L"match"; ++tab.view_generation; }
                 else if (scenario == 2) {
@@ -224,7 +267,8 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
                     POINT point{static_cast<LONG>((bounds.left + bounds.right) * 0.5f),
                         static_cast<LONG>((bounds.top + bounds.bottom) * 0.5f)};
                     ClientToScreen(s.hwnd, &point);
-                    const short delta = static_cast<short>(changes % 8 < 4 ? -WHEEL_DELTA : WHEEL_DELTA);
+                    const int tick = detail_scroll ? ticks[changes % std::size(ticks)] : WHEEL_DELTA;
+                    const short delta = static_cast<short>((changes / reverse_every) % 2 ? tick : -tick);
                     HandleMouseWheel(&s, s.hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(delta)),
                         MAKELPARAM(point.x, point.y));
                 } else if (scenario == 3) {
@@ -255,7 +299,7 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
                 }
                 ++changes;
                 // Input cadence is elapsed time, independent of the number of rendered samples.
-                next_input = began + std::chrono::milliseconds(240);
+                next_input = (detail_scroll ? next_input : began) + std::chrono::milliseconds(input_ms);
             }
             if (scenario == 4 && s.trayDrag.active) {
                 const double gesture_ms = std::chrono::duration<double, std::milli>(
@@ -296,6 +340,8 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
                 ViewTransition(s.renderer).ReusedFrame(), Surface(s.renderer).CachedPixelRows()});
             if (browsing && measurement) {
                 motion_frames += scenario == 2 ? tab.scroll_y != previous_scroll : s.renderer.pane_surfaces_[0].pending;
+                rising += tab.scroll_y > previous_scroll;
+                falling += tab.scroll_y < previous_scroll;
                 previous_scroll = tab.scroll_y;
             }
             previous = began;
@@ -311,6 +357,18 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
             std::printf("[BROWSING] scenario=%s repeat=%d inputs=%d moving=%d frames=%d reused=%zu\n",
                 scenarios[scenario], repeat, changes, motion_frames, frame, static_cast<size_t>(reused));
             if (changes < 2 || motion_frames < 2) ++failures;
+            if (detail_scroll) {
+                std::printf("[DIRECTION] forward=%d reverse=%d hover=%d\n", rising, falling, s.hoverRow);
+                if (!rising || !falling || s.hoverRow < 0) ++failures;
+                if (const auto* stats = s.compositor.GetLumaTextStats()) {
+                    std::printf("[TEXT_CACHE] frames=%d hits=%llu misses=%llu evictions=%llu fallbacks=%llu glyphs=%llu\n",
+                        frame, stats->surface_cache_hits - warmed_text.surface_cache_hits,
+                        stats->surface_cache_misses - warmed_text.surface_cache_misses,
+                        stats->surface_cache_evictions - warmed_text.surface_cache_evictions,
+                        stats->fallback_draws - warmed_text.fallback_draws,
+                        stats->freetype_glyphs - warmed_text.freetype_glyphs);
+                }
+            }
         }
     }
     if (presentation_requested) presentation_profile.Sample(s.compositor, "final", render_id - 1, -1, -1, -1, false, false);
@@ -350,6 +408,21 @@ inline int pulse::ui::ItemReflowUiTest::RunFrameProfile(bool presented) {
     if (gpu_requested) gpu_profile.Print(scenarios, std::size(scenarios));
     if (presentation_requested) presentation_profile.Print(scenarios, std::size(scenarios));
     memory.Print();
+    wchar_t snapshots[2]{};
+    if (detail_scroll && !presented &&
+        GetEnvironmentVariableW(L"PULSE_TEST_SNAPSHOT_STDOUT", snapshots, 2) == 1 && snapshots[0] == L'1') {
+        // Take identical positions outside the timed runs, including fractional row offsets.
+        CancelScrollAnimation(s);
+        for (bool dark : {false, true}) {
+            s.darkMode = dark;
+            for (int row : {500, 516, 504}) {
+                tab.scroll_y = s.scrollTargetY = row * s.renderer.RowHeight() + 0.375f;
+                Render(s);
+                if (!WriteAnimationSnapshot(s.compositor, std::wstring(dark ? L"dark-" : L"light-") +
+                        std::to_wstring(row) + L".png")) ++failures;
+            }
+        }
+    }
     s.renderer.SetCompositor(nullptr); s.compositor.Shutdown(); DestroyWindow(s.hwnd); s.hwnd = nullptr;
     failures += memory.failures;
     std::printf("[PROFILE_DONE] failures=%d\n", failures);

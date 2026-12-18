@@ -1241,6 +1241,49 @@ int RunTaskPrefetchTest(const std::filesystem::path& base) {
     return failed ? 1 : 0;
 }
 
+int RunContentScopeReuseTest(const std::filesystem::path& base) {
+    const auto root = base / L"scope";
+    const auto folder = root / L"child";
+    std::filesystem::create_directories(folder);
+    Write(folder / L"first.txt", "firstpositive");
+    index::ContentIndex db((base / L"scope.sqlite").wstring());
+    index::ContentIndexConfig config;
+    config.roots = {{root.wstring(), text::Encoding::Auto}};
+    Check(db.Configure(config) && db.WaitUntilIdle(10000), "scope cache ready");
+    db.Pause(true);
+    index::ContentSearchRequest request;
+    std::atomic<bool> cancel{false};
+    auto query = [&](const wchar_t* term, size_t expected, uint64_t scanned) {
+        ++request.generation;
+        request.needle = term;
+        size_t hits = 0;
+        index::ContentSearchProgress final;
+        const bool ok = db.SearchTask(request, cancel, [&](const auto& state, auto batch) {
+            final = state;
+            hits += batch.size();
+            return true;
+        });
+        printf("[INFO] scope query %llu hits=%zu scanned=%llu error=%lu\n",
+            request.generation, hits, final.scanned_files, final.error);
+        return ok && final.done && !final.error && hits == expected && final.scanned_files == scanned;
+    };
+    Check(query(L"firstpositive", 1, 1), "verify indexed file before scope reuse");
+    Check(query(L"noresult", 0, 0) && query(L"firstpositive", 1, 0), "changing terms skips the supplement");
+    request.root = root.wstring();
+    Check(query(L"firstpositive", 1, 1), "changed scope requires verification");
+    Write(folder / L"added.txt", "secondpositive");
+    Check(query(L"secondpositive", 1, 2), "new nested file invalidates verification");
+    std::filesystem::rename(folder / L"added.txt", folder / L"renamed.txt");
+    Check(query(L"secondpositive", 1, 2), "uncached renamed file remains searchable");
+    std::filesystem::remove(folder / L"renamed.txt");
+    Check(query(L"firstpositive", 1, 1) && query(L"noresult", 0, 0), "rearm after deletion");
+    Write(folder / L"first.txt", "replacedpositive");
+    Check(query(L"replacedpositive", 1, 1), "changed negative becomes a match");
+    std::filesystem::remove(folder / L"first.txt");
+    Check(query(L"firstpositive", 0, 0), "deleted cached hit is suppressed");
+    return failed ? 1 : 0;
+}
+
 int RunSearchTaskTest(const std::filesystem::path& base) {
     const auto root=base/L"task-files";
     std::filesystem::create_directories(root/L"hidden");
@@ -1758,6 +1801,7 @@ int wmain(int argc, wchar_t* argv[]) {
     } cleanup_fixture{base};
     const int result = [&]() -> int {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--instant-gaps-timeout-probe") return RunInstantGapChild(module, base, true);
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--scope-reuse") return RunContentScopeReuseTest(base);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--retry-retention") return RunContentRetryRetentionCases(base);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--system-cache") return RunContentSystemCacheCases(base);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--content-contract") return RunContentContractCases(base);

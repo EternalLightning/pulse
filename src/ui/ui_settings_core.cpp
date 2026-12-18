@@ -100,6 +100,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
         painter_.DrawSegmentedTrack(D2D1::RectF(choices[0].left,choices[0].top,choices[2].right,choices[2].bottom));
         for(int i=0;i<3;++i) {
             fluent::SegmentedItemSpec item{};item.bounds=choices[i];item.text=l10n::Get(labels[i]);
+            if (labels[i] == I::ViewExtraLarge) item.text = l10n::Pick(L"超大图标", L"XL icons");
             item.state.checked=current==values[i];item.state.hovered=IsHovered(vm,hit,i);
             item.shared_track=true; item.position=i==0 ? fluent::SegmentPosition::First : i==2 ? fluent::SegmentPosition::Last : fluent::SegmentPosition::Middle;
             DrawSettingsSegment(vm, item);
@@ -325,6 +326,15 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
             toggle(lay.list_style_row[2], I::ListSizeBar, I::ListSizeBarDesc, L"\xE9D2", vm.settings_list_size_bar, 19);
             const I folder_sort[] = {I::FolderSortTop, I::FolderSortFollow, I::FolderSortMixed};
             const int folder_sort_values[] = {0, 1, 2};
+            const I image_modes[] = {I::ViewDetails, I::ViewLarge, I::ViewExtraLarge};
+            const auto& image_desc = l10n::Get(I::ImageFolderViewDesc);
+            const auto image_right = lay.image_view_row[0].left < lay.image_view_card.left + 100 * scale_
+                ? lay.image_view_card.right - 16 * scale_ : lay.image_view_row[0].left - 12 * scale_;
+            const auto caption = SettingsCaptionHeight(image_desc,
+                image_right - lay.image_view_card.left - 54 * scale_, scale_, &painter_) / scale_;
+            segmented(lay.image_view_card, lay.image_view_row, image_modes, folder_sort_values,
+                      vm.settings_image_folder_view, H::SettingsImageFolderView, I::ImageFolderView, image_desc,
+                      std::max(22.0f, caption));
             segmented(lay.folder_sort_card, lay.folder_sort_row, folder_sort, folder_sort_values,
                       vm.settings_folder_sort, H::SettingsFolderSort, I::SettingsFolderSort, l10n::Get(I::SettingsFolderSortDesc));
             toggle(lay.auto_folder_size_row, I::AutoFolderSize, I::AutoFolderSizeDesc, L"\xE8B7",

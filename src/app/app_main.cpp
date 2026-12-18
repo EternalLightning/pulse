@@ -9,6 +9,7 @@
 #include "archive_commands.h"
 #include "context_menu_settings_drag.h"
 #include "command_catalog.h"
+#include "shortcut_settings_ui.h"
 #include "system_ctx_preview_drag.h"
 #include "app_exit.h"
 #include "app_terminal.h"
@@ -427,6 +428,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     if (s && s->exit_requested) {
         switch (msg) {
         case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
         case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_KEYDOWN:
         case WM_SYSKEYDOWN: case WM_CHAR: case WM_COMMAND: case WM_HOTKEY:
         case WM_CONTEXTMENU: case WM_QUICK_PREVIEW_COMMAND:
@@ -543,7 +545,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             s->appPrefs.persist = false;
         }
         if (!s->core.shared_preferences_loaded) s->appPrefs.Load(s->appPrefs.terminal_panel_width);
-        app::ConfigureCommandShortcuts(s->appPrefs.command_shortcuts);
+        app::LoadShortcutBindings(s->appPrefs);
         if (s->shot.active && l10n::IsLanguageId(s->shot.language) &&
             s->shot.language != L"system")
             s->appPrefs.language = s->shot.language;
@@ -1376,22 +1378,13 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 const ops::RecoverySnapshot recovery = s->isolatedTest
                     ? ops::RecoverySnapshot{} : s->ops.PendingRecovery();
                 if (!recovery.entries.empty()) {
-                    wchar_t recovery_message[512]{};
-                    swprintf_s(recovery_message, l10n::Get(l10n::StringId::RecoveryPromptFormat).c_str(),
-                        recovery.entries.size());
-                    std::wstring prompt = recovery_message;
-                    if (recovery.has_uncertain_destructive)
-                        prompt += l10n::Get(l10n::StringId::RecoveryDestructiveWarning);
-                    ui::ConfirmDialogSpec spec;
-                    spec.title = l10n::Get(l10n::StringId::RecoveryTitle);
-                    spec.message = std::move(prompt);
-                    spec.confirm_text = l10n::Get(l10n::StringId::Yes).c_str();
-                    spec.cancel_text = l10n::Get(l10n::StringId::No).c_str();
-                    spec.cancel_is_default = true;
-                    if (ui::ShowConfirmDialog(hwnd, spec, s->darkMode, s->accentColor))
-                        s->ops.RetryRecovery();
-                    else
-                        s->ops.DiscardRecovery();
+                    auto spec = ui::BuildRecoveryConfirmationSpec(recovery);
+                    bool clear = false;
+                    spec.alternate_selected = &clear;
+                    if (ui::ShowConfirmDialog(hwnd, spec, s->darkMode, s->accentColor)) {
+                        if (clear || !recovery.retryable_count) s->ops.DiscardRecovery();
+                        else s->ops.RetryRecovery();
+                    }
                 }
                 break;
             }
@@ -1576,6 +1569,10 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         HandleSidebarResize(s, hwnd, msg, lParam);
         if (s) { s->detailsPreviewPanning = false; s->renderer.EndDetailsPreviewPan(); }
         return HandleCaptureChanged(s, hwnd, msg, wParam, lParam);
+
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+        return HandleMiddleClick(s, hwnd, msg, wParam, lParam);
 
     case WM_RBUTTONDOWN:
         return HandleRButtonDown(s, hwnd, msg, wParam, lParam);

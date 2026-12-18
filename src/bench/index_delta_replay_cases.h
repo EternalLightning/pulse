@@ -3,7 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
-    static bool DeltaReplayFixture() {
+    static bool DeltaReplayFixture(bool bulk = false) {
         bool ok = true;
         auto check = [&](bool value, const char* label) {
             std::cout << (value ? "[PASS] " : "[FAIL] ") << label << '\n';
@@ -35,7 +35,68 @@
             }
             source.live_ = std::move(source.build_);
             source.vols_ = std::move(source.build_vols_);
+            if (bulk) {
+                for (int i = 0; i < 500000; ++i)
+                    source.AddNodeLocked(source.live_, source.vols_[1].root_idx,
+                        L"base-" + std::to_wstring(i) + L".txt", 0);
+                source.vols_[1].item_count += 500000;
+            }
             check(Save(source, base_path.wstring()), "save two-volume base snapshot");
+        }
+        if (bulk) {
+            constexpr int32_t count = 100000;
+            std::wstring log_path;
+            {
+                Engine writer;
+                if (!Load(writer, base_path.wstring())) return false;
+                writer.StopPinyinWorker();
+                log_path = DeltaFilePathForVolume(writer.vols_[1].volume_id);
+                DeltaLog log;
+                if (!log.Open(log_path, writer.built_unix_)) return false;
+                for (int32_t i = 0; i < count; ++i)
+                    log.QueueAdd(writer.BaseCount() + i, writer.vols_[1].root_idx, 0, 123, i,
+                        L"added-" + std::to_wstring(i) + L".txt", 100 + i);
+                log.QueueUsn(20, 2000);
+                if (!log.Flush()) return false;
+            }
+            {
+                Engine reader;
+                if (!Load(reader, base_path.wstring())) return false;
+                reader.StopPinyinWorker();
+                IO_COUNTERS before{}, after{};
+                GetProcessIoCounters(GetCurrentProcess(), &before);
+                const auto start = std::chrono::steady_clock::now();
+                reader.ReplayDeltasLocked();
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                GetProcessIoCounters(GetCurrentProcess(), &after);
+                std::cout << "[METRIC] base=" << reader.BaseCount() << " additions=" << count
+                    << " replay_us=" << std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()
+                    << " process_reads=" << after.ReadOperationCount - before.ReadOperationCount << '\n';
+                check(!reader.delta_replay_failed_ && reader.live_.nodes.size() == count &&
+                    reader.child_map_.size() == count && reader.vols_[1].next_usn == 2000,
+                    "large delta restores every child and checkpoint");
+                bool matches = true;
+                for (int32_t i = 0; i < count && matches; ++i) {
+                    const auto id = reader.BaseCount() + i;
+                    const auto name = L"added-" + std::to_wstring(i) + L".txt";
+                    matches = reader.NameOf(id) == name && reader.AttrAt(id).size == static_cast<uint64_t>(i) &&
+                        reader.FindChildLiveLocked(reader.vols_[1].root_idx, name) == id;
+                }
+                check(matches && reader.FindByFrnLocked(reader.vols_[1], 100 + count - 1) ==
+                    reader.LiveCount() - 1, "all names, sizes, child IDs and final FRN survive buffered replay");
+            }
+            std::filesystem::resize_file(log_path, std::filesystem::file_size(log_path) - 1);
+            {
+                Engine reader;
+                if (!Load(reader, base_path.wstring())) return false;
+                reader.StopPinyinWorker();
+                reader.ReplayDeltasLocked();
+                check(reader.delta_replay_failed_ && reader.live_.nodes.empty() &&
+                    !reader.vols_[1].next_usn, "truncated final checkpoint rejects entire large delta");
+            }
+            SetActiveIndexDirectory(L"");
+            std::filesystem::remove_all(root);
+            return ok;
         }
         auto usn = [](Engine& e, size_t volume, uint64_t frn, uint64_t parent,
                       const wchar_t* name, DWORD reason, bool directory = false) {

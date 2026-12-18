@@ -75,7 +75,7 @@ bool PickPulsePath(AppState& state, HWND owner, ui::FilePickerSpec spec, std::ws
                 _wcsicmp(std::filesystem::path(chosen).extension().c_str(), L".lnk") == 0) {
                 fs::DirEntry shortcut;
                 if (!app::ResolveLink(fs::NormalizePath(chosen), shortcut)) return std::wstring{};
-                chosen = path::FriendlyPathText(shortcut.link_target);
+                chosen = path::FriendlyPathText(shortcut.link_target.Get());
             }
             const DWORD attrs = GetFileAttributesW(fs::NormalizePath(chosen).c_str());
             if (attrs == INVALID_FILE_ATTRIBUTES ||

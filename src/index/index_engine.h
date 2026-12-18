@@ -10,6 +10,7 @@
 // and never waits on Status()/Count(). V7-V11 snapshots remain readable and
 // trigger a background rebuild to repair visibility and disconnected parent links.
 #pragma once
+#include "index_postings.h"
 #include "usn_stream.h"
 #include "filename_timing.h"
 #include "index_feed.h"
@@ -117,6 +118,7 @@ struct SearchDiagnostics {
     size_t examined = 0;
     size_t authorized = 0;
     bool cache_hit = false;
+    bool sorted_page_hit = false;
 };
 
 class Engine {
@@ -349,19 +351,22 @@ private:
     Node QueryNodeAtLocked(int32_t id) const;
     Attr QueryAttrAtLocked(int32_t id) const;
     std::wstring_view QueryNameOfLocked(int32_t id) const;
-    std::wstring BuildQueryPathLocked(int32_t id) const;
     bool MatchQueryNodeLocked(int32_t id, const CompiledQuery& query, int32_t prefix_node,
                               bool folders_only, bool use_attrs) const;
 #else
     Node QueryNodeAtLocked(int32_t id) const { return NodeAt(id); }
     Attr QueryAttrAtLocked(int32_t id) const { return AttrAt(id); }
     std::wstring_view QueryNameOfLocked(int32_t id) const { return NameOf(id); }
-    std::wstring BuildQueryPathLocked(int32_t id) const { return BuildPathLocked(id); }
     bool MatchQueryNodeLocked(int32_t id, const CompiledQuery& query, int32_t prefix_node,
                               bool folders_only, bool use_attrs) const {
         return MatchNodeLocked(id, query, prefix_node, folders_only, use_attrs);
     }
 #endif
+    std::wstring BuildQueryPathLocked(int32_t id, std::vector<std::wstring_view>& parts) const;
+    std::wstring BuildQueryPathLocked(int32_t id) const {
+        std::vector<std::wstring_view> parts;
+        return BuildQueryPathLocked(id, parts);
+    }
     void RebuildChildMapLocked();
     bool CommitMappedFile(const std::wstring& path);
 
@@ -501,9 +506,16 @@ private:
     std::atomic<bool> pinyin_ready_{false};
     mutable const MappedFile* pinyin_snapshot_ = nullptr;
     mutable uint32_t pinyin_version_ = 0;
-    mutable std::vector<int32_t> pinyin_chinese_ids_;
-    mutable std::vector<std::vector<int32_t>> pinyin_pair_ids_;
+    mutable postings::IdList pinyin_chinese_ids_;
+    mutable std::vector<postings::IdList> pinyin_pair_ids_;
     mutable uint64_t filter_epoch_ = 1;
+    struct SortedPage {
+        ResultSort sort = ResultSort::Index;
+        bool descending = false;
+        size_t offset = 0;
+        std::vector<int32_t> ids;
+    };
+    mutable std::mutex sorted_page_mu_;
     // The filter and its raw candidates stay together after query_mu_ is released.
     // Authorization is per response and must never be cached here.
     struct SearchCache {
@@ -512,6 +524,7 @@ private:
         bool folders_only = false;
         CompiledQuery query;
         MatchSet matches;
+        mutable std::shared_ptr<const SortedPage> sorted;
     };
     mutable std::shared_ptr<const SearchCache> cache_;
 };

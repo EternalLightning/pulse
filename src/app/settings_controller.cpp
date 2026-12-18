@@ -368,6 +368,12 @@ void SettingsController::RowHeight(int index) {
         SaveAndApply(SettingsEffect::RowHeight);
 }
 
+void SettingsController::ImageFolderView(int index) {
+    static constexpr int values[] = {0, 1, 2};
+    if (prefs_ && SelectValue(index, values, prefs_->image_folder_view))
+        SaveAndApply(SettingsEffect::None);
+}
+
 void SettingsController::FolderSort(int index) {
     static constexpr int values[] = {0, 1, 2};
     if (prefs_ && SelectValue(index, values, prefs_->folder_sort_mode))

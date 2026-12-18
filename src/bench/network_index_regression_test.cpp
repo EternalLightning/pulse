@@ -226,6 +226,21 @@ DWORD WINAPI RejectUniversal(LPCWSTR, DWORD, LPVOID, LPDWORD) {
     return ERROR_NOT_CONNECTED;
 }
 
+UINT WINAPI SearchDriveType(LPCWSTR root) {
+    return root[0] == L'Z' || root[0] == L'X' ? DRIVE_REMOTE : DRIVE_FIXED;
+}
+
+DWORD WINAPI SearchUniversal(LPCWSTR path, DWORD, LPVOID data, LPDWORD bytes) {
+    if (path[0] != L'Z') return ERROR_NOT_CONNECTED;
+    const auto unc = std::wstring(L"\\\\fixture.invalid\\share") + (path + 2);
+    const DWORD required = static_cast<DWORD>(sizeof(UNIVERSAL_NAME_INFOW) + (unc.size() + 1) * sizeof(wchar_t));
+    if (!data || *bytes < required) { *bytes = required; return ERROR_MORE_DATA; }
+    auto* info = static_cast<UNIVERSAL_NAME_INFOW*>(data);
+    info->lpUniversalName = reinterpret_cast<LPWSTR>(info + 1);
+    wcscpy_s(info->lpUniversalName, unc.size() + 1, unc.c_str());
+    return NO_ERROR;
+}
+
 std::string Read(const std::wstring& path) {
     std::ifstream stream(std::filesystem::path(path), std::ios::binary);
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
@@ -291,7 +306,8 @@ int RunNetworkIndexRegressionTests() {
     hooks.find_first = First;
     hooks.find_next = Next;
     hooks.find_close = Close;
-    hooks.universal_name = Universal;
+    hooks.universal_name = SearchUniversal;
+    hooks.drive_type = SearchDriveType;
     hooks.shard_base = (directory / L"shard").wstring();
     SetNetworkIndexHooks(&hooks);
     {
@@ -307,6 +323,23 @@ int RunNetworkIndexRegressionTests() {
         auto result = NetworkIndexAccess::Search(index, root);
         Check(result.total == 3 && !result.incomplete && !result.error,
               L"healthy root produces a complete query response");
+        Query mapped;
+        mapped.path_prefix = L"Z:\\";
+        mapped.needle = L".txt";
+        mapped.limit = 10;
+        result = NetworkIndexAccess::Search(index, mapped);
+        Check(result.total == 2 && !result.incomplete, L"mapped drive root reuses the indexed share");
+        for (const auto* folder : {L"Z:\\child", L"\\\\?\\Z:\\child\\", L"Z:/child"}) {
+            mapped.path_prefix = folder;
+            result = NetworkIndexAccess::Search(index, mapped);
+            Check(result.total == 1 && result.hits.size() == 1 && result.hits[0].path == root + L"\\child\\child.txt",
+                  L"mapped subdirectory excludes the root sibling for plain, extended and slash paths");
+        }
+        for (const auto* folder : {L"Z:\\chil", L"X:\\child", L"C:\\child", L"Z:child", L"\\\\?\\"}) {
+            mapped.path_prefix = folder;
+            result = NetworkIndexAccess::Search(index, mapped);
+            Check(!result.total && !result.incomplete, L"mapping failure, local paths and partial components cannot widen a query");
+        }
         NetworkIndexAccess::Unavailable(index, L"\\\\fixture.invalid\\offline");
         result = NetworkIndexAccess::Search(index, L"");
         Check(result.total == 3 && result.incomplete && result.error == ERROR_NETWORK_UNREACHABLE,
@@ -407,6 +440,7 @@ int RunNetworkIndexRegressionTests() {
             }
         Check(ordered_pages, L"real network candidate heap and merged pages share natural order, directory priority and stable rank ties");
     }
+    hooks.universal_name = Universal;
     Check(NormalizeNetworkRoot(L"Z:\\folder") == L"\\\\server\\share\\folder" &&
           universal_calls == 2, L"mapped path uses WNet status despite unrelated LastError");
     Check(NormalizeNetworkRoot(L"\\\\?\\C:\\fixture").empty(), L"reject extended local device root");

@@ -420,11 +420,12 @@ bool ClickRow(AppState& s, app::Tab& tab, const ui::WindowViewModel& vm,
 
 } // namespace
 
-std::wstring ColumnStripDropDirectory(app::Tab& tab, int column_id, int row, std::wstring* row_path) {
+static std::wstring ColumnStripDirectoryAt(app::Tab& tab, int column_id, int row,
+                                           std::wstring* row_path, bool allow_parent) {
     if (!Eligible(tab) || !SamePath(tab.column_strip.for_path, tab.current_path)) return {};
     const auto* col = StripColumn(tab, column_id);
     if (!col) return {};
-    if (row == -1) return col->path;
+    if (allow_parent && row == -1) return col->path;
     if (!col->rows || !col->rows_snapshot || row < 0 ||
         static_cast<size_t>(row) >= col->rows->size()) return {};
     const int source = (*col->rows)[static_cast<size_t>(row)];
@@ -436,7 +437,15 @@ std::wstring ColumnStripDropDirectory(app::Tab& tab, int column_id, int row, std
     if (row_path) *row_path = item_path;
     if (entry.is_dir) return item_path;
     if (entry.link_target_is_dir && !entry.link_target.empty()) return fs::NormalizePath(entry.link_target);
-    return col->path;
+    return allow_parent ? col->path : std::wstring{};
+}
+
+std::wstring ColumnStripFolderAt(app::Tab& tab, int column_id, int row) {
+    return ColumnStripDirectoryAt(tab, column_id, row, nullptr, false);
+}
+
+std::wstring ColumnStripDropDirectory(app::Tab& tab, int column_id, int row, std::wstring* row_path) {
+    return ColumnStripDirectoryAt(tab, column_id, row, row_path, true);
 }
 
 void SyncColumnStrips(AppState& s) {

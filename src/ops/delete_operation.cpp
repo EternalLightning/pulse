@@ -347,7 +347,10 @@ void OpsManager::FinishDelete(const QueueItem& item, std::wstring error,
         }
         if (active_item_ && active_item_->seq == item.seq) {
             was_admitted = true;
-            if (uncertain) {
+            // A failed or cancelled batch can have partial side effects, so undo
+            // stays conservative. Only missing or inconsistent results need recovery.
+            const bool terminal_failure = (cancelled || FAILED(failure_hr)) && !IsDeleteBackendLost(failure_hr);
+            if (uncertain && !terminal_failure) {
                 RecoveryEntry recovery;
                 recovery.sequence = item.seq; recovery.request = active_item_->req;
                 recovery.was_active = true;
@@ -512,7 +515,20 @@ void OpsManager::RunDelete(const QueueItem& item,
     const bool has_retry_references = !item.retry_source_references.empty();
     std::optional<SourcePathIndex> original_paths;
     if (produced_undo || has_retry_references) original_paths.emplace(IndexSourcePaths(item.req.sources));
+    size_t checked_targets = 0;
+    ULONGLONG next_scan_update = 0;
     for (const auto& target : plan.targets) {
+        const auto now = GetTickCount64();
+        if (now >= next_scan_update) {
+            next_scan_update = now + 100;
+            SetStatus([&](OpStatus& status) {
+                if (status.phase != OpPhase::Scanning) return;
+                status.current_item = std::to_wstring(checked_targets + 1) + L" / " +
+                    std::to_wstring(plan.targets.size()) + L"  " + target.path;
+                status.percent = checked_targets ? WorkProgressPercent(checked_targets, plan.targets.size()) : -1.0f;
+            });
+        }
+        ++checked_targets;
         for (const auto& root : target.physical_paths) {
             auto reference = FileObjectReference::Open(root);
             if (original_paths) {
@@ -549,6 +565,8 @@ void OpsManager::RunDelete(const QueueItem& item,
         } else {
             SetStatus([&](OpStatus& status) {
                 status.phase = OpPhase::WaitingForDeleteConfirmation;
+                status.percent = -1.0f;
+                status.current_item.clear();
                 status.summary = l10n::Get(l10n::StringId::DeleteWaiting);
             });
             std::unique_lock<std::mutex> lock(delete_wait_mutex_);
@@ -595,6 +613,8 @@ void OpsManager::RunDelete(const QueueItem& item,
     SetStatus([&](OpStatus& status) {
         delete_item_progress_.Reset(*accepted, prior_deleted.size() + prior_recycled.size());
         status.phase = OpPhase::Running;
+        status.percent = -1.0f;
+        status.current_item.clear();
         status.total_items = delete_item_progress_.Total();
         status.completed_items = delete_item_progress_.Completed();
         status.summary = l10n::Get(recycle ? l10n::StringId::Delete : l10n::StringId::PermanentDelete);

@@ -82,6 +82,43 @@ int main(int argc, char** argv) {
         std::printf("%d PASS, %d FAIL\n", passed, failed);
         return failed ? 1 : 0;
     }
+    Check(LookupCommandShortcut('N', true, false, false) == CmdNewWindow &&
+          LookupCommandShortcut('T', true, false, false) == CmdNewTab &&
+          LookupCommandShortcut('W', true, false, false) == CmdTabClose &&
+          LookupCommandShortcut(VK_BACK, false, false, false) == CmdBack,
+          "Explorer window and history commands use configurable defaults");
+    Check(LookupCommandShortcut('R', true, false, false) == CmdRefresh &&
+          LookupCommandShortcut(VK_F5, false, false, false) == CmdRefresh &&
+          LookupCommandShortcut('N', true, true, false) == CmdNewFolder &&
+          LookupCommandShortcut(VK_F7, false, false, false) == CmdNewFolder,
+          "both refresh and new-folder shortcuts map to the same actions");
+    Check(LookupRenameShortcut(VK_TAB, false, false, false) == CmdRenameNext &&
+          LookupRenameShortcut(VK_TAB, false, true, false) == CmdRenamePrevious &&
+          LookupCommandShortcut(VK_TAB, false, true, false) == CmdNone &&
+          LookupRenameShortcut(VK_TAB, true, false, false) == CmdNone,
+          "rename shortcuts stay local to the editor");
+    Check(ValidateCommandShortcut(CmdDoubleProperties, {kDoubleClick, true}, {}) == ShortcutBindingResult::Conflict &&
+          ValidateCommandShortcut(CmdDoubleProperties, {kDoubleClick}, {}) == ShortcutBindingResult::Reserved &&
+          ValidateCommandShortcut(CmdCopy, {kDragHover}, {}) == ShortcutBindingResult::Reserved &&
+          ValidateCommandShortcut(CmdRenameNext, {VK_TAB, true}, {}) == ShortcutBindingResult::Reserved,
+          "gesture conflicts and editing keys are protected");
+    std::vector<CommandShortcutOverride> remapped{
+        {CmdNewTab, {VK_F8}}, {CmdTabClose, {}}, {CmdRefreshAlternate, {}}, {CmdNewFolderAlternate, {'J', true}},
+        {CmdRenameNext, {VK_F9}}, {CmdMiddleCloseTab, {kMiddleClick, true}}, {CmdDragHoverTab, {}}};
+    ConfigureCommandShortcuts(remapped);
+    Check(LookupCommandShortcut('T', true, false, false) == CmdNone &&
+          LookupCommandShortcut('W', true, false, false) == CmdNone &&
+          LookupCommandShortcut(VK_F8, false, false, false) == CmdNewTab &&
+          LookupCommandShortcut('R', true, false, false) == CmdNone &&
+          LookupCommandShortcut(VK_F5, false, false, false) == CmdRefresh &&
+          LookupCommandShortcut('J', true, false, false) == CmdNewFolder &&
+          LookupCommandShortcut(kMiddleClick, true, false, false) == CmdMiddleCloseTab &&
+          LookupCommandShortcut(kDragHover, false, false, false) == CmdNone &&
+          LookupRenameShortcut(VK_F9, false, false, false) == CmdRenameNext &&
+          LookupCommandShortcut(VK_F9, false, false, false) == CmdNone,
+          "edited and removed bindings take effect in their own input context");
+    ConfigureCommandShortcuts({});
+    if (argc == 2 && std::string_view(argv[1]) == "--explorer-shortcuts") return failed ? 1 : 0;
     std::set<int> ids;
     for (const auto& descriptor : GetCommandCatalog()) {
         Check(ids.insert(descriptor.command).second, "catalog command IDs are unique");

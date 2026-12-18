@@ -258,6 +258,19 @@ bool ReadUintProperty(IPropertyStore* store, REFPROPERTYKEY key, uint32_t& value
     return ok;
 }
 
+void AddMediaRates(IPropertyStore* store, REFPROPERTYKEY bitrate, std::vector<PreviewPropertyValue>& out) {
+    using Id = l10n::StringId;
+    uint32_t value = 0;
+    if (ReadUintProperty(store, bitrate, value) && value) {
+        const auto rate = value < 1000 ? std::to_wstring(value) + L" bps" :
+            std::to_wstring((value + 500ULL) / 1000) + L" kbps";
+        out.push_back({l10n::Get(Id::PreviewPropertyBitrate, l10n::Language::EnUS), rate});
+    }
+    if (ReadUintProperty(store, PKEY_Audio_SampleRate, value) && value)
+        out.push_back({l10n::Get(Id::PreviewPropertySampleRate, l10n::Language::EnUS),
+                       std::to_wstring(value) + L" Hz"});
+}
+
 std::vector<PreviewPropertyValue> ReadProperties(const std::wstring& path) {
     std::vector<PreviewPropertyValue> out;
     const std::wstring shell_path = ShellPath(path);
@@ -282,10 +295,12 @@ std::vector<PreviewPropertyValue> ReadProperties(const std::wstring& path) {
         }
         AddProperty(store.Get(), PKEY_Video_FrameRate, l10n::StringId::PreviewPropertyFrameRate, out);
         AddProperty(store.Get(), PKEY_Video_Compression, l10n::StringId::PreviewPropertyCodec, out);
+        AddMediaRates(store.Get(), PKEY_Video_TotalBitrate, out);
     } else if (IsOneOf(extension, {L".mp3", L".wav", L".flac", L".m4a", L".aac"})) {
         AddProperty(store.Get(), PKEY_Media_Duration, l10n::StringId::PreviewPropertyDuration, out);
         AddProperty(store.Get(), PKEY_Music_Artist, l10n::StringId::PreviewPropertyArtist, out);
         AddProperty(store.Get(), PKEY_Music_AlbumTitle, l10n::StringId::PreviewPropertyAlbum, out);
+        AddMediaRates(store.Get(), PKEY_Audio_EncodingBitrate, out);
     } else if (IsOneOf(extension, {L".pdf", L".doc", L".docx", L".xls", L".xlsx", L".ppt", L".pptx", L".odt", L".ods", L".odp"})) {
         AddProperty(store.Get(), PKEY_Title, l10n::StringId::PreviewPropertyTitle, out);
         AddProperty(store.Get(), PKEY_Author, l10n::StringId::PreviewPropertyAuthor, out);

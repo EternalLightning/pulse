@@ -4,6 +4,11 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../app/app_internal.h"
+#include "../app/image_folder.h"
+#include "pcm_fixture.h"
+#include <filesystem>
+#include <fstream>
+#include "../ui/details_column_labels.h"
 #include "network_state_cases.h"
 #include "drag_hint_application_cases.h"
 #include "directory_projection_cases.h"
@@ -33,13 +38,14 @@ int main(int argc, char** argv) {
     const bool view_preparation_only = argc == 2 && std::string_view(argv[1]) == "--view-preparation-only";
     const bool this_pc_sort_only = argc == 2 && std::string_view(argv[1]) == "--this-pc-sort-only";
     const bool folder_size_setting_only = argc == 2 && std::string_view(argv[1]) == "--folder-size-setting-only";
+    const bool media_only = argc == 2 && std::string_view(argv[1]) == "--media-columns-only";
     const bool details_worker_only = argc == 2 && std::string_view(argv[1]) == "--details-worker-only";
     const bool drag_hints_only = argc == 2 && std::string_view(argv[1]) == "--drag-hints-only";
     const bool network_state_only = argc == 2 && std::string_view(argv[1]) == "--network-state-only";
     const bool shared_column_only = argc == 2 && std::string_view(argv[1]) == "--shared-column-cancel-only";
     const bool shared_requests_only = argc == 2 && std::string_view(argv[1]) == "--shared-requests-only";
     if (argc != 1 && !shared_column_only && !shared_requests_only && !network_state_only && !directory_projection_only && !drag_hints_only && !view_preparation_only && !details_worker_only &&
-        !this_pc_sort_only && !folder_size_setting_only) {
+        !this_pc_sort_only && !folder_size_setting_only && !media_only) {
         std::fputs("Unknown directory-contract test selector\n", stderr);
         return 2;
     }
@@ -68,9 +74,68 @@ int main(int argc, char** argv) {
     s.renderer.SetCompositor(&s.compositor);
     s.window_tabs.EnsureDefault();
     s.pane = s.window_tabs.Active()->FocusedPane();
-    if (this_pc_sort_only || folder_size_setting_only) {
+    if (this_pc_sort_only || folder_size_setting_only || media_only) {
         auto& tab = *ActiveTab(s);
-        if (this_pc_sort_only) {
+        if (media_only) {
+            namespace disk = std::filesystem;
+            const auto directory = disk::absolute(disk::path(L"bench_data") /
+                (L"audio-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
+            const auto path = directory / L"Recording.wav";
+            const auto pcm = bench::PcmFixture();
+            if (!disk::create_directories(directory)) return 2;
+            {
+                std::ofstream file(path, std::ios::binary);
+                file.write(reinterpret_cast<const char*>(pcm.data()), static_cast<std::streamsize>(pcm.size()));
+                check(file.good(), "write an isolated audio sample");
+            }
+            l10n::SetLanguage(L"zh-CN");
+            s.scale = 1.0f;
+            s.renderer.SetScale(s.scale);
+            s.compositor.RecreateTextFormats(s.scale);
+            s.renderer.SetIconNotifyWindow(s.hwnd);
+            tab.current_path = directory.wstring();
+            tab.view_mode = ui::ViewMode::Details;
+            using K = model::DetailsColumnKind;
+            tab.details_columns.configured = true;
+            tab.details_columns.order = {K::Name, K::Bitrate, K::SampleRate, K::Size};
+            auto entries = std::make_shared<std::vector<fs::DirEntry>>(1);
+            auto& entry = entries->front();
+            entry.name = path.filename().wstring();
+            entry.full_path = path.wstring();
+            entry.attrs = FILE_ATTRIBUTE_NORMAL;
+            entry.size = pcm.size();
+            tab.SetSnapshot(entries);
+            tab.loading = false;
+            const auto rect = D2D1::RectF(0, 0, 1260, 640);
+            s.compositor.Resize(1260, 640);
+            auto draw = [&] {
+                const auto vm = BuildVm(s, false);
+                s.compositor.Dc()->BeginDraw();
+                s.renderer.Render(vm, rect, ui::MakeTheme(false, ui::HexColor(0x0078D4)));
+                return SUCCEEDED(s.compositor.Dc()->EndDraw());
+            };
+            check(draw(), "render the configured media headers and request visible metadata");
+            std::vector<ui::PreviewProperty> values;
+            const auto deadline = GetTickCount64() + 10000;
+            while (!s.renderer.CachedPreviewProperties(entry.full_path, 0, entry.size, values) &&
+                   GetTickCount64() < deadline) {
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, 20, QS_ALLINPUT);
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+            }
+            const auto has = [&](l10n::StringId id, const wchar_t* text) {
+                return std::any_of(values.begin(), values.end(), [&](const auto& v) {
+                    return v.id == id && v.value == text;
+                });
+            };
+            check(has(l10n::StringId::PreviewPropertyBitrate, L"128 kbps") &&
+                  has(l10n::StringId::PreviewPropertySampleRate, L"8000 Hz"),
+                  "visible row loads both localized properties from the preview host");
+            check(draw() && s.compositor.SaveSnapshot(L"media-columns.png"), "render populated media columns");
+            s.renderer.SetIconNotifyWindow(nullptr);
+            s.renderer.SharedThumbnailCache()->Reset();
+            check(disk::remove(path) && disk::remove(directory), "remove audio sample");
+        } else if (this_pc_sort_only) {
             const auto folder = fs::NormalizePath(LR"(C:\pulse-sort-fixture)");
             s.appPrefs.folder_views.SetSort(folder, ui::SortColumn::Mtime, ui::SortDirection::Asc);
             StartLoadingPath(s, tab, L"");
@@ -120,7 +185,69 @@ int main(int argc, char** argv) {
             check(SUCCEEDED(s.compositor.Dc()->EndDraw()), "render the narrow Chinese file-list settings");
             check(s.compositor.SaveSnapshot(L"folder-size-settings-zh-150.png"),
                 "save the disabled toggle for visual review");
+            const auto& choice = layout.image_view_row[2];
+            const auto image_hit = s.renderer.HitTest(vm, rect, (choice.left + choice.right) / 2,
+                (choice.top + choice.bottom) / 2);
+            check(vm.settings_image_folder_view == 1 && image_hit.region == ui::HitTestResult::SettingsImageFolderView &&
+                image_hit.index == 2 && layout.image_view_card.top >= row.bottom &&
+                layout.image_view_card.bottom <= layout.density_card.top, "image view choices fit and respond at 150 percent");
+            s.settings.ImageFolderView(2);
+            app::AppPrefs reloaded;
+            check(reloaded.FromJson(s.appPrefs.ToJson()) && reloaded.image_folder_view == 2 &&
+                reloaded.FromJson(L"{\"image_folder_view\":9}") && reloaded.image_folder_view == 1,
+                "image folder default persists and invalid settings fall back safely");
+            l10n::SetLanguage(L"en-US");
+            vm = BuildVm(s, false);
+            vm.settings_scroll = s.renderer.SettingsDestinationOffset(vm,
+                static_cast<int>(l10n::StringId::ImageFolderView), rect.right, rect.bottom);
+            s.compositor.Dc()->BeginDraw();
+            s.renderer.Render(vm, rect, ui::MakeTheme(true, ui::HexColor(0x0078D4)));
+            check(SUCCEEDED(s.compositor.Dc()->EndDraw()) &&
+                s.compositor.SaveSnapshot(L"image-folder-en-150.png"), "render English image folder settings");
             s.settings.ResetUi();
+
+            using K = model::DetailsColumnKind;
+            auto media = model::DefaultDetailsColumns();
+            media.order.insert(media.order.end(), {K::Bitrate, K::SampleRate});
+            media.widths[static_cast<size_t>(K::SampleRate)] = 142;
+            check(s.appPrefs.folder_views.SetColumnLayout(L"C:\\Audio", media) &&
+                reloaded.FromJson(s.appPrefs.ToJson()) &&
+                reloaded.folder_views.FindColumnLayout(L"C:\\Audio") == media &&
+                ui::DetailsColumnLabel(K::Bitrate) == L"Bit rate" &&
+                ui::DetailsColumnLabel(K::SampleRate) == L"Sample rate",
+                "both media columns round-trip with widths and localized labels");
+
+            auto photos = std::make_shared<std::vector<fs::DirEntry>>(4);
+            (*photos)[0].name = L"a.JPG";
+            (*photos)[1].name = L"b.png";
+            (*photos)[2].name = L"nested";
+            (*photos)[2].is_dir = true;
+            (*photos)[3].name = L"desktop.ini";
+            (*photos)[3].attrs = FILE_ATTRIBUTE_HIDDEN;
+            const auto detect = [&] { return app::IsImageFolder(*photos, [] { return false; }); };
+            check(detect() && !app::IsImageFolder({}, [] { return false; }), "image-only folder ignores nested folders and hidden metadata");
+            (*photos)[3].attrs = 0;
+            check(!detect(), "mixed folder retains details");
+            (*photos)[3].attrs = FILE_ATTRIBUTE_HIDDEN;
+            const auto folder = fs::NormalizePath(LR"(C:\pulse-image-view-fixture)");
+            StartLoadingPath(s, tab, folder);
+            app::WorkResult response{};
+            response.path = folder;
+            response.snapshot = photos;
+            response.generation = tab.pending_generation ? tab.pending_generation : 42;
+            response.sort_column = tab.sort_column;
+            response.sort_direction = tab.sort_direction;
+            response.image_folder = detect();
+            ApplyWorkerResult(s, response);
+            check(tab.view_mode == ui::ViewMode::ExtraLargeIcons && !s.appPrefs.folder_views.Find(folder),
+                "opening photos uses default without persisting an automatic choice");
+            response.image_folder = false;
+            ++response.generation;
+            ApplyWorkerResult(s, response);
+            check(tab.view_mode == ui::ViewMode::ExtraLargeIcons, "watch updates do not change the current layout");
+            s.appPrefs.folder_views.Set(folder, ui::ViewMode::List);
+            StartLoadingPath(s, tab, folder);
+            check(tab.view_mode == ui::ViewMode::List && !tab.pending_image_view, "saved view wins over image detection");
         }
         s.watches.Stop();
         DestroyWindow(s.hwnd); s.hwnd = nullptr;

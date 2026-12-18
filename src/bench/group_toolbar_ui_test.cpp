@@ -295,7 +295,7 @@ int RunGroupToolbarUiTest(std::string_view test_mode) {
         const auto layout = [&](float window_width, bool archive) {
             const float left = s.renderer.EffectiveSidebarWidth(window_width);
             return ui::MakeToolbarLayout(window_width, 1.0f, s.renderer.TitleBarHeight(), s.renderer.Margin(),
-                s.renderer.NewButtonWidthPx(window_width - left < 600), left, 0, archive, false, vm.toolbar_order);
+                s.renderer.NewButtonWidthPx(window_width - left < 600), left, 0, archive, 0.0f, vm.toolbar_order);
         };
         const auto ordinary = layout(width, false);
         const auto archive = layout(width, true);
@@ -464,7 +464,7 @@ int RunGroupToolbarUiTest(std::string_view test_mode) {
                 for (int context : {1, 2}) {
                     const auto contextual = ui::MakeToolbarLayout(rect.right, scale, s.renderer.TitleBarHeight(),
                         s.renderer.Margin(), s.renderer.NewButtonWidthPx(rect.right - left < 600 * scale),
-                        left, expand, context == 1, context == 2);
+                        left, expand, context == 1, s.renderer.EmptyRecycleButtonWidthPx(context == 2));
                     const auto action = context == 1 ? contextual.extract_all : contextual.empty_recycle;
                     check(action.right <= action.left || action.right + 7 * scale <= contextual.sort.left,
                         "archive and recycle actions fit before the new grouping control");

@@ -194,6 +194,18 @@ std::optional<ops::ArchiveOperationResult> RunExtraction(AppState& s, const std:
     HandleArchiveResult(s, reinterpret_cast<LPARAM>(task->result.release()));
     return result;
 }
+
+std::optional<ops::ArchiveOperationResult> ExtractToDestination(AppState& s, const std::wstring& file,
+    const app::ArchiveExtractOptions& options, const std::vector<std::wstring>& selected) {
+    auto result = RunExtraction(s, file, options.destination, selected, options.password);
+    if (options.open_after_extract && result && result->outcome == ops::ArchiveOutcome::Success) {
+        const auto destination = fs::NormalizePath(options.destination);
+        const auto* tab = ActiveTab(s);
+        if (tab && app::SameShellPath(tab->current_path, destination)) RefreshActiveTab(s);
+        else NewTab(s, destination);
+    }
+    return result;
+}
 }
 bool IsArchiveView(const std::wstring& path) { return path.starts_with(kPrefix); }
 std::wstring ArchiveViewPath(const std::wstring& file, const std::wstring& prefix) {
@@ -384,11 +396,12 @@ void ExtractArchiveFile(AppState& s, std::wstring file, ArchiveExtractMode mode)
     } else {
         options.destination = archive.parent_path().wstring();
         options.create_folder = mode == ArchiveExtractMode::OwnFolder;
+        if (options.create_folder) options.folder_name = app::SuggestedArchiveFolder(file);
     }
     if (options.create_folder)
-        options.destination = (disk::path(options.destination) / app::SuggestedArchiveFolder(file)).wstring();
+        options.destination = (disk::path(options.destination) / options.folder_name).wstring();
     for (;;) {
-        const auto result = RunExtraction(s, file, options.destination, {}, options.password);
+        const auto result = ExtractToDestination(s, file, options, {});
         if (!result || result->outcome != ops::ArchiveOutcome::Failed ||
             (!app::IsArchivePasswordFailure(*result) &&
              result->error.find(L"Cannot open encrypted archive") == std::wstring::npos)) return;
@@ -422,7 +435,7 @@ void ExtractArchiveSelection(AppState& s, bool all) {
             picker.initial_path = path;
             return PickPulsePath(s, owner, std::move(picker), path);
         })) return;
-    RunExtraction(s, file, options.destination, selected, options.password);
+    ExtractToDestination(s, file, options, selected);
 }
 void HandleArchiveResult(AppState& s, LPARAM payload) {
     std::unique_ptr<Result> result(reinterpret_cast<Result*>(payload));

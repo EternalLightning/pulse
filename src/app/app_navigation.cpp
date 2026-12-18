@@ -211,13 +211,13 @@ std::wstring ProjectSearchRoot(AppState& s) {
     return fs::IsVirtualPath(tab->current_path) ? L"" : tab->current_path;
 }
 
-void OpenWorkspace(AppState& s, int index) {
+void OpenWorkspace(AppState& s, int index, bool force_new_tab) {
     if (index < 0 || index >= static_cast<int>(s.places.workspaces.size())) return;
     const app::Workspace w = s.places.workspaces[static_cast<size_t>(index)];
     s.places.active_workspace = index;
     const std::wstring root = fs::NormalizePath(w.root);
     size_t found = static_cast<size_t>(-1);
-    for (size_t i = 0; i < s.window_tabs.items.size(); ++i) {
+    for (size_t i = 0; !force_new_tab && i < s.window_tabs.items.size(); ++i) {
         const app::Tab* folder = s.window_tabs.items[i]->ActiveFolder();
         if (!folder || folder->current_path.empty()) continue;
         if (_wcsicmp(fs::NormalizePath(folder->current_path).c_str(), root.c_str()) == 0) {
@@ -1049,6 +1049,7 @@ void ApplyProjectedLaunchedFileSelection(AppState& s, app::Tab& tab) {
 }
 
 void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, PathLoadReason reason) {
+    tab.pending_image_view = false;
     const auto retained_snapshot = reason == PathLoadReason::SearchInput ? tab.snapshot : nullptr;
     const auto retained_content = reason == PathLoadReason::SearchInput ? tab.content_results : nullptr;
     const auto retained_path = reason == PathLoadReason::SearchInput ? tab.snapshot_path : std::wstring{};
@@ -1219,6 +1220,8 @@ void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, Path
             s.appPrefs.folder_views.SetColumns(normalized, tab.details_column_dividers);
         else tab.details_column_dividers = {};
         const auto saved = s.appPrefs.folder_views.Find(normalized);
+        tab.pending_image_view = !saved && reason != PathLoadReason::RestoreSession &&
+            s.appPrefs.image_folder_view != 0 && !normalized.empty() && !fs::IsVirtualPath(normalized);
         const auto mode = saved.value_or(reason == PathLoadReason::RestoreSession
             ? tab.view_mode : ui::ViewMode::Details);
         // Migrate older sessions/workspaces so returning later keeps their mode.
@@ -1371,6 +1374,19 @@ void CancelTransferredListing(AppState& s, const app::Tab& tab) {
     CancelUnsharedListing(s, tab);
 }
 
+static void ApplyImageFolderView(AppState& s, app::Tab& tab, const app::WorkResult& res) {
+    if (!tab.pending_image_view || res.flat || !res.snapshot) return;
+    if (res.final) tab.pending_image_view = false;
+    if (s.appPrefs.folder_views.Find(tab.current_path)) return;
+    const auto choice = res.image_folder ? s.appPrefs.image_folder_view : 0;
+    const auto mode = choice == 2 ? ui::ViewMode::ExtraLargeIcons :
+        choice == 1 ? ui::ViewMode::LargeIcons : ui::ViewMode::Details;
+    if (mode == tab.view_mode) return;
+    tab.view_mode = mode;
+    tab.file_groups.Reset();
+    ++tab.view_generation;
+}
+
 void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
     if (Panes(s).empty()) return;
     if (!res.final) {
@@ -1383,6 +1399,7 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
                 res.folder_sort != app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode) || !res.snapshot) return;
             std::vector<std::wstring> names;
             std::wstring focus;
+            ApplyImageFolderView(s, *tab, res);
             tab->SetSnapshot(tab->PrepareEntrySnapshot(res.snapshot, names, focus));
             tab->loading = false;
             tab->applied_generation = res.generation;
@@ -1482,6 +1499,7 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
                         s.places.SetRecentKind(entry.full_path, item_kind);
                 }
             }
+            ApplyImageFolderView(s, *tab, res);
             tab->SetSnapshot(tab->PrepareEntrySnapshot(res.snapshot, pendingNames, pendingFocus));
             if (!retry_renames.empty()) tab->held_renames = retry_renames;
             if (!res.projection_only && tab->git_root != res.git_root) {
@@ -2292,15 +2310,14 @@ void OpenSelected(AppState& s) {
     if (indices.size() == 1) {
         const fs::DirEntry& e = tab->EntryAt(static_cast<size_t>(indices[0]));
         if (e.change_record_only) return;
-        if (!e.link_target.empty()) {
-            if (e.link_target_is_dir) NavigateTo(s, e.link_target, motion);
-            else {
-                s.ops.OpenWith(e.link_target);
-                RecordRecentOpen(s, e.link_target, app::PlaceItemKind::File);
-            }
+        // Only follow directory links here. The Shell needs the original file
+        // shortcut to preserve its arguments, working directory and show state.
+        if (e.link_target_is_dir && !e.link_target.empty()) {
+            NavigateTo(s, e.link_target, motion);
             return;
         }
         std::wstring full = EntryFullPath(*tab, indices[0]);
+        if (full.empty()) return;
         if (fs::IsLibraryPath(std::wstring(fs::kLibraryPrefix) + full))
             NavigateTo(s, std::wstring(fs::kLibraryPrefix) + full, motion);
         else if (e.is_dir) NavigateTo(s, full, motion);
@@ -2314,14 +2331,7 @@ void OpenSelected(AppState& s) {
     for (int index : indices) {
         const fs::DirEntry& e = tab->EntryAt(static_cast<size_t>(index));
         if (e.change_record_only) continue;
-        if (!e.link_target.empty()) {
-            if (!e.link_target_is_dir) {
-                s.ops.OpenWith(e.link_target);
-                RecordRecentOpen(s, e.link_target, app::PlaceItemKind::File);
-            }
-            continue;
-        }
-        if (e.is_dir) continue;
+        if (e.is_dir || (e.link_target_is_dir && !e.link_target.empty())) continue;
         std::wstring full = EntryFullPath(*tab, index);
         if (!full.empty()) {
             OpenFileInCurrentView(s, full);

@@ -15,6 +15,8 @@ struct ArchiveExtractOptions {
     std::wstring destination;
     std::wstring password;
     bool create_folder = true;
+    std::wstring folder_name;
+    bool open_after_extract = false;
 };
 std::wstring SuggestedArchiveFolder(const std::wstring& archive_path);
 

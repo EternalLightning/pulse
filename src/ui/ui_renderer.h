@@ -742,6 +742,7 @@ struct WindowViewModel {
     bool settings_list_zebra_rows = true;
     bool settings_list_size_bar = false;
     bool settings_auto_folder_size = true;
+    int settings_image_folder_view = 1;
     int settings_folder_sort = 0; // 0 folders first, 1 follow direction, 2 mixed
     bool settings_open_folders = false;
     bool settings_take_over_win_e = false;
@@ -954,6 +955,7 @@ struct HitTestResult {
         SettingsDensity,
         SettingsTextRender,
         SettingsFolderSort,
+        SettingsImageFolderView,
         SettingsLanguage,
         SettingsIndexVolume,
         SettingsIndexAction,
@@ -1112,7 +1114,7 @@ public:
                              ViewMode mode = ViewMode::Details) const;
     D2D1_RECT_F PaneListRect(const PaneViewModel& vm, const D2D1_RECT_F& pane_bounds) const;
     D2D1_RECT_F FilterBoxRect(const D2D1_RECT_F& pane_bounds,
-                              float expand = 1.0f) const;
+                              float expand = 1.0f, bool recycle = false) const;
     D2D1_RECT_F PaneSplitButtonRect(const D2D1_RECT_F& pane_bounds) const;
     D2D1_RECT_F PaneHeaderTextRect(const D2D1_RECT_F& pane_bounds) const;
     D2D1_RECT_F PaneMediumIconsRect(const D2D1_RECT_F& pane_bounds,
@@ -1134,7 +1136,7 @@ public:
     bool ColumnStripHScrollRects(const ColumnStripLayout& layout, D2D1_RECT_F& track,
                                  D2D1_RECT_F& thumb) const;
     D2D1_RECT_F FilterEditRect(const D2D1_RECT_F& pane_bounds,
-                               float expand = 1.0f, bool has_text = false) const;
+                               float expand = 1.0f, bool has_text = false, bool recycle = false) const;
     D2D1_RECT_F FilterClearRect(const D2D1_RECT_F& pane_bounds, float expand) const;
 
     bool BeginDetailsPreviewPan(float x, float y);
@@ -1287,6 +1289,7 @@ public:
     D2D1_RECT_F SplitCommandRect(float w) const;
     void DrawAddressSearchChrome(const WindowViewModel& vm, float w, const Theme& theme);
     float NewButtonWidthPx(bool compact) const;
+    float EmptyRecycleButtonWidthPx(bool recycle) const;
 
     // One placed breadcrumb segment (after left-truncation to fit the bar).
     struct BreadcrumbPlaced {

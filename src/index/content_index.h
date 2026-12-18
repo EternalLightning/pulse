@@ -11,10 +11,12 @@
 namespace pulse::index {
 enum class ContentAgentMode { Instant, LegacyWriter, Observer };
 struct ContentIndexRoot {
+    bool operator==(const ContentIndexRoot&) const = default;
     std::wstring path;
     text::Encoding encoding = text::Encoding::Auto;
 };
 struct ContentIndexConfig {
+    bool operator==(const ContentIndexConfig&) const = default;
     std::vector<ContentIndexRoot> roots;
     std::vector<std::wstring> excluded_directories{L".git", L"node_modules", L"target", L"build", L"dist"};
     std::vector<std::wstring> excluded_paths;

@@ -72,6 +72,18 @@ bool ParseRecoveryEntry(const json::Value& doc, RecoveryEntry& entry) {
     return entry.sequence != 0 && !entry.request.sources.empty();
 }
 
+std::optional<l10n::StringId> RecoveryBlockReason(const RecoveryEntry& entry) {
+    const auto& request = entry.request;
+    if (entry.outcome_unknown) return l10n::StringId::PermissionOperationOutcomeUnknown;
+    if (entry.was_active && IsDeleteOperation(request.type)) return l10n::StringId::DeleteRecoveryPartial;
+    if (entry.was_active && (request.type == OpType::Rename || request.type == OpType::BatchRename))
+        return l10n::StringId::RenameRecoveryUnverified;
+    if (request.is_undo && IsMutationOperation(request.type)) return l10n::StringId::OperationUndoReservationMissing;
+    // A matching .pulse-copy/.pulse-backup name is not ownership proof.
+    if (entry.was_active && !request.dest_dir.empty()) return l10n::StringId::TemporaryRecoveryUnverified;
+    return std::nullopt;
+}
+
 } // namespace
 
 struct OpsManager::JournalState {
@@ -156,10 +168,10 @@ RecoverySnapshot OpsManager::PendingRecovery() const {
     std::lock_guard<std::mutex> lock(mutex_);
     RecoverySnapshot result;
     result.entries = pending_recovery_;
-    result.has_uncertain_destructive = std::any_of(
-        result.entries.begin(), result.entries.end(), [](const RecoveryEntry& entry) {
-            return entry.was_active && IsDeleteOperation(entry.request.type);
-        });
+    for (const auto& entry : result.entries) {
+        if (entry.was_active && IsDeleteOperation(entry.request.type)) result.has_uncertain_destructive = true;
+        if (!scheduled_recovery_.contains(entry.sequence) && !RecoveryBlockReason(entry)) ++result.retryable_count;
+    }
     return result;
 }
 
@@ -170,36 +182,9 @@ bool OpsManager::RetryRecovery() {
         if (!accepting_) return false;
         for (const auto& recovery : pending_recovery_) {
             if (scheduled_recovery_.contains(recovery.sequence)) continue;
-            if (recovery.outcome_unknown) {
+            if (const auto reason = RecoveryBlockReason(recovery)) {
                 all_retryable = false;
-                status_.last_error = l10n::Get(l10n::StringId::PermissionOperationOutcomeUnknown);
-                status_.summary = status_.last_error; status_.phase = OpPhase::Failed;
-                continue;
-            }
-            if (recovery.was_active && IsDeleteOperation(recovery.request.type)) {
-                all_retryable = false;
-                status_.last_error = l10n::Get(l10n::StringId::DeleteRecoveryPartial).c_str();
-                status_.summary = status_.last_error; status_.phase = OpPhase::Failed;
-                continue;
-            }
-            if (recovery.was_active && (recovery.request.type == OpType::Rename ||
-                recovery.request.type == OpType::BatchRename)) {
-                all_retryable = false;
-                status_.last_error = l10n::Get(l10n::StringId::RenameRecoveryUnverified).c_str();
-                status_.summary = status_.last_error; status_.phase = OpPhase::Failed;
-                continue;
-            }
-            if (recovery.request.is_undo && IsMutationOperation(recovery.request.type)) {
-                all_retryable = false;
-                status_.last_error = l10n::Get(l10n::StringId::OperationUndoReservationMissing);
-                status_.summary = status_.last_error; status_.phase = OpPhase::Failed;
-                continue;
-            }
-            // A matching .pulse-copy/.pulse-backup name is not ownership proof.
-            // Recovery that first requires destructive reconciliation stops.
-            if (recovery.was_active && !recovery.request.dest_dir.empty()) {
-                all_retryable = false;
-                status_.last_error = l10n::Get(l10n::StringId::TemporaryRecoveryUnverified).c_str();
+                status_.last_error = l10n::Get(*reason);
                 status_.summary = status_.last_error;
                 status_.phase = OpPhase::Failed;
                 continue;

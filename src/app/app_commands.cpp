@@ -687,7 +687,7 @@ static void ShowDirectorySyncDropdown(AppState& s) {
     const float left = s.renderer.EffectiveSidebarWidth(width);
     const auto layout = ui::MakeToolbarLayout(width, s.scale, s.renderer.TitleBarHeight(),
         s.renderer.Margin(), s.renderer.NewButtonWidthPx(width - left < 600 * s.scale), left,
-        s.pane ? s.pane->filter_expand : 0.0f, false, false, s.appPrefs.toolbar_order);
+        s.pane ? s.pane->filter_expand : 0.0f, false, 0.0f, s.appPrefs.toolbar_order);
     const auto button = std::find_if(layout.placed_commands.begin(), layout.placed_commands.end(),
         [](const auto& placement) { return placement.command == app::CmdDirectorySync; });
     const auto bounds = button == layout.placed_commands.end() ? layout.overflow : button->bounds;
@@ -741,6 +741,20 @@ void ToggleFileGroup(AppState& s, int group) {
 }
 
 void DispatchMenuCommand(AppState& s, int cmd) {
+    switch (cmd) {
+    case app::CmdNewWindow: {
+        const auto* tab = ActiveTab(s);
+        ResolvedOpenTarget target;
+        target.folder = tab && !IsSettingsTab(tab) ? tab->current_path : app::MakeHomePath();
+        target.this_pc = target.folder.empty();
+        PostOpenFolderInNewWindow(s, target);
+        return;
+    }
+    case app::CmdNewTab: NewTab(s, NewTabPath(s)); return;
+    case app::CmdTabClose: CloseActiveTab(s); return;
+    case app::CmdBack: GoBack(s); return;
+    default: break;
+    }
     if (cmd >= app::kToolbarProgramCommandFirst && cmd < app::kToolbarProgramCommandEnd) {
         if (const auto* program = app::FindToolbarProgram(s.appPrefs.toolbar_programs, cmd)) {
             const auto* tab = ActiveTab(s);
@@ -1644,7 +1658,7 @@ void ShowNewDropdown(AppState& s) {
     if (anchor.right <= anchor.left) {
         const float width = static_cast<float>(s.compositor.Width());
         const auto layout = ui::MakeToolbarLayout(width, s.scale, s.renderer.TitleBarHeight(), s.renderer.Margin(),
-            s.renderer.NewButtonWidthPx(true), s.renderer.EffectiveSidebarWidth(width), 0, false, false, s.appPrefs.toolbar_order);
+            s.renderer.NewButtonWidthPx(true), s.renderer.EffectiveSidebarWidth(width), 0, false, 0.0f, s.appPrefs.toolbar_order);
         anchor = layout.overflow;
     }
     POINT pt{static_cast<LONG>(anchor.left), static_cast<LONG>(anchor.bottom)};
@@ -1683,7 +1697,7 @@ void ShowSplitDropdown(AppState& s, int pane_index) {
     const float left = s.renderer.EffectiveSidebarWidth(width);
     const auto layout = ui::MakeToolbarLayout(width, s.scale, s.renderer.TitleBarHeight(), s.renderer.Margin(),
         s.renderer.NewButtonWidthPx(width-left < 600*s.scale), left,
-        s.pane ? s.pane->filter_expand : 0.0f, false, false, s.appPrefs.toolbar_order);
+        s.pane ? s.pane->filter_expand : 0.0f, false, 0.0f, s.appPrefs.toolbar_order);
     auto anchor = layout.commands[6].right > layout.commands[6].left ? layout.commands[6] : layout.overflow;
     if (pane_index >= 0) {
         const auto vm = BuildVm(s);
@@ -2055,7 +2069,7 @@ void ShowSortDropdown(AppState& s) {
     const float left = s.renderer.EffectiveSidebarWidth(width);
     const auto layout = ui::MakeToolbarLayout(width,s.scale,s.renderer.TitleBarHeight(),s.renderer.Margin(),
         s.renderer.NewButtonWidthPx(width-left < 600*s.scale),left,(s.pane ? s.pane->filter_expand : 0.0f),
-        IsArchiveView(tab->current_path),IsRecycleTab(tab),s.appPrefs.toolbar_order);
+        IsArchiveView(tab->current_path),s.renderer.EmptyRecycleButtonWidthPx(IsRecycleTab(tab)),s.appPrefs.toolbar_order);
     POINT anchor{static_cast<LONG>(layout.sort.left),static_cast<LONG>(layout.sort.bottom)};
     ClientToScreen(s.hwnd,&anchor);
     auto items = app::BuildSortMenu(options);
@@ -2074,7 +2088,7 @@ void ShowGroupDropdown(AppState& s) {
     const float width = static_cast<float>(s.compositor.Width());
     const float left = s.renderer.EffectiveSidebarWidth(width);
     const auto layout = ui::MakeToolbarLayout(width,s.scale,s.renderer.TitleBarHeight(),s.renderer.Margin(),
-        s.renderer.NewButtonWidthPx(width-left < 600*s.scale),left,(s.pane ? s.pane->filter_expand : 0.0f),false,false,s.appPrefs.toolbar_order);
+        s.renderer.NewButtonWidthPx(width-left < 600*s.scale),left,(s.pane ? s.pane->filter_expand : 0.0f),false,0.0f,s.appPrefs.toolbar_order);
     POINT anchor{static_cast<LONG>(layout.group.left),static_cast<LONG>(layout.group.bottom)};
     ClientToScreen(s.hwnd,&anchor);
     const auto items = app::BuildGroupingMenu(tab->group_mode, tab->group_direction, true, FileGroupCollapseState(s));
@@ -2095,7 +2109,7 @@ void ShowToolbarMore(AppState& s) {
     const auto command_context = BuildCommandContext(s);
     const auto layout=ui::MakeToolbarLayout(width,s.scale,s.renderer.TitleBarHeight(),s.renderer.Margin(),
         s.renderer.NewButtonWidthPx(width-left < 600*s.scale),left,s.pane ? s.pane->filter_expand : 0.0f,
-        IsArchiveView(tab->current_path),IsRecycleTab(tab),s.appPrefs.toolbar_order);
+        IsArchiveView(tab->current_path),s.renderer.EmptyRecycleButtonWidthPx(IsRecycleTab(tab)),s.appPrefs.toolbar_order);
     if (!layout.has_overflow) { ShowCommandCustomization(s); return; }
     auto items = app::BuildToolbarOverflowMenu(s.appPrefs.toolbar_order, layout, command_context,
         static_cast<int>(LayoutOf(s)), s.appPrefs.toolbar_programs);

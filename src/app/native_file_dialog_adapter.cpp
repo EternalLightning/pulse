@@ -4,6 +4,7 @@
 
 #include "native_file_dialog_adapter.h"
 #include "../common/file_dialog_bridge_bypass.h"
+#include "../common/system_picker_host.h"
 
 #include <objbase.h>
 #include <UIAutomation.h>
@@ -116,7 +117,7 @@ bool ProcessTimes(HANDLE process, FILETIME& created) {
     return GetProcessTimes(process, &created, &exited, &kernel, &user) != FALSE;
 }
 
-bool WindowIdentity(NativeFileDialog& dialog, std::wstring& reason) {
+bool WindowIdentity(NativeFileDialog& dialog, bool system_picker_only, bool& system_picker, std::wstring& reason) {
     const HWND window = dialog.window;
     if (!IsWindowVisible(window) || GetAncestor(window, GA_ROOT) != window || ClassName(window) != L"#32770")
         return Fail(reason, L"The source is not a visible standard top-level dialog.");
@@ -127,6 +128,8 @@ bool WindowIdentity(NativeFileDialog& dialog, std::wstring& reason) {
     Handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id)};
     if (!process.value || !ProcessTimes(process.value, dialog.process_created))
         return Fail(reason, L"The source process could not be verified.");
+    system_picker = dialog_bridge::IsSystemPickerHost(process.value);
+    if (system_picker_only && !system_picker) return Fail(reason, L"The dialog does not belong to Windows PickerHost.");
     TokenIdentity own, target;
     if (!ReadToken(GetCurrentProcess(), own) || !ReadToken(process.value, target))
         return Fail(reason, L"无法核实进程权限；保留原生对话框。");
@@ -245,6 +248,15 @@ std::wstring ButtonWord(std::wstring_view text) {
             result.push_back(static_cast<wchar_t>(std::towlower(text[index])));
     }
     return result;
+}
+
+bool OpenLabel(std::wstring_view word) {
+    return word == L"open" || word == L"打开" || word == L"開啟" || word == L"開啓";
+}
+
+bool PictureLabel(std::wstring_view word) {
+    return word == L"选择图片" || word == L"選擇圖片" || word == L"選取圖片" ||
+        word == L"choosepicture" || word == L"chooseapicture" || word == L"selectpicture";
 }
 
 bool AbsolutePath(std::wstring_view path) {
@@ -571,12 +583,13 @@ bool PostButtonCommand(const NativeFileDialog& dialog, HWND button, int identifi
 
 } // namespace
 
-bool InspectNativeFileDialog(HWND window, NativeFileDialog& dialog, std::wstring& reason) {
+bool InspectNativeFileDialog(HWND window, NativeFileDialog& dialog, std::wstring& reason, bool system_picker_only) {
     reason.clear();
     dialog = {};
     NativeFileDialog result;
     result.window = window;
-    if (!WindowIdentity(result, reason)) return false;
+    bool system_picker = false;
+    if (!WindowIdentity(result, system_picker_only, system_picker, reason)) return false;
     const Controls controls = FindControls(window);
     if (!IsSourceControl(controls.confirm, result, L"Button") ||
         !IsSourceControl(controls.cancel, result, L"Button") ||
@@ -592,15 +605,19 @@ bool InspectNativeFileDialog(HWND window, NativeFileDialog& dialog, std::wstring
         return Fail(reason, L"找不到已核实的标准文件名或目录输入框。");
     auto confirm = WindowText(controls.confirm);
     const auto word = ButtonWord(confirm);
+    result.title = WindowText(window);
     if (legacy) result.kind = NativeDialogKind::Folder;
     else if (word == L"save" || word == L"保存" || word == L"儲存") result.kind = NativeDialogKind::Save;
-    else if (word == L"open" || word == L"打开" || word == L"開啟" || word == L"開啓") result.kind = NativeDialogKind::Open;
+    else if (OpenLabel(word)) result.kind = NativeDialogKind::Open;
     else if (controls.direct && !controls.filter &&
         (word == L"selectfolder" || word == L"选择文件夹" || word == L"選擇資料夾" || word == L"選取資料夾"))
         result.kind = NativeDialogKind::Folder;
     else if (!word.empty() && controls.direct && controls.filter) {
         using Mode = dialog_bridge::NativeMode;
-        const auto mode = dialog_bridge::QueryNativeMode(result.process_id, result.window_thread_id, GetWindow(window, GW_OWNER));
+        // The system picker keeps its Open title when Settings customizes the
+        // commit button. Its unwrapped dialog has no bridge mode marker.
+        const auto mode = system_picker && controls.standard_filter && OpenLabel(ButtonWord(result.title)) && PictureLabel(word)
+            ? Mode::Open : dialog_bridge::QueryNativeMode(result.process_id, result.window_thread_id, GetWindow(window, GW_OWNER));
         if (mode == Mode::Unknown) return Fail(reason, L"无法可靠识别自定义确认按钮对应的文件对话框模式。");
         result.kind = mode == Mode::Open ? NativeDialogKind::Open : NativeDialogKind::Save;
         result.ok_button_label = std::move(confirm);
@@ -611,7 +628,6 @@ bool InspectNativeFileDialog(HWND window, NativeFileDialog& dialog, std::wstring
             !NativeFilters(controls.filter, result.kind, result.filters, result.filter_index))
             return Fail(reason, L"无法读取完整原生文件类型列表及选中项。");
     } else if (controls.filter) return Fail(reason, L"目录模式与文件类型控件不一致。");
-    result.title = WindowText(window);
     ComPtr<IUIAutomation> automation;
     std::wstring automation_reason;
     if (controls.address_toolbar || result.kind == NativeDialogKind::Open)

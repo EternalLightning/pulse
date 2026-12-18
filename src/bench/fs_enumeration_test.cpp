@@ -70,6 +70,25 @@ int RunCancellationCases() {
 
 int main(int argc, char** argv) {
     using namespace pulse::fs;
+    if (argc == 2 && std::strcmp(argv[1], "--entry-memory") == 0) {
+        std::vector<DirEntry> rows(100000);
+        auto& row = rows.front();
+        row.shell_id = L"id";
+        row.link_target = std::wstring(512, L'x');
+        auto copy = row;
+        copy.shell_id = L"other";
+        copy.link_target.clear();
+        auto moved = std::move(copy);
+        copy = row;
+        row.shell_id.clear();
+        const bool ok = sizeof(EntryText) == sizeof(void*) && moved.shell_id == L"other" &&
+            moved.link_target.empty() && copy.shell_id == L"id" && copy.link_target == row.link_target &&
+            row.link_target.Get().size() == 512 && rows.back().shell_id.empty();
+        std::cout << (ok ? "[PASS] " : "[FAIL] ") << "DirEntry bytes=" << sizeof(DirEntry)
+                  << " vector storage=" << rows.capacity() * sizeof(DirEntry)
+                  << " inline bytes saved per row=" << 5 * (sizeof(std::wstring) - sizeof(EntryText)) << '\n';
+        return ok ? 0 : 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--cancel-only") == 0) return RunCancellationCases();
     if (argc == 2 && std::strcmp(argv[1], "--fallback-only") == 0) return RunEnumerationFallbackCases();
     if (argc == 2 && std::strcmp(argv[1], "--paths-only") == 0) {

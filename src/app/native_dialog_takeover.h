@@ -14,13 +14,15 @@
 
 namespace pulse::app {
 
+enum class NativeDialogScope { Disabled, SystemPickerHost, All };
+
 class NativeDialogTakeover {
 public:
     NativeDialogTakeover() = default;
     ~NativeDialogTakeover();
     NativeDialogTakeover(const NativeDialogTakeover&) = delete;
     NativeDialogTakeover& operator=(const NativeDialogTakeover&) = delete;
-    bool Configure(bool enabled, bool dark, D2D1_COLOR_F accent, model::FileVisibility visibility,
+    bool Configure(NativeDialogScope scope, bool dark, D2D1_COLOR_F accent, model::FileVisibility visibility,
                    std::wstring pulse_folder = {}, bool verify_copies = false, bool zebra_rows = true);
     void Stop();
     // The integration fixture watches only its own child process.
@@ -31,7 +33,7 @@ public:
     struct Shared;
 
 private:
-    bool ConfigureImpl(bool enabled, bool dark, D2D1_COLOR_F accent, model::FileVisibility visibility,
+    bool ConfigureImpl(NativeDialogScope scope, bool dark, D2D1_COLOR_F accent, model::FileVisibility visibility,
                        std::wstring pulse_folder, DWORD source_process, bool verify_copies, bool zebra_rows);
     mutable std::mutex mutex_;
     std::shared_ptr<Shared> shared_;

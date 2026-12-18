@@ -17,9 +17,9 @@ std::wstring FileRowTooltip(const MainRenderer& renderer, const fs::DirEntry& en
                             const FileRowTooltipContext& context) {
     std::wstring tooltip = pulse::format::DriveDisplayName(entry);
     if (!entry.change_type_text.empty()) {
-        tooltip += L"  " + entry.change_type_text + L"  " + entry.full_path;
+        tooltip += L"  " + entry.change_type_text.Get() + L"  " + entry.full_path;
         if (!entry.change_old_path.empty() && entry.change_old_path != entry.full_path)
-            tooltip += L" (" + entry.change_old_path + L" → " + entry.full_path + L")";
+            tooltip += L" (" + entry.change_old_path.Get() + L" → " + entry.full_path + L")";
         return tooltip;
     }
     std::wstring full = entry.full_path;

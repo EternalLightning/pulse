@@ -53,12 +53,18 @@ struct PickerRequest {
     uint64_t revision = 0;
 };
 
+struct WatchGeneration {
+    uint32_t revision = 0;
+    NativeDialogScope scope = NativeDialogScope::Disabled;
+    bool operator==(const WatchGeneration&) const = default;
+};
+
 struct Session {
-    Session(NativeFileDialog dialog, uint64_t generation)
+    Session(NativeFileDialog dialog, WatchGeneration generation)
         : source(std::move(dialog)), generation(generation) {}
 
     const NativeFileDialog source;
-    const uint64_t generation;
+    const WatchGeneration generation;
     std::atomic<bool> finishing{false};
     std::atomic<bool> returned{false};
     std::mutex mutex;
@@ -103,7 +109,7 @@ struct NativeDialogTakeover::Shared {
     ~Shared() { if (wake) CloseHandle(wake); }
     const DWORD source_process;
     HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    std::atomic<uint64_t> generation{0};
+    std::atomic<WatchGeneration> generation{};
     std::atomic<bool> stopped{false};
     std::atomic<bool> watcher_failed{false};
     std::atomic<bool> ready{false};
@@ -115,12 +121,8 @@ struct NativeDialogTakeover::Shared {
 };
 
 namespace {
-bool IsEnabled(const NativeDialogTakeover::Shared& shared) {
-    return (shared.generation.load() & 1u) && !shared.stopped;
-}
-
 bool IsCurrent(const NativeDialogTakeover::Shared& shared, const Session& session) {
-    return !shared.stopped && shared.generation == session.generation && !session.finishing;
+    return !shared.stopped && shared.generation.load() == session.generation && !session.finishing;
 }
 
 HWND ForegroundForObservation(const NativeDialogTakeover::Shared& shared) {
@@ -323,10 +325,10 @@ void WatchDialogs(const std::shared_ptr<NativeDialogTakeover::Shared>& shared) {
         }
         picker_ready.notify_one();
     };
-    uint64_t observed_generation = 0;
+    WatchGeneration observed_generation;
     while (!shared->stopped && !shared->watcher_failed) {
-        const uint64_t generation = shared->generation.load();
-        const bool enabled = (generation & 1u) != 0;
+        const auto generation = shared->generation.load();
+        const bool enabled = generation.scope != NativeDialogScope::Disabled;
         if (generation != observed_generation) {
             candidate = nullptr;
             handled.clear();
@@ -337,7 +339,7 @@ void WatchDialogs(const std::shared_ptr<NativeDialogTakeover::Shared>& shared) {
             shared->ready = enabled;
         }
         if (session && session->returned) session.reset();
-        if (enabled && IsEnabled(*shared)) {
+        if (enabled && shared->generation.load() == generation && !shared->stopped) {
             std::erase_if(handled, [&](const auto& entry) {
                 return GetWindowThreadProcessId(entry.first, nullptr) != entry.second ||
                     (!IsWindowVisible(entry.first) && (!session || session->source.window != entry.first));
@@ -365,12 +367,13 @@ void WatchDialogs(const std::shared_ptr<NativeDialogTakeover::Shared>& shared) {
                 {
                     const AutomationApartment apartment;
                     if (FAILED(apartment.result)) { shared->watcher_failed = true; break; }
-                    recognized = InspectNativeFileDialog(source, dialog, reason);
+                    recognized = InspectNativeFileDialog(source, dialog, reason,
+                        generation.scope == NativeDialogScope::SystemPickerHost);
                 }
                 if (recognized) {
                     candidate = nullptr;
                     remember(source);
-                    if (ForegroundForObservation(*shared) == source && shared->generation == generation && IsEnabled(*shared)) {
+                    if (ForegroundForObservation(*shared) == source && shared->generation.load() == generation && !shared->stopped) {
                         session = std::make_shared<Session>(std::move(dialog), generation);
                         try { queue_picker(); }
                         catch (...) { session->returned = true; }
@@ -392,14 +395,14 @@ void WatchDialogs(const std::shared_ptr<NativeDialogTakeover::Shared>& shared) {
 
 NativeDialogTakeover::~NativeDialogTakeover() { Stop(); }
 
-bool NativeDialogTakeover::Configure(bool enabled, bool dark, D2D1_COLOR_F accent, model::FileVisibility visibility,
+bool NativeDialogTakeover::Configure(NativeDialogScope scope, bool dark, D2D1_COLOR_F accent, model::FileVisibility visibility,
                                      std::wstring pulse_folder, bool verify_copies, bool zebra_rows) {
-    return ConfigureImpl(enabled, dark, accent, visibility, std::move(pulse_folder), 0, verify_copies, zebra_rows);
+    return ConfigureImpl(scope, dark, accent, visibility, std::move(pulse_folder), 0, verify_copies, zebra_rows);
 }
 
 bool NativeDialogTakeover::StartForTesting(DWORD source_process) {
     if (!source_process || source_process == GetCurrentProcessId()) return false;
-    return ConfigureImpl(true, false, D2D1::ColorF(0x0078d4), {}, {}, source_process, false, true);
+    return ConfigureImpl(NativeDialogScope::All, false, D2D1::ColorF(0x0078d4), {}, {}, source_process, false, true);
 }
 
 bool NativeDialogTakeover::ReadyForTesting() const {
@@ -421,9 +424,10 @@ bool NativeDialogTakeover::ObserveForTesting(HWND source) {
     return SetEvent(shared_->wake) != FALSE;
 }
 
-bool NativeDialogTakeover::ConfigureImpl(bool enabled, bool dark, D2D1_COLOR_F accent, model::FileVisibility visibility,
+bool NativeDialogTakeover::ConfigureImpl(NativeDialogScope scope, bool dark, D2D1_COLOR_F accent, model::FileVisibility visibility,
                                          std::wstring pulse_folder, DWORD source_process, bool verify_copies, bool zebra_rows) {
     std::lock_guard owner(mutex_);
+    const bool enabled = scope != NativeDialogScope::Disabled;
     if (stopped_) return !enabled;
     if (shared_ && shared_->source_process != source_process) return false;
     if (!shared_ && !enabled) return true;
@@ -439,8 +443,9 @@ bool NativeDialogTakeover::ConfigureImpl(bool enabled, bool dark, D2D1_COLOR_F a
         shared_->appearance = {dark, visibility, accent, verify_copies, zebra_rows};
         if (!pulse_folder.empty()) shared_->pulse_folder = std::move(pulse_folder);
     }
-    if (enabled != IsEnabled(*shared_)) {
-        ++shared_->generation;
+    const auto current = shared_->generation.load();
+    if (scope != current.scope) {
+        shared_->generation.store({current.revision + 1, scope});
         SetEvent(shared_->wake);
     }
     return !enabled || !shared_->watcher_failed;

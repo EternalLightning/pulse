@@ -845,6 +845,8 @@ HRESULT WindowDropTarget::DragLeave() {
 HRESULT WindowDropTarget::Drop(IDataObject* obj, DWORD key_state, POINTL pt, DWORD* effect) {
     if (!effect) return E_POINTER;
     if (virtual_drop_active_) { *effect = DROPEFFECT_NONE; return S_OK; }
+    // Stop hover actions before asking the data object for formats, which can pump messages.
+    drag_allowed_ = DROPEFFECT_NONE;
     const DWORD allowed = *effect & (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
     std::vector<std::wstring> sources;
     const bool paths = allowed && ExtractHDropPaths(obj, sources);

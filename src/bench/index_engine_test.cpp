@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <chrono>
+#include <psapi.h>
 
 namespace pulse::index {
 struct UsnStreamTestAccess {
@@ -58,6 +59,69 @@ struct EngineTestAccess {
         ids = {0, 1, 3, 4};
         engine.PartialSortPage(ids, 2, 2, ResultSort::Size, false);
         return ids.size() == 4 && ids[2] == 1 && ids[3] == 4;
+    }
+
+    static bool CompactMetadataFixture() {
+        bool ok = true;
+        const auto check = [&](bool value, const char* label) {
+            std::cout << (value ? "[PASS] " : "[FAIL] ") << label << '\n';
+            ok &= value;
+        };
+        using Item = FolderSizeIndex::Item;
+        constexpr int32_t count = 500000, folders = 25000;
+        FolderSizeIndex sizes;
+        size_t reads = 0;
+        const auto read = [&](int32_t i) -> Item {
+            ++reads;
+            if (i == 0) return {-1, 0, true, true};
+            if (i < folders) return {(i - 1) / 10, 0, true, true};
+            return {i % folders, 4096, false, true};
+        };
+        PROCESS_MEMORY_COUNTERS before{}, after{};
+        const bool measured = GetProcessMemoryInfo(GetCurrentProcess(), &before, sizeof(before)) != FALSE;
+        const auto start = std::chrono::steady_clock::now();
+        const bool built = sizes.Build(count, read);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (measured && GetProcessMemoryInfo(GetCurrentProcess(), &after, sizeof(after)))
+            std::cout << "[METRIC] aggregate_us=" << std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()
+                << " peak_commit_delta=" << after.PeakPagefileUsage - before.PeakPagefileUsage << " reads=" << reads << '\n';
+        check(built && sizes.Get(0) == (count - folders) * 4096ULL && sizes.Get(folders - 1) == 19 * 4096ULL &&
+            !sizes.Get(folders), "mixed directory totals include descendants exactly once");
+        std::vector<Item> items{{4, 4, false, true}, {3, 0, true, true}, {4, 0, false, false},
+                                {-1, 0, true, true}, {1, 0, true, true}, {2, 8, false, true}};
+        const auto lookup = [&](int32_t i) { return items.at(i); };
+        check(sizes.Build(static_cast<int32_t>(items.size()), lookup) && sizes.Get(3) == 4 && sizes.Get(1) == 4 &&
+            sizes.Get(4) == 4 && !sizes.Get(0), "out-of-order parents, tombstones and disconnected files");
+        items[1].parent = 0;
+        check(!sizes.Build(static_cast<int32_t>(items.size()), lookup) && !sizes.Get(4),
+            "a file cannot be the parent of a live folder");
+        items = {{1, 0, true, true}, {2, 0, true, true}, {-1, 0, true, true},
+                 {0, UINT64_MAX, false, true}, {2, 1, false, true}};
+        check(!sizes.Build(static_cast<int32_t>(items.size()), lookup) && !sizes.Get(0),
+            "overflow while propagating a child folder invalidates all totals");
+        check(sizes.Build(0, lookup) && sizes.Valid() && !sizes.Get(0), "empty replacement drops old totals");
+
+        Node nodes[2]{};
+        const Attr attrs[] = {{0, 0}, {27, 1024}};
+        Engine engine;
+        engine.map_ = std::make_unique<Engine::MappedFile>();
+        engine.map_->n = 2;
+        engine.map_->nodes = nodes;
+        engine.map_->attrs = attrs;
+        engine.SetAttrLocked(1, attrs[1]);
+        check(engine.patches_.empty(), "unchanged attributes do not allocate a patch");
+        engine.SetAttrLocked(1, {28, 1024});
+        check(engine.AttrAt(1).mtime == 28 && engine.patches_.size() == 1, "timestamp-only changes survive");
+        engine.SetAttrLocked(1, attrs[1]);
+        check(engine.patches_.empty() && engine.AttrAt(1).mtime == 27, "restoring attributes retires an attribute-only patch");
+        engine.SetNameLocked(1, L"renamed.txt");
+        engine.SetMetaLocked(1, 0, 0);
+        engine.SetAttrLocked(1, {27, 15});
+        engine.SetAttrLocked(1, attrs[1]);
+        const auto* patch = engine.FindPatch(1);
+        check(patch && !patch->has_attr && engine.AttrAt(1).size == 1024 && engine.NameOf(1) == L"renamed.txt" &&
+            engine.NodeAt(1).parent == 0, "attribute rollback preserves a concurrent rename and move");
+        return ok;
     }
 
     static bool InvalidMemoryParentFixture() {
@@ -1165,6 +1229,8 @@ int MergeOrderTests() {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc > 1 && std::wstring_view(argv[1]) == L"--compact-metadata")
+        return EngineTestAccess::CompactMetadataFixture() ? 0 : 1;
     if (argc > 1 && std::wstring_view(argv[1]) == L"--merge-order-only") return MergeOrderTests();
     if (argc > 1 && std::wstring_view(argv[1]) == L"--offline-retention-only") {
         std::cout << std::unitbuf;
@@ -1196,6 +1262,8 @@ int wmain(int argc, wchar_t** argv) {
         return EngineTestAccess::OutstandingQueryFixture() ? 0 : 1;
     if (argc > 1 && std::wstring_view(argv[1]) == L"--exclusions-concurrency-only")
         return EngineTestAccess::ExclusionsConcurrencyFixture() ? 0 : 1;
+    if (argc > 1 && std::wstring_view(argv[1]) == L"--bulk-delta-only")
+        return EngineTestAccess::DeltaReplayFixture(true) ? 0 : 1;
     if (argc > 1 && std::wstring_view(argv[1]) == L"--delta-replay-only")
         return EngineTestAccess::DeltaReplayFixture() ? 0 : 1;
     if (argc > 1 && std::wstring_view(argv[1]) == L"--notify-modified-only") return EngineTestAccess::NotifyModifiedFixture() ? 0 : 1;

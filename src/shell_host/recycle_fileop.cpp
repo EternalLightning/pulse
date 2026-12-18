@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "recycle_fileop.h"
-#include "file_operations.h"
 #include <algorithm>
 
 namespace pulse::shell {
@@ -15,8 +14,7 @@ RecycleResult RecycleAuthorized(const std::vector<std::wstring>& paths,
     request.kind = ipc::ShellOperationKind::Recycle;
     for (size_t i = 0; i < paths.size(); ++i)
         request.items.push_back({paths[i], {}, expected_identities.empty() ? FileIdentity{} : expected_identities[i]});
-    const auto completed = ExecuteFileOperation(request, {cancelled, {},
-        [&](float, const std::wstring& path, size_t done, size_t total) { if (progress) progress(done, total, path); }});
+    const auto completed = ExecuteFileOperation(request, {cancelled, {}, progress});
     result.error = completed.hr; result.cancelled = completed.cancelled; result.failed_path = completed.failed_path;
     result.identity_mismatch = completed.hr == HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
     for (const auto& item : completed.items) {

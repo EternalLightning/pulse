@@ -69,7 +69,7 @@ HRESULT ListItems(IShellItem* folder, const std::wstring& path,
             row.is_dir = true;
         } else {
             // Apps and applets stay Shell objects even when backed by an EXE or shortcut.
-            row.full_path = std::wstring(kShellItemPrefix) + row.shell_id;
+            row.full_path = std::wstring(kShellItemPrefix) + row.shell_id.Get();
         }
         row.attrs = row.is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
         if (!row.shell_id.empty()) row.attrs |= FILE_ATTRIBUTE_READONLY;

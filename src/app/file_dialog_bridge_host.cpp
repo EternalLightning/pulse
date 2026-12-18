@@ -201,7 +201,7 @@ Validation ValidateSelection(const wire::Request& request, ui::FilePickerResult 
                     fs::DirEntry shortcut;
                     if (!ResolveLink(fs::NormalizePath(selected_path), shortcut, [&] { return cancelled.load(); }))
                         return result;
-                    selected_path = path::FriendlyPathText(shortcut.link_target);
+                    selected_path = path::FriendlyPathText(shortcut.link_target.Get());
                 }
                 if (cancelled || !CheckOpenFile(selected_path, request.options, cancelled)) return result;
             }

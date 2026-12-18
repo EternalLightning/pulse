@@ -54,10 +54,13 @@ size_t SnapshotStore::SnapshotBytes(const SnapshotPtr& snapshot) const {
     const auto heap_bytes = [inline_capacity = std::wstring{}.capacity()](const std::wstring& value) {
         return value.capacity() > inline_capacity ? (value.capacity() + 1) * sizeof(wchar_t) : 0;
     };
+    const auto optional_bytes = [&](const EntryText& text) {
+        return text.empty() ? size_t{} : sizeof(std::wstring) + heap_bytes(text.Get());
+    };
     for (const auto& entry : *snapshot) {
-        bytes += heap_bytes(entry.name) + heap_bytes(entry.full_path) + heap_bytes(entry.shell_id) +
-                 heap_bytes(entry.recycle_path) + heap_bytes(entry.change_type_text) +
-                 heap_bytes(entry.change_old_path) + heap_bytes(entry.link_target);
+        bytes += heap_bytes(entry.name) + heap_bytes(entry.full_path) + optional_bytes(entry.shell_id) +
+                 optional_bytes(entry.recycle_path) + optional_bytes(entry.change_type_text) +
+                 optional_bytes(entry.change_old_path) + optional_bytes(entry.link_target);
         if (byte_capacity_ && bytes > byte_capacity_) break;
     }
     return bytes;

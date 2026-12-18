@@ -61,6 +61,7 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
         segments(l.density_row, H::SettingsDensity);
         segments(l.text_render_row, H::SettingsTextRender);
         segments(l.folder_sort_row, H::SettingsFolderSort);
+        segments(l.image_view_row, H::SettingsImageFolderView);
         segments(l.wallpaper_blur_row, H::SettingsWallpaperBlur);
         add(l.wallpaper_choose, H::SettingsWallpaper, 0);
         add(l.wallpaper_clear, H::SettingsWallpaper, 1, -1, !vm.background_image.empty());

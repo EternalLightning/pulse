@@ -310,8 +310,8 @@ void ExecuteRequest(std::unique_ptr<Request> req) {
     if (req->type == REQ_AUTHORIZED_DELETE) {
         const auto result = pulse::shell::DeletePermanentAuthorized(req->sources, req->expected_identities,
             [id = req->id] { return g.cancel_id.load() == id; },
-            [id = req->id](size_t done, size_t total, const std::wstring& path) {
-                SendProgress(id, total ? static_cast<float>(done * 100.0 / total) : 0.0f, path, done, total);
+            [id = req->id](float percent, const std::wstring& path, size_t done, size_t total) {
+                SendProgress(id, percent, path, done, total);
             }, req->elevation_authorized, req->owner);
         const auto error = FAILED(result.error) && !result.cancelled
             ? pulse::format::FileOperationErrorText(result.error) + L" | " + result.failed_path : std::wstring{};
@@ -322,8 +322,8 @@ void ExecuteRequest(std::unique_ptr<Request> req) {
     if (req->type == REQ_AUTHORIZED_RECYCLE) {
         const auto result = pulse::shell::RecycleAuthorized(req->sources,
             [id = req->id] { return g.cancel_id.load() == id; },
-            [id = req->id](size_t done, size_t total, const std::wstring& path) {
-                SendProgress(id, total ? static_cast<float>(done * 100.0 / total) : 0.0f, path, done, total);
+            [id = req->id](float percent, const std::wstring& path, size_t done, size_t total) {
+                SendProgress(id, percent, path, done, total);
             }, req->expected_identities);
         const auto error = result.identity_mismatch
             ? l10n::Format(l10n::StringId::ShellUndoOutputChangedFormat, result.failed_path.c_str())

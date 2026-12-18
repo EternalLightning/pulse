@@ -9,6 +9,8 @@
 #include "fluent_components.h"
 #include "ui_compositor.h"
 #include "content_reveal_animation.h"
+#include "binary_transition.h"
+#include "edit_frame_scheduler.h"
 #include "smooth_scroll.h"
 #include "../ops/operation_conflict.h"
 #include "../ops/operation_status.h"
@@ -19,6 +21,7 @@
 
 namespace pulse::ops {
 struct DeleteConfirmation;
+struct RecoverySnapshot;
 }
 
 namespace pulse::ui {
@@ -139,6 +142,9 @@ private:
     bool dark_ = false;
     bool backdrop_enabled_ = false;
     bool detailed_ = false;
+    BinaryTransition disclosure_;
+    EditFrameScheduler disclosure_frames_;
+    void TickDisclosure(bool animate);
     bool positioned_ = false;
     bool cancel_requested_ = false;
     bool animations_enabled_ = false;
@@ -211,6 +217,7 @@ bool ShowRenameLockedDialog(HWND owner, const ops::OpStatus& status, bool dark,
     D2D1_COLOR_F accent, std::function<bool()> still_valid);
 
 ConfirmDialogSpec BuildDeleteConfirmationSpec(const ops::DeleteConfirmation& confirmation);
+ConfirmDialogSpec BuildRecoveryConfirmationSpec(const ops::RecoverySnapshot& recovery);
 bool ShowConfirmDialog(HWND owner, const ConfirmDialogSpec& spec, bool dark,
                        D2D1_COLOR_F accent);
 

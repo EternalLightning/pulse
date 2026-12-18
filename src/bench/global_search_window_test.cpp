@@ -282,7 +282,8 @@ int wmain(int argc, wchar_t** argv) {
     const bool storage_isolation_only = argc > 1 && std::wstring_view(argv[1]) == L"--storage-isolation-only";
     const bool mouse_only = argc > 1 && std::wstring_view(argv[1]) == L"--mouse-hit-test";
     const bool order_only = argc > 1 && std::wstring_view(argv[1]) == L"--result-order";
-    std::filesystem::path output = argc > 1 && std::wstring_view(argv[1]) != L"--routing-only" && !smooth_only && !storage_isolation_only && !appearance_only && !text_render_only && !mouse_only && !order_only
+    const bool idle_only = argc > 1 && std::wstring_view(argv[1]) == L"--idle-graphics";
+    std::filesystem::path output = argc > 1 && std::wstring_view(argv[1]) != L"--routing-only" && !smooth_only && !storage_isolation_only && !appearance_only && !text_render_only && !mouse_only && !order_only && !idle_only
         ? argv[1] : L"bench_data/global-search-window";
     int failed = 0;
     const auto check = [&](bool ok, const char* label) { std::cout << (ok ? "[PASS] " : "[FAIL] ") << label << '\n'; if (!ok) ++failed; };
@@ -894,6 +895,39 @@ int wmain(int argc, wchar_t** argv) {
         check(next_request > previous && shared_state.generation == next_request,
             "Hide invalidates the popup without resetting the owner's counter");
         const HWND popup = shared_state.hwnd;
+        if (idle_only && popup) {
+            check(shared_state.target && shared_state.release_graphics_at != 0, "hide schedules delayed graphics release");
+            window.Show(nullptr, false, 1, output.wstring());
+            SendMessageW(popup, WM_TIMER, pulse::kIdleGraphicsTimer, 0);
+            check(window.Visible() && shared_state.target && !shared_state.release_graphics_at,
+                  "reopening cancels the deadline and ignores stale timer messages");
+            SetWindowTextW(shared_state.edit, L"retained-query");
+            window.Hide();
+            const auto start = GetTickCount64();
+            SendMessageW(popup, WM_TIMER, pulse::kIdleGraphicsTimer, 0);
+            check(shared_state.target && !shared_state.graphics_idle, "an early timer cannot discard the new surface");
+            while (!shared_state.graphics_idle && GetTickCount64() - start < pulse::kIdleGraphicsDelayMs + 5000)
+                Pump(100);
+            const auto elapsed = GetTickCount64() - start;
+            std::cout << "[METRIC] hidden_ms=" << elapsed << '\n';
+            check(elapsed >= pulse::kIdleGraphicsDelayMs - 100 && shared_state.graphics_idle &&
+                  !shared_state.target && !shared_state.compositor.Dc() && !shared_state.brush &&
+                  !shared_state.write_factory && !shared_state.edit_format && !shared_state.order_menu &&
+                  !KillTimer(popup, pulse::kIdleGraphicsTimer),
+                  "a hidden popup releases composition, text and menu resources and stops its timer");
+            SendMessageW(popup, WM_SETTINGCHANGE, 0, 0);
+            SendMessageW(popup, WM_SIZE, SIZE_RESTORED, 0);
+            shared_state.Paint();
+            check(!shared_state.target, "hidden appearance and size messages do not recreate graphics");
+            check(window.Show(nullptr, true, 1, output.wstring()) && window.Visible() &&
+                  shared_state.target && shared_state.brush && shared_state.compositor.Dc() && shared_state.edit_format &&
+                  shared_state.query == L"retained-query" && shared_state.filenames == &shared_filenames &&
+                  shared_state.network == &shared_network && shared_state.hwnd == popup,
+                  "reopen restores graphics, edit text and borrowed client bindings");
+            shared_state.Paint();
+            check(shared_state.target && !shared_state.compositor.NeedsRecovery(), "first frame renders after idle");
+            window.Hide();
+        }
         PostMessageW(popup, pulse::kIndexResult, previous, 0);
         PostMessageW(popup, pulse::kNetworkResult, previous, 0);
         window.Shutdown();
@@ -901,7 +935,7 @@ int wmain(int argc, wchar_t** argv) {
         check(!PeekMessageW(&pending, popup, pulse::kIndexStatus, pulse::kNetworkResult, PM_REMOVE),
             "Shutdown drains queued search notifications before releasing the popup HWND");
     };
-    if (routing_only) {
+    if (routing_only || idle_only) {
         shared_lifecycle();
         check_sentinels();
         CoUninitialize();

@@ -19,6 +19,40 @@ namespace pulse::fs {
 
 enum DeviceAction : uint8_t { DeviceCut = 1, DeviceDelete = 2, DeviceRename = 4 };
 
+// Most rows have none of these strings. Reads never allocate storage for
+// the row, and copying a snapshot preserves independent values.
+class EntryText {
+public:
+    EntryText() = default;
+    EntryText(EntryText&&) noexcept = default;
+    EntryText& operator=(EntryText&&) noexcept = default;
+    EntryText(const EntryText& other) {
+        if (other.value_) value_ = std::make_unique<std::wstring>(*other.value_);
+    }
+    EntryText& operator=(const EntryText& other) {
+        if (this != &other) *this = EntryText(other);
+        return *this;
+    }
+    EntryText& operator=(std::wstring text) {
+        if (text.empty()) clear();
+        else if (value_) *value_ = std::move(text);
+        else value_ = std::make_unique<std::wstring>(std::move(text));
+        return *this;
+    }
+    void clear() noexcept { value_.reset(); }
+    bool empty() const noexcept { return !value_; }
+    const std::wstring& Get() const noexcept {
+        static const std::wstring blank;
+        return value_ ? *value_ : blank;
+    }
+    operator const std::wstring&() const noexcept { return Get(); }
+    bool operator==(const EntryText& other) const noexcept { return Get() == other.Get(); }
+    bool operator==(const std::wstring& other) const noexcept { return Get() == other; }
+
+private:
+    std::unique_ptr<std::wstring> value_;
+};
+
 struct DirEntry {
     std::wstring name;
     uint64_t size = 0;
@@ -30,17 +64,17 @@ struct DirEntry {
     bool cloud_recall = false;
     std::wstring full_path; // set when rows need their own parent; empty = parent+name
     DWORD ancestor_visibility = 0; // Hidden/protected state of a Flat View ancestor.
-    std::wstring shell_id; // Absolute Shell ID list for portable-device namespace items.
+    EntryText shell_id; // Absolute Shell ID list for portable-device namespace items.
     uint8_t pc_device = 0;
     uint8_t device_actions = 0;
-    std::wstring recycle_path; // $R payload when listing pulse:recycle; not a .lnk target
+    EntryText recycle_path; // $R payload when listing pulse:recycle; not a .lnk target
     bool change_record_only = false; // Historical deleted/moved-out item, never a file operation source.
-    std::wstring change_type_text;
+    EntryText change_type_text;
     bool change_deleted = false;
-    std::wstring change_old_path;
+    EntryText change_old_path;
     // Resolved .lnk target (empty = not a link or unresolvable). The fields
     // above always describe the .lnk file itself; these describe the target.
-    std::wstring link_target;
+    EntryText link_target;
     uint64_t link_target_size = 0;
     FILETIME link_target_mtime{};
     bool link_target_is_dir = false;

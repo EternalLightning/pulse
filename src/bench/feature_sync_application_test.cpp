@@ -440,7 +440,7 @@ int main(int argc, char** argv) {
         const auto network_entry = [&](const std::wstring& path) {
             for (size_t i = 0; i < tab->EntryCount(); ++i)
                 if (app::SameNetworkLocation(tab->EntryAt(i).full_path, path))
-                    return !tab->EntryAt(i).change_type_text.starts_with(L"\\\\?\\");
+                    return !tab->EntryAt(i).change_type_text.Get().starts_with(L"\\\\?\\");
             return false;
         };
         check(network_entry(kConnectServerPath) && network_entry(L"\\\\FixtureNAS\\Public") && !tab->loading,

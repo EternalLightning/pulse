@@ -80,6 +80,9 @@ int RunAnimationFixture(int argc, char** argv) {
     const bool keyboard_scroll = argc == 2 && std::string_view(argv[1]) == "--keyboard-scroll-only";
     const bool initial_selection = argc == 2 && std::string_view(argv[1]) == "--initial-selection-only";
     const bool column_scroll = argc == 2 && std::string_view(argv[1]) == "--column-scroll-only";
+    // These fixtures assert intermediate positions even on remote desktops
+    // where Windows disables client-area animations for the session.
+    if (page_scroll || keyboard_scroll || column_scroll) ui::NavigationMotionUiTest::EnableMotion(s.renderer);
     const bool column_navigation = argc == 2 && std::string_view(argv[1]) == "--column-navigation-only";
     const bool navigation_motion = argc == 2 && std::string_view(argv[1]) == "--navigation-motion-only";
     const bool settings_toolbar = argc == 2 && std::string_view(argv[1]) == "--settings-toolbar-only";

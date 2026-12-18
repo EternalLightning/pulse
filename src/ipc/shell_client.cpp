@@ -430,7 +430,7 @@ uint32_t ShellClient::Launch(const ShellLaunchRequest& request, LaunchReply repl
 
 uint32_t ShellClient::DeviceOperation(HWND window, const std::wstring& verb,
         const std::vector<std::wstring>& ids, const std::wstring& name, const std::wstring& folder,
-        uint32_t paste_sequence, const Owner& owner) {
+        uint32_t paste_sequence, const Owner& owner, const std::function<void(uint32_t)>& before_send) {
     if (ids.empty()) return 0;
     PayloadWriter writer;
     writer.PutU64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(window)));
@@ -439,7 +439,7 @@ uint32_t ShellClient::DeviceOperation(HWND window, const std::wstring& verb,
     writer.PutStringArray(ids);
     writer.PutString(folder);
     if (verb == L"paste") writer.PutU32(paste_sequence);
-    return Submit(REQ_DEVICE_OPERATION, writer.data(), {}, owner, verb == L"open" ? window : nullptr);
+    return Submit(REQ_DEVICE_OPERATION, writer.data(), before_send, owner, verb == L"open" ? window : nullptr);
 }
 
 void ShellClient::Cancel(uint32_t id) {
@@ -646,7 +646,7 @@ void ShellClient::ReaderThread() {
                     }
                 }
                 if (pending) Dispatch(h.request_id, true, [&](Callbacks& cb) {
-                    if (cb.device_done) cb.device_done(static_cast<HRESULT>(hr), std::move(folder), std::move(names));
+                    if (cb.device_done) cb.device_done(h.request_id, static_cast<HRESULT>(hr), std::move(folder), std::move(names));
                 });
             } else if (h.type == RSP_DONE) {
                 bool pending = false, deletion = false;

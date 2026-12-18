@@ -152,6 +152,27 @@ std::wstring OpenWorkingDirectory(const std::wstring& path) {
     return full.substr(0, separator == 2 && full[1] == L':' ? 3 : separator);
 }
 
+std::wstring ShortcutProgramDirectory(const std::wstring& path) {
+    const auto local = [](const std::wstring& value) {
+        return value.size() > 3 && value[2] == L'\\' && fs::DriveLetterOf(value) &&
+            !fs::IsRemoteLikeDrive(value);
+    };
+    if (!local(path)) return {};
+    ComPtr<IShellLinkW> link;
+    ComPtr<IPersistFile> file;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+        FAILED(link.As(&file)) || FAILED(file->Load(path.c_str(), STGM_READ))) return {};
+    // Do not resolve, repair or rewrite the link. Windows still opens it and
+    // honors a valid Start in field before using lpDirectory as a fallback.
+    std::wstring raw(32768, L'\0');
+    if (link->GetPath(raw.data(), static_cast<int>(raw.size()), nullptr, SLGP_RAWPATH) != S_OK) return {};
+    auto target = pulse::path::StripExtendedPathPrefix(raw.c_str());
+    if (!local(target) || _wcsicmp(PathFindExtensionW(target.c_str()), L".exe") != 0) return {};
+    const DWORD attrs = GetFileAttributesW(target.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    return OpenWorkingDirectory(target);
+}
+
 bool IsUnassociatedFile(const std::wstring& path) {
     const wchar_t* extension = PathFindExtensionW(path.c_str());
     if (!*extension) return false;
@@ -260,7 +281,7 @@ HRESULT Execute(const ipc::ShellLaunchRequest& request, HWND owner, ComPtr<IData
     for (const auto& original : paths) {
         const auto path = eject ? std::wstring{fs::DriveLetterOf(original), L':', L'\\'}
                                 : pulse::path::StripExtendedPathPrefix(original);
-        const auto directory = !eject && request.directory.empty() && request.executable.empty()
+        auto directory = !eject && request.directory.empty() && request.executable.empty()
             ? OpenWorkingDirectory(path) : request.directory;
         if (_wcsicmp(request.verb.c_str(), L"openas") == 0 || _wcsicmp(request.verb.c_str(), L"openwith") == 0) {
             SHELLEXECUTEINFOW chooser{sizeof(chooser)};
@@ -290,11 +311,15 @@ HRESULT Execute(const ipc::ShellLaunchRequest& request, HWND owner, ComPtr<IData
             : request.verb.empty() ? L"open" : request.verb.c_str();
         shell.lpFile = path.c_str();
         shell.lpParameters = request.parameters.empty() ? nullptr : request.parameters.c_str();
-        shell.lpDirectory = directory.empty() ? nullptr : directory.c_str();
         shell.nShow = SW_SHOWNORMAL;
         shell.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC | ((properties || eject) ? SEE_MASK_INVOKEIDLIST : 0);
         const bool ordinary_open = _wcsicmp(shell.lpVerb, L"open") == 0 &&
             request.executable.empty() && request.parameters.empty();
+        if (ordinary_open && request.directory.empty() && _wcsicmp(PathFindExtensionW(path.c_str()), L".lnk") == 0) {
+            auto fallback = ShortcutProgramDirectory(path);
+            if (!fallback.empty()) directory = std::move(fallback);
+        }
+        shell.lpDirectory = directory.empty() ? nullptr : directory.c_str();
         if (!ordinary_open || !IsUnassociatedFile(path)) {
             if (ShellExecuteExW(&shell)) continue;
             const HRESULT error = ShellError();

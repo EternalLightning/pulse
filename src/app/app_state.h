@@ -602,6 +602,15 @@ struct AppState : AppCoreOwner {
     HWND hwndRenameEdit = nullptr;
     int renameIndex = -1;
     bool renameIgnoreKillFocus = false;
+    std::wstring renameEditPath;
+    struct RenameStep {
+        uint64_t task = 0;
+        uint64_t tab = 0;
+        uint64_t navigation = 0;
+        int index = -1;
+        std::wstring path;
+        std::shared_ptr<std::atomic<uint32_t>> device_request;
+    } renameStep;
     bool renameClickCandidate = false;
     app::Pane* renameClickPane = nullptr;
     app::Tab* renameClickTab = nullptr;
@@ -655,6 +664,20 @@ struct AppState : AppCoreOwner {
     int springRow = -1;
     ULONGLONG springStart = 0;
     bool springEntered = false;
+
+    struct DragHoverTab {
+        uint64_t identity = 0;
+        uint64_t due = 0;
+    } dragHoverTab;
+
+    struct MiddleClick {
+        POINT start;
+        uint64_t tab_identity;
+        std::wstring path;
+        int workspace = -1;
+        int close_tab = -1;
+    };
+    std::optional<MiddleClick> middleClick;
 
     // Drag-out bookkeeping.
     bool dragPending = false;

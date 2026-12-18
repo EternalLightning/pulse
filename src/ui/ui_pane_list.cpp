@@ -296,11 +296,11 @@ D2D1_RECT_F MainRenderer::PaneListRect(const PaneViewModel& vm, const D2D1_RECT_
         PaneExtraTop(vm, scale_, pane_bounds.right - pane_bounds.left, compositor_), vm.view_mode);
 }
 
-D2D1_RECT_F MainRenderer::FilterBoxRect(const D2D1_RECT_F& pane_bounds, float expand) const {
+D2D1_RECT_F MainRenderer::FilterBoxRect(const D2D1_RECT_F& pane_bounds, float expand, bool recycle) const {
     const float width = pane_bounds.right;
     const float left = EffectiveSidebarWidth(width);
     return MakeToolbarLayout(width, scale_, title_bar_height_, margin_,
-        NewButtonWidthPx(width-left < 600*scale_), left, expand, false, false, toolbar_order_).filter;
+        NewButtonWidthPx(width-left < 600*scale_), left, expand, false, EmptyRecycleButtonWidthPx(recycle), toolbar_order_).filter;
 }
 
 D2D1_RECT_F MainRenderer::PaneViewButtonRect(const D2D1_RECT_F& pane_bounds,
@@ -352,8 +352,8 @@ D2D1_RECT_F MainRenderer::FilterClearRect(const D2D1_RECT_F& pane_bounds, float 
     return rc;
 }
 
-D2D1_RECT_F MainRenderer::FilterEditRect(const D2D1_RECT_F& pane_bounds, float expand, bool has_text) const {
-    D2D1_RECT_F rc = FilterBoxRect(pane_bounds, expand);
+D2D1_RECT_F MainRenderer::FilterEditRect(const D2D1_RECT_F& pane_bounds, float expand, bool has_text, bool recycle) const {
+    D2D1_RECT_F rc = FilterBoxRect(pane_bounds, expand, recycle);
     rc.left += 34.0f * scale_;
     rc.right -= (has_text ? 34.0f : 10.0f) * scale_;
     if (rc.right < rc.left + 24.0f * scale_) rc.right = rc.left + 24.0f * scale_;
@@ -396,6 +396,8 @@ MainRenderer::DetailsColumnLayout MainRenderer::DetailsColumns(
                 case ColumnKind::Size: width = automatic.size; break;
                 case ColumnKind::Cloud: width = 80.0f; break;
                 case ColumnKind::DateTaken: width = 166.0f; break;
+                case ColumnKind::Bitrate:
+                case ColumnKind::SampleRate:
                 case ColumnKind::Dimensions: width = 128.0f; break;
                 default: width = 96.0f; break;
                 }
@@ -1221,6 +1223,8 @@ MainRenderer::DetailsColumnLayout MainRenderer::DrawFileColumnHeader(
             break;
         case ColumnKind::Cloud:
         case ColumnKind::Dimensions:
+        case ColumnKind::Bitrate:
+        case ColumnKind::SampleRate:
         case ColumnKind::Duration:
         case ColumnKind::DateTaken: {
             const auto kind = columns.kinds[static_cast<size_t>(col)];
@@ -1624,7 +1628,7 @@ bool MainRenderer::DrawTruncatedName(const std::wstring& name, float x, float y,
     // Shape colored filenames in one layout. Splitting at the extension gives
     // each substring its own clipping/ellipsis and loses glyph positioning
     // across the boundary (including the dot's ink and the stem's last glyph).
-    // LumaText draws its one layout twice, clipped at the extension's caret.
+    // LumaText records both colours together, split at the extension's caret.
     bool drawn = false;
     if (visible_matches.empty() && !IsHighContrast()) {
         drawn = ext_at != std::wstring::npos
@@ -1899,6 +1903,8 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
     std::vector<int> paint_rows;
     const int paint_first = animate_items ? motion_first : startIdx;
     const int paint_last = animate_items ? motion_last : endIdx;
+    if (paint_first >= 0 && paint_last >= paint_first)
+        paint_rows.reserve(static_cast<size_t>(paint_last - paint_first + 1));
     for (int i = paint_first; i >= 0 && i <= paint_last; ++i) paint_rows.push_back(i);
     if (vm.file_group_positions) {
         for (size_t group = first_group; group < end_group; ++group) {
@@ -1924,19 +1930,19 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
             if (vm.content_results && !vm.content_results->Ready(static_cast<size_t>(source))) continue;
             const auto& entry = MakeVisibleEntry(vm, static_cast<size_t>(source));
             const auto& path = ItemReflowPath(vm, static_cast<size_t>(source), entry.path);
-            const auto key = path + L"\n" + entry.name;
+            auto key = path + L"\n" + entry.name;
             const auto bounds = layout.ItemRect(i);
-            const auto previous = reflow.BackgroundVisual(key, bounds, 0).bounds;
             const auto visible = [&](D2D1_RECT_F rc) {
                 return rc.right > viewport.left && rc.left < viewport.right &&
                     rc.bottom > viewport.top && rc.top < viewport.bottom;
             };
             const bool icon_rows = vm.view_mode == ViewMode::ExtraLargeIcons ||
                 vm.view_mode == ViewMode::LargeIcons || vm.view_mode == ViewMode::MediumIcons;
-            const bool wrap_rows = icon_rows && visible(bounds) && visible(previous);
+            const bool wrap_rows = icon_rows && visible(bounds) &&
+                visible(reflow.BackgroundVisual(key, bounds, 0).bounds);
             const float stripe = vm.view_mode == ViewMode::Details && list_zebra_ &&
                 layout.IsStripedRow(i) ? 1.0f : 0.0f;
-            motion_slots.push_back({key, bounds, source, wrap_rows, stripe});
+            motion_slots.push_back({std::move(key), bounds, source, wrap_rows, stripe});
         }
         if (vm.view_mode == ViewMode::Details && vm.date_groups) {
             const auto first = vm.file_group_positions ? vm.date_groups->begin() + first_group : first_group_at(motion_first);
@@ -1951,7 +1957,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         }
     }
     list_profile.Mark(profile::PaintPhase::ListSlots);
-    reflow.Begin(motion_slots, motion_context, viewport, settings_switch_now_, animate_items, scroll,
+    reflow.Begin(std::move(motion_slots), motion_context, viewport, settings_switch_now_, animate_items, scroll,
         visibleCount, preserve_scroll);
     reflow.SetRevision(vm.snapshot.get(), vm.filter_map.get(), visibleCount, revision);
     const uint64_t paint_revision = (icon_cache_.ContentRevision() * 1099511628211ull) ^
@@ -1969,6 +1975,14 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
     list_profile.Mark(profile::PaintPhase::ListColumns);
 
     paint_profile.Mark(profile::PaintPhase::ListSetup);
+    // The adjacent pages seed future reflows. Once the rows are at rest only
+    // the visible range needs presentation, hover keys and column drawing.
+    if (detailsView && animate_items && !reflow.Pending() && !vm.file_group_positions && !vm.content_results) {
+        std::erase_if(paint_rows, [&](int row) {
+            const auto cell = layout.ItemRect(row);
+            return cell.bottom < y || cell.top > y + h || cell.right < x || cell.left > x + w;
+        });
+    }
     // Background shades are sampled independently of cached icons/text. Their
     // target parity belongs to the row within its own group, not to the file.
     if (detailsView && list_zebra_ && !IsHighContrast()) {
@@ -1983,6 +1997,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         };
         reflow.PaintRemovedBackgrounds(dc, paint_shade);
         for (int i : paint_rows) {
+            if (!reflow.Pending() && !layout.IsStripedRow(i)) continue;
             const int source = vm.GroupedSourceIndex(i);
             if (source < 0 || (vm.content_results && !vm.content_results->Ready(static_cast<size_t>(source)))) continue;
             const auto cell = layout.ItemRect(i);
@@ -2062,6 +2077,10 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         }
     }
 
+    const bool media_columns = detailsView && std::any_of(detailsColumns.kinds.begin(),
+        detailsColumns.kinds.begin() + detailsColumns.count,
+        [](ColumnKind kind) { return model::IsMediaDetailsColumn(kind); });
+    std::optional<ListDateContext> date_context;
     uint32_t prefetch_pixels = 0;
     for (int i : paint_rows) {
         const D2D1_RECT_F cell = layout.ItemRect(i);
@@ -2078,6 +2097,9 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         const ListEntryView& e = MakeVisibleEntry(vm, static_cast<size_t>(src));
         const auto& path = ItemReflowPath(vm, static_cast<size_t>(src), e.path);
         const auto motion_key = path + L"\n" + e.name;
+        if (animate_items && !reflow.ShouldPaint(motion_key, cell)) continue;
+        if (!animate_items && (cell.right < x || cell.left > x + w ||
+            cell.bottom < y || cell.top > y + h)) continue;
         const auto row_key = std::to_wstring(painting_pane_) + L":" + vm.path + L":" +
             path + L":" + e.name + L":" + std::to_wstring(src);
         const auto fading = [&](const std::wstring& key) {
@@ -2086,9 +2108,6 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         };
         const bool cache_row = reflow.Pending() && src != vm.hover_index && !vm.IsRowSelected(src) &&
             src != vm.drop_target_index && !fading(row_key) && !fading(L"selection:" + row_key);
-        if (animate_items && !reflow.ShouldPaint(motion_key, cell)) continue;
-        if (!animate_items && (cell.right < x || cell.left > x + w ||
-            cell.bottom < y || cell.top > y + h)) continue;
         const GroupRowLayer group_clip(dc, layout, i, group_motion);
         if (reflow.Pending() && UsesThumbnails(vm.view_mode) && !e.record_only) {
             const auto icon = layout.IconRect(i);
@@ -2389,9 +2408,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
             };
             const auto secondary = brTextSecondary_->GetColor();
             std::vector<PreviewProperty> media_properties;
-            if (!e.is_dir && !e.record_only && HasMediaDetailsExtension(e.path) &&
-                std::any_of(detailsColumns.kinds.begin(), detailsColumns.kinds.begin() + detailsColumns.count,
-                    [](ColumnKind kind) { return model::IsMediaDetailsColumn(kind); })) {
+            if (media_columns && !e.is_dir && !e.record_only && HasMediaDetailsExtension(e.path)) {
                 thumbnail_cache_.Properties(e.path, e.attrs, vm.view_generation, e.modified_value,
                     e.size_value, media_properties, ThumbnailCache::Consumer::Main, false);
             }
@@ -2426,9 +2443,13 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
                     break;
                 }
                 case ColumnKind::Date: {
-                    const std::wstring date = list_smart_date_ && e.modified_value && !e.date_text.empty()
-                        ? SmartListDate(e.modified_value) : e.date_text;
-                    draw_detail_text(fit(date, avail), left, avail, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    if (list_smart_date_ && e.modified_value && !e.date_text.empty()) {
+                        if (!date_context) date_context.emplace();
+                        draw_detail_text(fit(SmartListDate(e.modified_value, *date_context), avail),
+                            left, avail, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    } else {
+                        draw_detail_text(fit(e.date_text, avail), left, avail, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    }
                     break;
                 }
                 case ColumnKind::Type: {
@@ -2483,11 +2504,15 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
                     break;
                 }
                 case ColumnKind::Dimensions:
+                case ColumnKind::Bitrate:
+                case ColumnKind::SampleRate:
                 case ColumnKind::Duration:
                 case ColumnKind::DateTaken: {
                     const auto kind = detailsColumns.kinds[static_cast<size_t>(col)];
                     using Id = l10n::StringId;
                     const auto expected = kind == ColumnKind::Dimensions ? Id::PreviewPropertyDimensions :
+                        kind == ColumnKind::Bitrate ? Id::PreviewPropertyBitrate :
+                        kind == ColumnKind::SampleRate ? Id::PreviewPropertySampleRate :
                         kind == ColumnKind::Duration ? Id::PreviewPropertyDuration : Id::PreviewPropertyDateTaken;
                     const auto property = std::find_if(media_properties.begin(), media_properties.end(),
                         [&](const auto& item) {

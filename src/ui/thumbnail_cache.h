@@ -102,6 +102,7 @@ private:
         uint32_t source_height = 0;
         std::wstring animation_identity;
         ipc::PreviewContentKind kind = ipc::PreviewContentKind::None;
+        bool grid_thumbnail = false;
         bool truncated = false;
         bool failed = false;
         bool retryable = false;
@@ -152,7 +153,8 @@ private:
     void SelectDetails(Consumer consumer, const std::wstring& identity, uint64_t generation);
     void CancelInterests(Consumer consumer, bool details_only);
     void QueueRequest(Request request, Consumer consumer);
-    void Trim();
+    void ScheduleIdleTrim();
+    void Trim(bool idle = false);
     void SetCacheBytes(size_t bytes) { cache_bytes_ = bytes; memory_charge_.SetBytes(bytes); }
     void StartWorkers();
     std::deque<Request>::iterator NextRequest(size_t lane, ULONGLONG now);
@@ -179,6 +181,7 @@ private:
     std::unordered_map<std::wstring, Pending> pending_;
     std::unordered_map<std::wstring, Item> items_;
     std::list<std::wstring> lru_;
+    ULONGLONG trim_due_ = 0;
     size_t cache_bytes_ = 0;
     ImageCacheCharge memory_charge_{ThumbnailImageBudget()};
     std::atomic<uint32_t> epoch_{1};

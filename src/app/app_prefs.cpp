@@ -198,6 +198,7 @@ std::wstring AppPrefs::ToJson() const {
     flag(L"list_zebra_rows", list_zebra_rows);
     flag(L"list_size_bar", list_size_bar);
     flag(L"auto_folder_size", auto_folder_size);
+    number(L"image_folder_view", image_folder_view);
     number(L"folder_sort_mode", folder_sort_mode >= 0 && folder_sort_mode <= 2 ? folder_sort_mode : 0);
     flag(L"show_hidden_files", show_hidden_files);
     flag(L"show_protected_os_files", show_protected_os_files);
@@ -297,7 +298,7 @@ bool AppPrefs::FromJson(const std::wstring& json, int legacy_terminal_panel_widt
     const int width = pulse::json::ExtractInt(doc, L"terminal_panel_width", legacy_terminal_panel_width);
     terminal_panel_width = width >= static_cast<int>(ui::kDetailsMinWidthDip) &&
         width <= static_cast<int>(ui::kPanelWidthMaxDip) ? width : legacy_terminal_panel_width;
-    close_last_tab_window = pulse::json::ExtractBool(doc, L"close_last_tab_window", false);
+    close_last_tab_window = pulse::json::ExtractBool(doc, L"close_last_tab_window", true);
     keep_running_on_close = pulse::json::ExtractBool(doc, L"keep_running_on_close", false);
     open_folders_in_pulse = pulse::json::ExtractBool(doc, L"open_folders_in_pulse", false);
     take_over_win_e = pulse::json::ExtractBool(doc, L"take_over_win_e", false);
@@ -308,7 +309,7 @@ bool AppPrefs::FromJson(const std::wstring& json, int legacy_terminal_panel_widt
     show_status_performance = pulse::json::ExtractBool(doc, L"show_status_performance", false);
     text_compare_enabled = pulse::json::ExtractBool(doc, L"text_compare_enabled", true);
     show_pinned_tab_names = pulse::json::ExtractBool(doc, L"show_pinned_tab_names", true);
-    new_tab_home = pulse::json::ExtractBool(doc, L"new_tab_home", false);
+    new_tab_home = pulse::json::ExtractBool(doc, L"new_tab_home", true);
     home_quick_access = {};
     if (const auto* home = doc.Find(L"home_quick_access"); home && home->kind == pulse::json::Kind::Object) {
         const int hidden = pulse::json::Int(home->Find(L"hidden"));
@@ -325,6 +326,8 @@ bool AppPrefs::FromJson(const std::wstring& json, int legacy_terminal_panel_widt
     list_zebra_rows = pulse::json::ExtractBool(doc, L"list_zebra_rows", true);
     list_size_bar = pulse::json::ExtractBool(doc, L"list_size_bar", false);
     auto_folder_size = pulse::json::ExtractBool(doc, L"auto_folder_size", true);
+    image_folder_view = pulse::json::ExtractInt(doc, L"image_folder_view", 1);
+    if (image_folder_view < 0 || image_folder_view > 2) image_folder_view = 1;
     folder_sort_mode = pulse::json::ExtractInt(doc, L"folder_sort_mode", 0);
     if (folder_sort_mode < 0 || folder_sort_mode > 2) folder_sort_mode = 0;
     search_pinyin = pulse::json::ExtractBool(doc, L"search_pinyin", false);
@@ -339,7 +342,8 @@ bool AppPrefs::FromJson(const std::wstring& json, int legacy_terminal_panel_widt
             if (entry.kind != pulse::json::Kind::Object) continue;
             const int command = pulse::json::Int(entry.Find(L"command"));
             const int shortcut_key = pulse::json::Int(entry.Find(L"key"), -1);
-            if (command <= 0 || command >= 6000 || shortcut_key < 0 || shortcut_key > 254 ||
+            if (command <= 0 || command >= 6000 || shortcut_key < 0 ||
+                (shortcut_key > 254 && !IsMouseGesture(static_cast<unsigned>(shortcut_key))) ||
                 std::any_of(command_shortcuts.begin(), command_shortcuts.end(),
                     [=](const auto& existing) { return existing.command == command; })) continue;
             command_shortcuts.push_back({command, {static_cast<unsigned>(shortcut_key),

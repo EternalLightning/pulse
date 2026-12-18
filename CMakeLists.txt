@@ -1503,7 +1503,7 @@ pulse_use_application_objects(pulse_frame_pacing_application_test)
 
 add_executable(pulse_image_cache_budget_test EXCLUDE_FROM_ALL
     src/bench/image_cache_budget_test.cpp src/ui/thumbnail_cache.cpp src/ui/thumbnail_disk_cache.cpp)
-target_link_libraries(pulse_image_cache_budget_test PRIVATE ole32 shell32 windowscodecs uuid)
+target_link_libraries(pulse_image_cache_budget_test PRIVATE ole32 shell32 windowscodecs uuid pulse_localization)
 
 add_executable(pulse_thumbnail_pipeline_test EXCLUDE_FROM_ALL
     src/bench/thumbnail_pipeline_test.cpp src/ui/thumbnail_cache.cpp src/ui/thumbnail_disk_cache.cpp)

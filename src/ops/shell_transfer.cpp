@@ -5,9 +5,12 @@
 #include "../common/file_operation_error.h"
 #include "../common/localization.h"
 #include "../common/path_utils.h"
+#include "../fs/drive_kind.h"
 #include "../fs/fs_enum.h"
 #include <array>
 #include <filesystem>
+#include <set>
+#include <unordered_set>
 
 namespace pulse::ops {
 namespace {
@@ -47,6 +50,20 @@ bool PlainDirectory(const WIN32_FILE_ATTRIBUTE_DATA& value) {
 }
 uint64_t Bytes(const WIN32_FILE_ATTRIBUTE_DATA& value) {
     return (static_cast<uint64_t>(value.nFileSizeHigh) << 32) | value.nFileSizeLow;
+}
+
+// Shell can report ERROR_NOT_SAME_DEVICE when the copy phase of a move
+// cannot create the target. Check the directory right without creating a file.
+bool MoveDestinationDenied(const TransferPlanEntry& entry) {
+    const auto parent = Parent(entry.destination);
+    if (!fs::DriveLetterOf(entry.source) || !fs::DriveLetterOf(parent) ||
+        fs::IsRemoteLikeDrive(entry.source) || fs::IsRemoteLikeDrive(parent)) return false;
+    const DWORD access = entry.directory ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE;
+    HANDLE directory = CreateFileW(parent.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (directory == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_ACCESS_DENIED;
+    CloseHandle(directory);
+    return false;
 }
 }
 
@@ -614,13 +631,20 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
             : item.choice == ConflictChoice::Replace ? ipc::ShellCollisionPolicy::Replace : ipc::ShellCollisionPolicy::KeepBoth;
         if (req.type == OpType::Copy && !req.is_undo && !shell_elevation_authorized_ && !verify_copies_.load() && can_batch(item)) {
             const auto parent = Parent(entry.destination);
+            const auto path_order = [](std::wstring_view a, std::wstring_view b) {
+                return CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
+                    b.data(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
+            };
+            std::set<std::wstring_view, decltype(path_order)> targets(path_order);
+            size_t remaining = ipc::kShellCopyBatchPathChars;
+            operation.items.reserve((std::min)(work.size() - i, ipc::kShellCopyBatchItems));
             size_t end = i;
             for (; end < work.size() && end - i < ipc::kShellCopyBatchItems; ++end) {
                 const auto& next = work[end];
-                if (!can_batch(next) || Parent(next.entry.destination) != parent ||
-                    std::any_of(operation.items.begin(), operation.items.end(), [&](const auto& previous) {
-                        return path::EqualInsensitive(previous.destination, next.entry.destination);
-                    })) break;
+                const auto chars = next.entry.source.size() + next.entry.destination.size();
+                if (!can_batch(next) || chars > remaining || Parent(next.entry.destination) != parent ||
+                    !targets.insert(next.entry.destination).second) break;
+                remaining -= chars;
                 operation.items.push_back({next.entry.source, next.entry.destination, next.entry.source_identity.identity, {}});
             }
             if (end > i + 1) {
@@ -681,10 +705,16 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         if (FAILED(static_cast<HRESULT>(result.hr))) {
             failure = static_cast<HRESULT>(result.hr);
             failed_path = result.failed_path.empty() ? entry.source : result.failed_path;
-            if (retryable_failure(item, failure, result.cancelled) &&
-                std::none_of(result.shell_items.begin(), result.shell_items.end(), [](const auto& value) {
-                    return SUCCEEDED(value.hr) && !value.skipped;
-                })) unstarted.push_back(entry);
+            const bool no_outputs = std::none_of(result.shell_items.begin(), result.shell_items.end(), [](const auto& value) {
+                return SUCCEEDED(value.hr) && !value.skipped;
+            });
+            if (no_outputs && failure == HRESULT_FROM_WIN32(ERROR_NOT_SAME_DEVICE) &&
+                req.type == OpType::Move && !req.is_undo && !shell_elevation_authorized_ && !cancelled() &&
+                entry.source_identity.Get() && MoveDestinationDenied(entry)) {
+                failure = COPYENGINE_E_ACCESS_DENIED_DEST;
+                failed_path = entry.destination;
+            }
+            if (no_outputs && retryable_failure(item, failure, result.cancelled)) unstarted.push_back(entry);
         } else if (state.state == TransferItemState::Incomplete && !cancelled()) fail(ERROR_GEN_FAILURE, entry.source);
         if (verify_copies_.load() && req.type == OpType::Copy && !cancelled() && SUCCEEDED(failure)) {
             SetStatus([](OpStatus& status) { status.phase = OpPhase::Verifying; });
@@ -769,6 +799,24 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
             : FAILED(failure) ? status.last_error : l10n::Get(l10n::StringId::OpCompleted);
         if (!cancelled() && SUCCEEDED(failure)) status.percent = 100.0f;
         outcome.phase = status.phase; outcome.failure_hr = status.failure_hr;
+        // Earlier attempts can still hold the old source open after a successful
+        // cross-volume move. Retire only the moved paths from those retry plans.
+        if (req.type == OpType::Move && !completed.sources.empty() && !incomplete_transfers_.empty()) {
+            const std::unordered_set<std::wstring_view> moved(completed.sources.begin(), completed.sources.end());
+            for (auto& pending : incomplete_transfers_) {
+                auto& remaining = pending.retry_transfer_plan;
+                const auto removed = std::erase_if(remaining, [&](const TransferPlanEntry& entry) {
+                    return moved.contains(entry.source);
+                });
+                if (removed && !remaining.empty()) {
+                    pending.req.sources.clear();
+                    for (const auto& entry : remaining) pending.req.sources.push_back(entry.source);
+                }
+            }
+            std::erase_if(incomplete_transfers_, [](const QueueItem& pending) {
+                return pending.retry_transfer_plan.empty();
+            });
+        }
         if (outcome.can_resume) {
             QueueItem continuation;
             continuation.req = req; continuation.seq = task_id;

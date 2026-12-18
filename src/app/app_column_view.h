@@ -23,6 +23,7 @@ void InvalidateColumnStripPath(AppState& s, const std::wstring& path,
                                fs::SnapshotPtr fresh = {});
 // Called for every worker result before pane handling.
 void NoteColumnStripResult(AppState& s, const app::WorkResult& res);
+std::wstring ColumnStripFolderAt(app::Tab& tab, int column_id, int row);
 // Empty for invalid/stale row hits; blank and file rows use the column's folder.
 std::wstring ColumnStripDropDirectory(app::Tab& tab, int column_id, int row = -1,
                                      std::wstring* row_path = nullptr);

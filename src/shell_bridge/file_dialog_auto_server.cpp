@@ -5,6 +5,7 @@
 #include "file_dialog_class_factory.h"
 #include "../common/file_dialog_registration.h"
 #include "../common/process_token_restriction.h"
+#include "../common/system_picker_host.h"
 #include "../ipc/picker_transport.h"
 
 #include <atomic>
@@ -112,7 +113,10 @@ extern "C" HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void** o
     if (!output) return E_POINTER;
     *output = nullptr;
     if (clsid != CLSID_FileOpenDialog && clsid != CLSID_FileSaveDialog) return CLASS_E_CLASSNOTAVAILABLE;
-    if (iid != IID_IUnknown && iid != IID_IClassFactory)
+    // PickerHost queries private dialog interfaces before Show. Preserve the
+    // entire native COM identity and let the desktop watcher handle its window.
+    static const bool system_picker = pulse::dialog_bridge::IsSystemPickerHost(GetCurrentProcess());
+    if (system_picker || (iid != IID_IUnknown && iid != IID_IClassFactory))
         return NativeFactory(clsid, CLSCTX_INPROC_SERVER, nullptr, iid, output);
     auto* factory = new (std::nothrow) Factory(clsid);
     if (!factory) return E_OUTOFMEMORY;

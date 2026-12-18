@@ -63,6 +63,7 @@ struct CommandDescriptor {
 };
 
 std::span<const CommandDescriptor> GetCommandCatalog();
+std::span<const CommandDescriptor> GetShortcutCatalog();
 const CommandDescriptor* FindCommandDescriptor(int command);
 bool IsCommandEnabled(int command, const CommandContext& context);
 std::wstring CommandShortcutText(const CommandShortcut& shortcut);
@@ -80,6 +81,7 @@ void ResetCommandShortcut(std::vector<CommandShortcutOverride>& overrides, int c
 // Exact modifier match. Text editors keep their existing, higher-priority input
 // handling; callers decide when a shortcut may be dispatched.
 int LookupCommandShortcut(unsigned key, bool ctrl, bool shift, bool alt);
+int LookupRenameShortcut(unsigned key, bool ctrl, bool shift, bool alt);
 ui::FluentMenuItem BuildCommandMenuItem(int command, const CommandContext& context);
 
 } // namespace pulse::app

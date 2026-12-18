@@ -12,7 +12,7 @@ struct PermanentDeleteResult {
 };
 inline PermanentDeleteResult DeletePermanentAuthorized(const std::vector<std::wstring>& paths,
     const std::vector<FileIdentity>& expected, const std::function<bool()>& cancelled,
-    const std::function<void(size_t, size_t, const std::wstring&)>& progress = {},
+    const FileProgress& progress = {},
     bool elevation_authorized = false, HWND owner = nullptr) {
     PermanentDeleteResult result;
     if (paths.empty() || (!expected.empty() && paths.size() != expected.size())) { result.error = E_INVALIDARG; return result; }
@@ -24,8 +24,7 @@ inline PermanentDeleteResult DeletePermanentAuthorized(const std::vector<std::ws
         if (!expected.empty() && !expected[i].Valid()) { result.error = E_INVALIDARG; return result; }
         request.items.push_back({paths[i], {}, expected.empty() ? FileIdentity{} : expected[i]});
     }
-    const auto completed = ExecuteFileOperation(request, {cancelled, {},
-        [&](float, const std::wstring& path, size_t done, size_t total) { if (progress) progress(done, total, path); }});
+    const auto completed = ExecuteFileOperation(request, {cancelled, {}, progress});
     result.error = completed.hr; result.cancelled = completed.cancelled; result.failed_path = completed.failed_path;
     for (const auto& item : completed.items) {
         if (FAILED(item.hr) || item.skipped) continue;

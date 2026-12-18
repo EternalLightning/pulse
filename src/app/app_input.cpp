@@ -22,6 +22,7 @@
 #include "app_network_locations.h"
 #include "app_column_view.h"
 #include "app_surface_scroll.h"
+#include "app_ui_schedule.h"
 #include "../ui/animation_clock.h"
 #include "pane_animations.h"
 #include "app_visual_animation.h"
@@ -73,6 +74,7 @@ using namespace pulse;
 namespace pulse {
 namespace {
 bool internal_file_drag = false;
+constexpr uint64_t kDragHoverDelayMs = 800;
 
 bool EndDetailsPanelResize(AppState& s) {
     if (!std::exchange(s.detailsPanelResizing, false)) return false;
@@ -173,7 +175,38 @@ static void ResetDropTarget(AppState& s) {
     s.dropDestDir.clear();
 }
 
+static void CancelDragHoverTab(AppState& s) {
+    if (!s.dragHoverTab.due) return;
+    s.dragHoverTab = {};
+    SyncUiScheduling(s);
+}
+
+static void UpdateDragHoverTab(AppState& s, int index, DWORD keys) {
+    const auto gesture = app::EffectiveCommandShortcut(app::CmdDragHoverTab);
+    const auto slot = static_cast<size_t>(index);
+    const auto* target = slot < s.window_tabs.items.size() && slot != s.window_tabs.active
+        ? s.window_tabs.items[slot]->ActiveFolder() : nullptr;
+    if (!target || gesture.key != app::kDragHover ||
+        (gesture.ctrl && !(keys & MK_CONTROL)) || (gesture.shift && !(keys & MK_SHIFT)) ||
+        (gesture.alt && !(keys & app::kDropAltKey))) {
+        CancelDragHoverTab(s);
+        return;
+    }
+
+    // Re-hit-test on every refresh. A replacement tab at the same slot needs its own delay.
+    const auto now = GetTickCount64();
+    if (s.dragHoverTab.identity != target->network_identity) {
+        s.dragHoverTab = {target->network_identity, now + kDragHoverDelayMs};
+        SyncUiScheduling(s);
+    } else if (now >= s.dragHoverTab.due) {
+        CancelDragHoverTab(s);
+        s.springEntered = false;
+        SwitchTab(s, slot);
+    }
+}
+
 void ClearDropFeedback(AppState& s) {
+    CancelDragHoverTab(s);
     ClearHeaderDropHint(*s.header_drop_query);
     ResetDropTarget(s);
     s.springRow = -1;
@@ -320,6 +353,7 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
 
     // Esc after a spring-loaded enter: go back instead of cancelling (self drags).
     if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) && s.springEntered) {
+        CancelDragHoverTab(s);
         GoBack(s);
         s.springEntered = false;
         return DROPEFFECT_NONE;
@@ -328,6 +362,17 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
     ui::WindowViewModel vm = BuildVm(s);
     D2D1_RECT_F rect = D2D1::RectF(0, 0, (float)s.compositor.Width(), (float)s.compositor.Height());
     ui::HitTestResult hit = s.renderer.HitTest(vm, rect, (float)pt.x, (float)pt.y);
+
+    if (hit.region == ui::HitTestResult::Tab && !s.exit_requested &&
+        (s.dropTarget ? s.dropTarget->HasActiveDrag() : allowed && (virtual_files || !sources.empty()))) {
+        s.springRow = -1;
+        s.springStart = 0;
+        UpdateDragHoverTab(s, hit.index, key_state);
+        InvalidateRect(s.hwnd, nullptr, FALSE);
+        return DROPEFFECT_NONE;
+    }
+    CancelDragHoverTab(s);
+    if (virtual_files && !(allowed & DROPEFFECT_COPY)) return DROPEFFECT_NONE;
 
     app::Pane* hitPane = PaneAtSlot(s, hit.pane_index);
     app::Tab* tab = hitPane ? hitPane->ActiveTab() : ActiveTab(s);
@@ -455,7 +500,7 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
         if (s.springRow != s.dropRow) {
             s.springRow = s.dropRow;
             s.springStart = GetTickCount64();
-        } else if (!s.springEntered && GetTickCount64() - s.springStart >= 800) {
+        } else if (!s.springEntered && GetTickCount64() - s.springStart >= kDragHoverDelayMs) {
             const auto folder = s.dropDestDir;
             s.springEntered = true;
             s.springRow = -1;
@@ -480,8 +525,10 @@ DWORD ResolveDropTarget(AppState& s, const std::vector<std::wstring>& sources,
 
 std::wstring ResolveVirtualDropTarget(AppState& s, POINT pt, DWORD key_state,
                                       DWORD allowed, DWORD preferred) {
-    if (allowed & DROPEFFECT_COPY) {
+    // Shift/Alt can be required for hover even while virtual-file copying is unavailable.
+    if ((allowed & DROPEFFECT_COPY) || (s.dropTarget && s.dropTarget->HasActiveDrag())) {
         const DWORD effect = ResolveDropTargetImpl(s, {}, pt, key_state, allowed, preferred, true);
+        if (s.dragHoverTab.due) return {};
         const auto* pane = s.dropSidebar >= 0 ? nullptr : PaneAtSlot(s, s.dropPaneIndex);
         const auto* tab = pane ? pane->ActiveTab() : nullptr;
         if (effect == DROPEFFECT_COPY && !s.dropTray && !s.dropHeader &&
@@ -500,6 +547,7 @@ DWORD DropExecute(AppState& s, const std::vector<std::wstring>& sources,
         s.header_drop_query->result.reset();
     }
     // Resolve once more for the final position.
+    CancelDragHoverTab(s);
     DWORD effect = ResolveDropTarget(s, sources, pt, key_state, allowed, preferred);
     std::wstring dest = s.dropDestDir;
     bool tray = s.dropTray;
@@ -595,6 +643,7 @@ void StartDragOut(AppState& s) {
     ui::PaneViewModel pane;
     FillAppPaneViewModel(s, pane, *s.pane);
     const HBITMAP preview = s.renderer.CreateDragPreview(pane, tab->selected_index, theme);
+    const auto source_path = tab->current_path;
     internal_file_drag = true;
     DWORD effect = ui::DoFileDragDrop(paths, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
         [&s] { return s.springEntered; }, s.hwnd, preview, high_contrast ? 255 : 220);
@@ -603,9 +652,9 @@ void StartDragOut(AppState& s) {
     s.springEntered = false;
     ClearDropFeedback(s);
     if (effect == DROPEFFECT_MOVE) {
-        // The target took the file; refresh the listing.
-        s.store.MarkDirty(tab->current_path);
-        RefreshActiveTab(s, RefreshReason::OperationCompleted);
+        // The modal OLE loop can switch or retire the source tab.
+        s.store.MarkDirty(source_path);
+        RefreshPath(s, source_path, RefreshReason::OperationCompleted);
     }
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
@@ -1077,7 +1126,7 @@ void CancelScrollAnimation(AppState& s) {
     s.keyboardScroll = false;
 }
 
-void UpdateSmoothScroll(AppState& s);
+static void AdvanceSmoothScroll(AppState& s, app::Tab& tab, float maxScroll);
 
 static float SmoothScrollMaximum(AppState& s) {
     if (!IsSettingsTab(ActiveTab(s))) return MaxScrollForActivePane(s);
@@ -1093,10 +1142,10 @@ static void SetSmoothScrollOffset(AppState& s, app::Tab& tab, float value, float
 void StartSmoothScroll(AppState& s, float delta) {
     app::Tab* tab = ActiveTab(s);
     if (!tab) return;
-    if (s.scrollAnimating) UpdateSmoothScroll(s);
+    const float maxScroll = SmoothScrollMaximum(s);
+    if (s.scrollAnimating) AdvanceSmoothScroll(s, *tab, maxScroll);
     if (s.keyboardScroll) CancelScrollAnimation(s);
     const bool settings = IsSettingsTab(tab);
-    const float maxScroll = SmoothScrollMaximum(s);
     const float offset = std::clamp(settings ? s.settings.scroll() : tab->scroll_y, 0.0f, maxScroll);
     SetSmoothScrollOffset(s, *tab, offset, maxScroll);
     if (!s.renderer.MotionEnabled() || s.shot_high_contrast) {
@@ -1130,13 +1179,16 @@ void UpdateSmoothScroll(AppState& s) {
     if (!s.scrollAnimating) return;
     app::Tab* tab = ActiveTab(s);
     if (!tab) { CancelScrollAnimation(s); return; }
+    AdvanceSmoothScroll(s, *tab, SmoothScrollMaximum(s));
+}
+
+static void AdvanceSmoothScroll(AppState& s, app::Tab& tab, float maxScroll) {
     auto now = std::chrono::steady_clock::now();
     const double elapsed = std::max(0.0,
         std::chrono::duration<double, std::milli>(now - s.scrollLastUpdateTime).count());
     s.scrollLastUpdateTime = now;
 
-    const float maxScroll = SmoothScrollMaximum(s);
-    float offset = std::clamp(IsSettingsTab(tab) ? s.settings.scroll() : tab->scroll_y,
+    float offset = std::clamp(IsSettingsTab(&tab) ? s.settings.scroll() : tab.scroll_y,
         0.0f, maxScroll);
     s.scrollTargetY = std::clamp(s.scrollTargetY, 0.0f, maxScroll);
     if (s.keyboardScroll) {
@@ -1145,12 +1197,12 @@ void UpdateSmoothScroll(AppState& s) {
             ui::fluent::EvaluateMotion({100.0f, ui::fluent::EasingCurve::OutCubic}, s.keyboardScrollElapsedMs);
         ui::PaneViewModel pane;
         FillAppPaneViewModel(s, pane, *s.pane);
-        const float maximum_x = pane.projection_loading ? std::max(tab->scroll_x, s.keyboardScrollTargetX)
+        const float maximum_x = pane.projection_loading ? std::max(tab.scroll_x, s.keyboardScrollTargetX)
             : s.renderer.MaxScrollXForPane(pane, FocusedPaneRect(s));
         s.keyboardScrollTargetX = std::clamp(s.keyboardScrollTargetX, 0.0f, maximum_x);
-        tab->scroll_y = std::clamp(s.keyboardScrollFrom.y + (s.scrollTargetY - s.keyboardScrollFrom.y) * progress,
+        tab.scroll_y = std::clamp(s.keyboardScrollFrom.y + (s.scrollTargetY - s.keyboardScrollFrom.y) * progress,
             0.0f, maxScroll);
-        tab->scroll_x = std::clamp(s.keyboardScrollFrom.x + (s.keyboardScrollTargetX - s.keyboardScrollFrom.x) * progress,
+        tab.scroll_x = std::clamp(s.keyboardScrollFrom.x + (s.keyboardScrollTargetX - s.keyboardScrollFrom.x) * progress,
             0.0f, maximum_x);
         if (progress >= 1.0f) CancelScrollAnimation(s);
         return;
@@ -1169,7 +1221,7 @@ void UpdateSmoothScroll(AppState& s) {
             static_cast<float>(AppState::kScrollResponseMs), 0.0f, maxScroll);
         CancelScrollAnimation(s);
     }
-    SetSmoothScrollOffset(s, *tab, offset, maxScroll);
+    SetSmoothScrollOffset(s, tab, offset, maxScroll);
     s.scrollTargetY = std::clamp(offset + s.scrollVelocityY *
         static_cast<float>(AppState::kScrollResponseMs), 0.0f, maxScroll);
 }
@@ -1200,11 +1252,117 @@ bool TickSidebarFolds(AppState& s, ULONGLONG now) {
     return active;
 }
 
+static bool MiddleClickMoved(const AppState::MiddleClick& click, POINT point) {
+    return std::abs(point.x - click.start.x) >= GetSystemMetrics(SM_CXDRAG) ||
+           std::abs(point.y - click.start.y) >= GetSystemMetrics(SM_CYDRAG);
+}
+
+static void CancelMiddleClick(AppState& s) {
+    if (!s.middleClick) return;
+    s.middleClick.reset();
+    if (GetCapture() == s.hwnd) ReleaseCapture();
+}
+
+static int MouseShortcut(unsigned gesture, WPARAM keys) {
+    return app::LookupCommandShortcut(gesture, (keys & MK_CONTROL) != 0,
+        (keys & MK_SHIFT) != 0, (GetKeyState(VK_MENU) & 0x8000) != 0);
+}
+
+static std::wstring RowFolderPath(const app::Tab& tab, int index) {
+    if (!tab.snapshot || index < 0 || static_cast<size_t>(index) >= tab.EntryCount() ||
+        IsRecycleTab(&tab) || IsArchiveView(tab.current_path)) return {};
+    const auto& entry = tab.EntryAt(static_cast<size_t>(index));
+    if (entry.change_record_only) return {};
+    if (entry.link_target_is_dir) return entry.link_target;
+    return entry.is_dir ? EntryFullPath(tab, index) : std::wstring{};
+}
+
+static std::optional<AppState::MiddleClick> MiddleClickTarget(AppState& s, POINT point, WPARAM keys) {
+    using R = ui::HitTestResult;
+    const auto bounds = D2D1::RectF(0, 0, static_cast<float>(s.compositor.Width()),
+                                    static_cast<float>(s.compositor.Height()));
+    const auto hit = s.renderer.HitTest(BuildVm(s, false), bounds,
+                                       static_cast<float>(point.x), static_cast<float>(point.y));
+    if (hit.region == R::Tab || hit.region == R::TabClose) {
+        if (hit.index < 0 || static_cast<size_t>(hit.index) >= s.window_tabs.items.size() ||
+            MouseShortcut(app::kMiddleClick, keys) != app::CmdMiddleCloseTab) return {};
+        const auto* folder = s.window_tabs.items[static_cast<size_t>(hit.index)]->ActiveFolder();
+        if (!folder) return {};
+        return AppState::MiddleClick{point, folder->network_identity, {}, -1, hit.index};
+    }
+    auto* pane = PaneAtSlot(s, hit.pane_index);
+    auto* tab = pane ? pane->ActiveTab() : nullptr;
+    if (!tab) return {};
+    AppState::MiddleClick target{point, tab->network_identity, {}};
+    switch (hit.region) {
+    case R::SidebarItem:
+        if (hit.path.starts_with(L"pulse:workspace:")) {
+            const auto pin = app::ResolveSidebarPinnedPlace(s.places, hit.path);
+            if (!pin || hit.sidebar_item < 0 || app::MakeWorkspacePath(hit.sidebar_item) != hit.path) return {};
+            target.workspace = hit.sidebar_item;
+            target.path = pin->path;
+            return target;
+        }
+        target.path = hit.path;
+        break;
+    case R::BreadcrumbSegment:
+        target.path = hit.path; // An empty breadcrumb path represents This PC.
+        return target;
+    case R::HomeCard:
+        target.path = hit.path;
+        break;
+    case R::ColumnStripRow:
+        target.path = ColumnStripFolderAt(*tab, hit.sub_index, hit.index);
+        break;
+    case R::Row:
+    case R::RowNewTab:
+        target.path = RowFolderPath(*tab, hit.index);
+        break;
+    default:
+        return {};
+    }
+    if (target.path.empty()) return {};
+    return target;
+}
+
+LRESULT HandleMiddleClick(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (!s) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    if (msg == WM_MBUTTONDOWN) {
+        if (GetCapture() || (wParam & (MK_LBUTTON | MK_RBUTTON))) return 0;
+        auto target = MiddleClickTarget(*s, point, wParam);
+        if (!target) return 0;
+        CancelRenameClick(*s);
+        CancelScrollAnimation(*s);
+        SetCapture(hwnd);
+        if (GetCapture() == hwnd) s->middleClick = std::move(target);
+        return 0;
+    }
+    if (!s->middleClick) return 0;
+    const auto pressed = std::exchange(s->middleClick, std::nullopt);
+    if (GetCapture() != hwnd) return 0;
+    ReleaseCapture();
+    if (MiddleClickMoved(*pressed, point) || (wParam & (MK_LBUTTON | MK_RBUTTON))) return 0;
+    // A refresh or tab reorder can replace the target between press and release.
+    const auto target = MiddleClickTarget(*s, point, wParam);
+    if (!target || target->tab_identity != pressed->tab_identity ||
+        target->path != pressed->path || target->workspace != pressed->workspace ||
+        target->close_tab != pressed->close_tab) return 0;
+    if (s->renameIndex >= 0) HideRenameOverlay(*s, true);
+    if (s->addressEditing || s->addressSearching) HideAddressEditor(*s, false);
+    if (s->filterEditing) HideFilterEditor(*s, true);
+    if (target->close_tab >= 0) CloseLayoutTab(*s, static_cast<size_t>(target->close_tab));
+    else if (target->workspace >= 0) OpenWorkspace(*s, target->workspace, true);
+    else NewTab(*s, target->path);
+    return 0;
+}
+
 LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!s) return DefWindowProcW(hwnd, msg, wParam, lParam);
         int mx = GET_X_LPARAM(lParam);
         int my = GET_Y_LPARAM(lParam);
         s->hoverPoint = POINT{ mx, my };
+        if (s->middleClick && MiddleClickMoved(*s->middleClick, s->hoverPoint)) CancelMiddleClick(*s);
         if (SysCtxPreviewDragMove(*s, mx, my, wParam) ||
             PulseMenuPreviewDragMove(*s, mx, my, wParam)) return 0;
 
@@ -1668,6 +1826,7 @@ static void RecoverListing(AppState& s, ui::HitTestResult::Region action) {
 
 LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!s) return DefWindowProcW(hwnd, msg, wParam, lParam);
+        CancelMiddleClick(*s);
         if (s->marqueeButton == MK_RBUTTON) return 0;
         s->nameSelectionCycle = {};
         s->blankDoubleTab = nullptr;
@@ -2395,9 +2554,16 @@ LRESULT HandleLButtonDblClk(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPA
             AutoFitColumn(*s, vm, hit);
             return 0;
         }
+        const int command = MouseShortcut(app::kDoubleClick, wParam);
         if (hit.region == ui::HitTestResult::HomeCard && !hit.path.empty()) {
             if (auto* pane = PaneAtSlot(*s, hit.pane_index)) FocusPane(*s, pane);
-            NavigateTo(*s, hit.path);
+            if (command == app::CmdDoubleOpenWindow) {
+                PostOpenFolderInNewWindow(*s, ResolvedOpenTarget{.folder = hit.path});
+            } else if (command == app::CmdDoubleProperties && !fs::IsVirtualPath(hit.path)) {
+                s->ops.ShowProperties(ClipboardPath(hit.path));
+            } else {
+                NavigateTo(*s, hit.path);
+            }
         } else if (hit.region == ui::HitTestResult::SidebarItem &&
             hit.path.starts_with(L"pulse:tag:")) {
             s->tagDragPending = false;
@@ -2409,8 +2575,24 @@ LRESULT HandleLButtonDblClk(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPA
             app::ParsePulsePath(hit.path, &kind, &rest);
             ShowTagRenameOverlay(*s, s->places.ResolveTagRef(rest));
         } else if (hit.region == ui::HitTestResult::Row && hit.index >= 0) {
+            if (auto* pane = PaneAtSlot(*s, hit.pane_index)) FocusPane(*s, pane);
             app::Tab* tab = ActiveTab(*s);
-            if (tab) tab->SelectOnly(hit.index);
+            if (!tab || !tab->snapshot || static_cast<size_t>(hit.index) >= tab->EntryCount()) return 0;
+            tab->SelectOnly(hit.index);
+            if (!tab->IsSelected(hit.index)) return 0;
+            if (command == app::CmdDoubleProperties) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+                DispatchMenuCommand(*s, app::CmdProperties);
+                return 0;
+            }
+            if (command == app::CmdDoubleOpenWindow) {
+                auto folder = RowFolderPath(*tab, hit.index);
+                if (!folder.empty()) {
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    PostOpenFolderInNewWindow(*s, ResolvedOpenTarget{.folder = std::move(folder)});
+                    return 0;
+                }
+            }
             OpenSelected(*s);
         } else if (hit.region == ui::HitTestResult::AddressBar ||
                    hit.region == ui::HitTestResult::BreadcrumbSegment) {
@@ -2680,6 +2862,7 @@ LRESULT HandleCaptureChanged(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LP
         (void)wParam;
         (void)lParam;
         if (s) {
+            s->middleClick.reset();
             if (EndDetailsPanelResize(*s)) InvalidateRect(hwnd, nullptr, FALSE);
             CancelSettingsPointer(*s);
             SysCtxPreviewDragCancel(*s);
@@ -2731,6 +2914,7 @@ LRESULT HandleCaptureChanged(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LP
 
 LRESULT HandleRButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!s) return DefWindowProcW(hwnd, msg, wParam, lParam);
+        CancelMiddleClick(*s);
         if (s->marqueeButton || (wParam & MK_LBUTTON)) return 0;
         s->rightMarqueeCancelled = false;
         s->nameSelectionCycle = {};
@@ -2844,7 +3028,7 @@ LRESULT HandleRButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             const float left = s->renderer.EffectiveSidebarWidth(width);
             const auto layout = ui::MakeToolbarLayout(width, s->scale, s->renderer.TitleBarHeight(),
                 s->renderer.Margin(), s->renderer.NewButtonWidthPx(width-left < 600*s->scale),
-                left, vm.pane.filter_expand, vm.archive_view, vm.pane.is_recycle, vm.toolbar_order);
+                left, vm.pane.filter_expand, vm.archive_view, s->renderer.EmptyRecycleButtonWidthPx(vm.pane.is_recycle), vm.toolbar_order);
             int command = 0;
             for (const auto& placed : layout.placed_commands)
                 if (mx >= placed.bounds.left && mx < placed.bounds.right &&
@@ -2954,6 +3138,22 @@ LRESULT HandleRButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         return 0;
 }
 
+static void ScrollPaneFromWheel(AppState& s, HWND hwnd, int delta) {
+    s.viewWheelAccum = 0;
+    s.viewWheelTab = nullptr;
+    UINT lines = 3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    float distance = 0.0f;
+    if (lines == WHEEL_PAGESCROLL) {
+        const auto list = ListRect(s);
+        distance = (list.bottom - list.top) * 0.9f;
+    } else {
+        distance = s.renderer.RowHeight() * static_cast<float>(lines);
+    }
+    StartSmoothScroll(s, -static_cast<float>(delta) / WHEEL_DELTA * distance);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 LRESULT HandleMouseWheel(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!s) return DefWindowProcW(hwnd, msg, wParam, lParam);
         CancelSettingsPointer(*s);
@@ -2961,6 +3161,18 @@ LRESULT HandleMouseWheel(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         CancelRenameClick(*s);
         POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         ScreenToClient(hwnd, &pt);
+        // In a single ordinary list every row and the blank area have the same
+        // wheel target. Use current geometry, even between two paints in a burst.
+        const auto* active = ActiveTab(*s);
+        if (msg == WM_MOUSEWHEEL && !(GET_KEYSTATE_WPARAM(wParam) & (MK_CONTROL | MK_SHIFT)) &&
+            active && !active->column_layout && active->EffectiveViewMode() == ui::ViewMode::Details &&
+            !fs::IsVirtualPath(active->current_path) && Panes(*s).size() == 1) {
+            const auto rows = ListRect(*s);
+            if (pt.x >= rows.left && pt.x < rows.right && pt.y >= rows.top && pt.y < rows.bottom) {
+                ScrollPaneFromWheel(*s, hwnd, GET_WHEEL_DELTA_WPARAM(wParam));
+                return 0;
+            }
+        }
         ui::WindowViewModel wheelVm = BuildVm(*s, false);
         D2D1_RECT_F wheelRect = D2D1::RectF(0, 0, (float)s->compositor.Width(), (float)s->compositor.Height());
         ui::HitTestResult wheelHit = s->renderer.HitTest(wheelVm, wheelRect, (float)pt.x, (float)pt.y);
@@ -3055,9 +3267,9 @@ LRESULT HandleMouseWheel(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             return 0;
         }
-        s->viewWheelAccum = 0;
-        s->viewWheelTab = nullptr;
         if (wheelTab && (wheelTab->EffectiveViewMode() == ui::ViewMode::List || msg == WM_MOUSEHWHEEL)) {
+            s->viewWheelAccum = 0;
+            s->viewWheelTab = nullptr;
             if (s->keyboardScroll) CancelScrollAnimation(*s);
             ui::PaneViewModel pane;
             FillAppPaneViewModel(*s, pane, *s->pane);
@@ -3069,18 +3281,7 @@ LRESULT HandleMouseWheel(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        UINT wheelLines = 3;
-        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &wheelLines, 0);
-        float distance = 0.0f;
-        if (wheelLines == WHEEL_PAGESCROLL) {
-            D2D1_RECT_F list = ListRect(*s);
-            distance = (list.bottom - list.top) * 0.9f;
-        } else {
-            distance = s->renderer.RowHeight() * static_cast<float>(wheelLines);
-        }
-        StartSmoothScroll(*s,
-            -(static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA)) * distance);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        ScrollPaneFromWheel(*s, hwnd, delta);
         return 0;
 }
 
@@ -3111,6 +3312,7 @@ static bool SelectByInitial(AppState& s, app::Tab& tab, const ui::PaneViewModel&
 
 LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!s) return DefWindowProcW(hwnd, msg, wParam, lParam);
+        CancelMiddleClick(*s);
         const auto previous_name_selection = std::exchange(s->nameSelectionCycle, {});
         if (HandleSettingsKey(*s, wParam, lParam)) return 0;
         if (wParam == VK_ESCAPE) {
@@ -3172,8 +3374,6 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 SetFocus(s->hwnd);
                 SwitchTab(*s, *target);
             }
-        } else if (ctrl && wParam == L'T') {
-            NewTab(*s, NewTabPath(*s));
         } else if (ctrl && wParam == L'K') {
             if (shift) ShowOmnibar(*s, OmnibarMode::Mixed);
             else ShowAddressSearch(*s);
@@ -3194,8 +3394,6 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             MarkTargetPane(*s);
         } else if (wParam == VK_F6) {
             CycleFocus(*s);
-        } else if (ctrl && wParam == L'W') {
-            CloseActiveTab(*s);
         } else if (ctrl && wParam == L'L') {
             ShowOmnibar(*s, OmnibarMode::Path);
         } else if (wParam == VK_F4) {
@@ -3204,7 +3402,7 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             DeleteSelected(*s, true);
         } else if (wParam == VK_RETURN && !alt) {
             OpenSelected(*s);
-        } else if (wParam == VK_BACK || (alt && wParam == VK_UP)) {
+        } else if (alt && wParam == VK_UP) {
             GoUp(*s);
         } else if (alt && wParam == VK_LEFT) {
             GoBack(*s);
@@ -3216,7 +3414,7 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             s->appPrefs.Save();
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (wParam == VK_SPACE) {
-            ToggleQuickPreview(*s);
+            if (!(lParam & (1LL << 30))) ToggleQuickPreview(*s);
         } else if (wParam == VK_ESCAPE) {
             s->contentSelectionAction.reset();
             if (tab->search_content_active || tab->search_awaiting_content || tab->search_live_generation) {

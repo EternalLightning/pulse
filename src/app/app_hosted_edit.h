@@ -45,8 +45,11 @@ void ClearPaneFilter(AppState& s);
 void SyncFilterEditor(AppState& s);
 bool TickFilterEditor(AppState& s, uint64_t now);
 void LayoutRenameOverlay(AppState& s);
-void ShowRenameOverlay(AppState& s);
+void ShowRenameOverlay(AppState& s, bool advance = false);
 void HideRenameOverlay(AppState& s, bool commit);
+void ContinueRenameSequence(AppState& s, const ops::OpStatus& status,
+                            const std::vector<ops::CompletedOperation>& completions);
+bool ContinueDeviceRenameSequence(AppState& s, const app::DeviceOperationResult& result);
 bool TagRenameCell(AppState& s, const app::TagId& tag_id, D2D1_RECT_F& cell);
 void LayoutTagRenameOverlay(AppState& s);
 void ShowTagRenameOverlay(AppState& s, const app::TagId& tag_id);

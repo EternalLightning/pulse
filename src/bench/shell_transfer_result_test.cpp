@@ -70,7 +70,30 @@ int main() {
     recycle_request.items.front().expected_identity = {};
     check(pulse::ops::EncodeElevatedRecycle(recycle_request).empty(),
         "administrator recycle worker refuses missing identity proof");
-    pulse::shell::detail::RecycleAdviseSink recycle_sink(callbacks);
+    const std::wstring root = executable;
+    float reported = -1;
+    size_t scanned = 0;
+    callbacks.progress = [&](float pct, const std::wstring& path, size_t done, size_t total) {
+        reported = path == root && !done ? pct : -2.0f;
+        scanned = total;
+    };
+    pulse::shell::detail::RecycleAdviseSink recycle_sink(callbacks, root);
+    recycle_sink.UpdateProgress(0, 0, 3, 6, 1, 2);
+    check(reported == 50, "recycle reports nested work without completing a root");
+    recycle_sink.UpdateProgress(0, 0, 0, 0, 0, 0);
+    check(reported == -1, "unknown recycle work stays indeterminate");
+    recycle_sink.UpdateTransferState(TS_PERFORMING | TS_INDETERMINATE);
+    recycle_sink.UpdateProgress(500, 500, 5, 5, 2, 2);
+    check(reported == -1 && scanned == 7, "growing recycle totals report scanned items instead of 100 percent");
+    recycle_sink.UpdateTransferState(TS_PERFORMING);
+    recycle_sink.UpdateProgress(500, 1000, 5, 10, 2, 4);
+    check(reported == 50 && !scanned, "known recycle totals resume measured progress");
+    request.kind = ShellOperationKind::DeletePermanent;
+    ShellOperationItem pending{root, {}, {}, {}};
+    ProgressSink deleting(request, pending, callbacks, 1);
+    deleting.UpdateProgress(100, 40);
+    check(reported == 40, "second root progress cannot confirm its removal before success");
+    callbacks.progress = {};
     check(recycle_sink.FileFailure(nullptr, nullptr, COPYENGINE_E_RECYCLE_FORCE_NUKE, nullptr, 0) ==
         COPYENGINE_E_RECYCLE_FORCE_NUKE && recycle_sink.failure == COPYENGINE_E_RECYCLE_FORCE_NUKE,
         "unsupported recycling returns to Pulse without approving permanent deletion or native UI");

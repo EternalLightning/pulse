@@ -6,8 +6,9 @@
 namespace pulse::ipc {
 enum class ShellOperationKind : uint32_t { Copy, Move, Rename, CreateFolder, CreateFile, DeletePermanent, Recycle, CopyBatch };
 enum class ShellCollisionPolicy : uint32_t { Replace, KeepBoth, Fail };
-// Bound one native operation and fit two extended-length paths per item in one frame.
-inline constexpr size_t kShellCopyBatchItems = 64;
+// Leave half a frame for identities, lengths and decoder allocation overhead.
+inline constexpr size_t kShellCopyBatchItems = 256;
+inline constexpr size_t kShellCopyBatchPathChars = kMaxPayload / 2 / sizeof(wchar_t);
 inline constexpr size_t kShellCopyBatchPathLength = 32767;
 struct ShellOperationItem {
     std::wstring source;

@@ -28,7 +28,7 @@ public:
         enabled_ = false;
     }
 
-    void Begin(const std::vector<ItemReflowSlot>& slots, const std::wstring& context,
+    void Begin(std::vector<ItemReflowSlot> slots, const std::wstring& context,
                D2D1_RECT_F viewport, uint64_t now, bool animate, D2D1_POINT_2F scroll = {},
                size_t entry_count = 0, bool preserve_scroll = false) {
         if (!animate || slots.size() > 512) { Reset(); return; }
@@ -41,8 +41,8 @@ public:
         viewport_ = viewport;
         scroll_ = scroll;
         enabled_ = true;
-        slots_ = slots;
-        animation_.Update(slots, now, true, reset, &viewport);
+        slots_ = std::move(slots);
+        animation_.Update(slots_, now, true, reset, &viewport);
         std::erase_if(departure_pictures_, [&](const auto& item) {
             return !animation_.Visuals().contains(item.first);
         });

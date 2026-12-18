@@ -36,6 +36,15 @@ struct OperationJournalProbe {
         item.req.sources = {source};
         manager.queue_.push_back(std::move(item));
     }
+    static void FinishIncompleteDelete(OpsManager& manager, HRESULT hr, bool cancelled = false) {
+        OpsManager::QueueItem item;
+        item.seq = manager.next_seq_++;
+        item.req.type = OpType::RecycleDelete;
+        item.req.sources = {L"C:\\fixture\\incomplete.txt"};
+        manager.active_item_ = item;
+        manager.PersistJournal();
+        manager.FinishDelete(item, L"fixture", {}, true, true, {}, {}, cancelled, {}, hr);
+    }
     static size_t Queued(const OpsManager& manager) { return manager.queue_.size(); }
 };
 }
@@ -218,8 +227,39 @@ int wmain(int argc, wchar_t** argv) {
           std::vector<std::wstring>{L"C:\\fixture\\physical"} &&
           deletions.entries[0].request.delete_targets[0].recycle_item,
           L"recovery reads nested deletion targets and Unicode directly from parsed values");
-    Check(!deletion_recovery.RetryRecovery(),
+    Check(deletions.retryable_count == 0 && !deletion_recovery.RetryRecovery(),
           L"active deletion recovery still refuses automatic replay");
+
+    {
+        const auto path = root + L"\\incomplete-delete.json";
+        ops::OpsManager manager;
+        manager.SetJournalPath(path);
+        ops::OperationJournalProbe::FinishIncompleteDelete(manager, E_ACCESSDENIED);
+        ops::OperationJournalProbe::FinishIncompleteDelete(manager, HRESULT_FROM_WIN32(ERROR_CANCELLED), true);
+        const auto outcomes = manager.DrainDeleteOutcomes();
+        Check(manager.PendingRecovery().entries.empty() && !Exists(path) && outcomes.size() == 2 &&
+              outcomes[0].uncertain && outcomes[1].uncertain,
+              L"explicit failure and cancellation end recovery without assuming zero side effects");
+        ops::OperationJournalProbe::FinishIncompleteDelete(manager, HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE), true);
+        ops::OperationJournalProbe::FinishIncompleteDelete(manager, ipc::kMalformedDeleteResult);
+        ops::OperationJournalProbe::FinishIncompleteDelete(manager, S_OK);
+        ops::OperationJournalProbe::FinishIncompleteDelete(manager, E_ACCESSDENIED);
+        ops::OpsManager reopened;
+        reopened.SetJournalPath(path);
+        const auto pending = reopened.PendingRecovery();
+        Check(pending.entries.size() == 3 && pending.has_uncertain_destructive && pending.retryable_count == 0 &&
+              !reopened.RetryRecovery() && !reopened.HasPendingFileOperations(),
+              L"lost, malformed and incomplete success reports survive later failures for review only");
+        ops::OperationJournalProbe::QueueCopy(reopened, L"C:\\fixture\\queued.txt");
+        ops::OperationJournalProbe::Persist(reopened);
+        ops::OpsManager mixed;
+        mixed.SetJournalPath(path);
+        const auto snapshot = mixed.PendingRecovery();
+        Check(snapshot.entries.size() == 4 && snapshot.retryable_count == 1 &&
+              !mixed.RetryRecovery() && ops::OperationJournalProbe::Queued(mixed) == 1 &&
+              mixed.PendingRecovery().retryable_count == 0,
+              L"mixed recovery advertises and schedules only the safe copy, once");
+    }
 
     for (const auto type : {ops::OpType::Rename, ops::OpType::BatchRename, ops::OpType::Copy, ops::OpType::Move}) {
         for (const bool active : {false, true}) {
@@ -233,8 +273,10 @@ int wmain(int argc, wchar_t** argv) {
             Check(WriteJournal(path, {entry}), L"write isolated active or queued mutation recovery record");
             ops::OpsManager recovery;
             recovery.SetJournalPath(path);
+            const auto before = recovery.PendingRecovery();
             const bool retried = recovery.RetryRecovery();
-            Check(recovery.PendingRecovery().entries.size() == 1 && retried == !active &&
+            Check(before.retryable_count == (active ? 0u : 1u) &&
+                recovery.PendingRecovery().entries.size() == 1 && retried == !active &&
                 ops::OperationJournalProbe::Queued(recovery) == (active ? 0u : 1u),
                 rename ? L"only a rename that never started can be queued without historical identity proof" :
                     L"queued copy or move needs no temporary-file reconciliation; active transfer remains blocked");

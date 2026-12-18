@@ -10,6 +10,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <string_view>
 #include <tuple>
 
 namespace pulse::index {
@@ -300,6 +301,145 @@ struct EngineTestAccess {
         Check(page_matches(63) && page_matches(expected.size() - 3),
               "equal scores keep node order on intermediate and short final pages");
     }
+    static void ResultPaths() {
+        for (bool interleaved : {false, true}) {
+            Engine engine;
+            constexpr int32_t folders = 400, count = 100000;
+            std::vector<int32_t> parents;
+            std::vector<std::wstring> prefixes;
+            for (int drive = 0; drive < 2; ++drive) {
+                std::wstring prefix = drive ? L"D:" : L"C:";
+                auto parent = engine.AddNodeLocked(engine.live_, -1, prefix, Engine::kFlagDir);
+                for (const auto name : {L"Projects", L"试验数据", L"reports", L"2026", L"December"}) {
+                    parent = engine.AddNodeLocked(engine.live_, parent, name, Engine::kFlagDir);
+                    prefix += L"\\";
+                    prefix += name;
+                }
+                for (int i = 0; i < folders / 2; ++i) {
+                    const auto name = std::to_wstring(i);
+                    parents.push_back(engine.AddNodeLocked(engine.live_, parent, name, Engine::kFlagDir));
+                    prefixes.push_back(prefix + L"\\" + name + L"\\");
+                }
+            }
+            const auto folder = [=](int32_t i) { return interleaved ? i % folders : i / (count / folders); };
+            for (int32_t i = 0; i < count; ++i)
+                engine.AddNodeLocked(engine.live_, parents[folder(i)], std::to_wstring(i) + L".txt", 0);
+            auto q = QueryFor(L"ext:txt");
+            q.limit = count;
+            SearchDiagnostics d;
+            const auto result = engine.Search(q, nullptr, 0, {}, {}, &d);
+            std::cout << "[METRIC] interleaved=" << interleaved << " emit_us=" << d.emit_us << '\n';
+            bool exact = result.total == count && result.hits.size() == count;
+            for (int32_t i = 0; exact && i < count; ++i) {
+                const auto name = std::to_wstring(i) + L".txt";
+                exact = result.hits[i].name == name && result.hits[i].path == prefixes[folder(i)] + name;
+            }
+            Check(exact, interleaved ? "interleaved results keep their drive and directory"
+                                     : "adjacent results share only their parent path");
+        }
+        Engine e;
+        const auto root = e.AddNodeLocked(e.live_, -1, L"C:", Engine::kFlagDir);
+        e.AddNodeLocked(e.live_, root, L"root.txt", 0);
+        e.AddNodeLocked(e.live_, root, L"sibling.txt", 0);
+        std::wstring path = L"C:\\";
+        auto parent = root;
+        for (int i = 0; i < 100; ++i) {
+            parent = e.AddNodeLocked(e.live_, parent, L"deep", Engine::kFlagDir);
+            path += L"deep\\";
+        }
+        e.AddNodeLocked(e.live_, parent, L"deep.txt", 0);
+        const auto q = QueryFor(L"ext:txt");
+        const auto result = e.Search(q, nullptr, 0, [](const auto& item) { return !item.ends_with(L"sibling.txt"); });
+        Check(result.hits.size() == 2 && result.hits[0].path == L"C:\\root.txt" &&
+              result.hits[1].path == path + L"deep.txt", "authorized results preserve root separators and deep paths");
+        e.live_.nodes[parent].parent = parent;
+        Check(e.BuildQueryPathLocked(parent).empty(), "cyclic parent cannot produce a partial path");
+    }
+
+    static void SortedPages() {
+        Engine e;
+        const auto root = e.AddNodeLocked(e.live_, -1, L"C:", Engine::kFlagDir);
+        constexpr size_t count = 100003;
+        constexpr uint64_t epoch = 116444736000000000ull;
+        for (size_t i = 0; i < count; ++i) {
+            const auto name = std::to_wstring(1000000 + i * 7919 % count) + L".txt";
+            e.AddNodeLocked(e.live_, root, name, 0, 0, i * 3571 % count,
+                            epoch + (1000000 + i * 1223 % count) * 10000000ull);
+        }
+        auto q = QueryFor(L"ext:txt");
+        const auto read = [&](SearchDiagnostics& d) { return e.Search(q, nullptr, 0, {}, {}, &d); };
+        for (const auto by : {ResultSort::Name, ResultSort::Size, ResultSort::Mtime}) {
+            q.sort = by;
+            bool ok = true;
+            for (const bool desc : {false, true}) {
+                q.sort_desc = desc;
+                const auto page = [&](size_t start, size_t limit, bool expect_hit = false) {
+                    q.offset = start;
+                    q.limit = limit;
+                    SearchDiagnostics d;
+                    const auto result = read(d);
+                    if (expect_hit && !d.sorted_page_hit) ok = false;
+                    if (result.total != count || result.hits.size() != (std::min)(limit, count - start)) ok = false;
+                    for (size_t i = 0; i < result.hits.size(); ++i) {
+                        const auto& hit = result.hits[i];
+                        const size_t rank = desc ? count - start - i - 1 : start + i;
+                        if (by == ResultSort::Name) ok &= hit.name == std::to_wstring(1000000 + rank) + L".txt";
+                        if (by == ResultSort::Size) ok &= hit.size == rank;
+                        if (by == ResultSort::Mtime) ok &= hit.mtime == epoch + (1000000 + rank) * 10000000ull;
+                    }
+                    return d.page_us;
+                };
+                // The desktop combines providers by requesting a growing prefix.
+                const auto first = page(0, kSearchUiPageSize);
+                uint64_t grow = 0, revisit = 0;
+                for (size_t i = 2; i <= 5; ++i) grow += page(0, i * kSearchUiPageSize);
+                for (size_t i : {3u, 1u, 5u, 2u}) revisit += page(0, i * kSearchUiPageSize, true);
+                std::cout << "[METRIC] sort=" << static_cast<int>(by) << " desc=" << desc
+                          << " first_us=" << first << " grow4_us=" << grow << " revisit4_us=" << revisit << '\n';
+                page(63, 1024, true);
+                page(count - 7, 45);
+                page(0, 23);
+            }
+            Check(ok, "sorted filename rows match the independent order on growth, revisit, reversal and a short last page");
+        }
+        Engine scoped_engine;
+        Build(scoped_engine);
+        q = QueryFor(L"ext:txt");
+        q.sort = ResultSort::Size;
+        q.limit = 1;
+        SearchDiagnostics d;
+        const auto first = scoped_engine.Search(q);
+        const auto repeated = scoped_engine.Search(q, nullptr, 0, {}, {}, &d);
+        Check(d.sorted_page_hit && Same(first, repeated) && first.hits.size() == 1 && first.hits.front().size == 10,
+              "repeat a sorted page without sorting raw candidates again");
+        size_t calls = 0;
+        const auto filtered = scoped_engine.Search(q, nullptr, 0, [&](const auto& path) {
+            ++calls;
+            return path.starts_with(L"C:\\B\\");
+        }, {}, &d);
+        Check(!d.sorted_page_hit && calls == 3 && filtered.hits.size() == 1 && filtered.hits.front().size == 30,
+              "caller visibility is recomputed even with a sorted page available");
+        scoped_engine.AddForTest(L"C:\\A\\item-alpha.txt", L"", false, 99);
+        const auto changed = scoped_engine.Search(q, nullptr, 0, {}, {}, &d);
+        Check(!d.sorted_page_hit && changed.hits.size() == 1 && changed.hits.front().size == 30,
+              "a same-count attribute update invalidates the old order");
+        q.path_prefix = L"C:\\A";
+        const auto scoped = scoped_engine.Search(q, nullptr, 0, {}, {}, &d);
+        Check(!d.sorted_page_hit && scoped.hits.size() == 1 && scoped.hits.front().size == 99,
+              "a narrower directory cannot reuse a different scope's order");
+        std::atomic<uint32_t> latest{2};
+        Check(scoped_engine.Search(q, &latest, 1).hits.empty(), "cancelled caller does not consume a cached page");
+        scoped_engine.AddForTest(L"C:\\A\\item-omega.txt", L"", false, 99);
+        scoped_engine.AddForTest(L"C:\\A\\item-delta.txt", L"", false, 99);
+        q.limit = 2;
+        const auto ties = scoped_engine.Search(q);
+        q.offset = 1;
+        q.limit = 1;
+        const auto overlap = scoped_engine.Search(q, nullptr, 0, {}, {}, &d);
+        Check(d.sorted_page_hit && ties.hits.size() == 2 && overlap.hits.size() == 1 &&
+              ties.hits[1].name == L"item-delta.txt" && overlap.hits.front().path == ties.hits[1].path,
+              "equal sizes use the same name tie-break across overlapping pages");
+    }
     static void AuthorizationLockScope() {
         Engine e; Build(e); const auto q = QueryFor();
         const auto completed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -477,8 +617,16 @@ struct EngineTestAccess {
 };
 } // namespace pulse::index
 
-int main() {
+int main(int argc, char** argv) {
     using A = pulse::index::EngineTestAccess;
+    if (argc == 2 && std::string_view(argv[1]) == "--result-paths") {
+        A::ResultPaths();
+        return A::failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--sorted-pages") {
+        A::SortedPages();
+        return A::failures ? 1 : 0;
+    }
     A::RawCacheAndCallers();
     A::IndexedNamesWithoutFileAccess();
     A::ScopeAndEpoch();
@@ -486,6 +634,7 @@ int main() {
     A::Stopping();
     A::DenseAndSparseTraversal();
     A::SearchPages();
+    A::SortedPages();
     A::AuthorizationLockScope();
     A::InternedSnapshotNames();
     std::cout << "[SUMMARY] " << A::checks - A::failures << " PASS / " << A::failures << " FAIL\n";

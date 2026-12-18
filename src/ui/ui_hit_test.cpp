@@ -125,6 +125,8 @@ void MainRenderer::HitTestColumnHeader(const PaneViewModel& pane, const D2D1_REC
     case ColumnKind::Size: out.column = SortColumn::Size; break;
     case ColumnKind::Cloud:
     case ColumnKind::Dimensions:
+    case ColumnKind::Bitrate:
+    case ColumnKind::SampleRate:
     case ColumnKind::Duration:
     case ColumnKind::DateTaken: break;
     }
@@ -309,6 +311,11 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                     }
                 }
                 for (int i = 0; i < 3; ++i) {
+                    if (ContainsPt(lay.image_view_row[i], x, y)) {
+                        r.region = HitTestResult::SettingsImageFolderView;
+                        r.index = i;
+                        return r;
+                    }
                     if (ContainsPt(lay.folder_sort_row[i], x, y)) {
                         r.region = HitTestResult::SettingsFolderSort;
                         r.index = i;
@@ -575,7 +582,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
     if (x >= EffectiveSidebarWidth(rect.right) && y < title_bar_height_ + toolbar_height_) {
         const auto toolbar = MakeToolbarLayout(rect.right, scale_, title_bar_height_, margin_,
             NewButtonWidthPx(rect.right-EffectiveSidebarWidth(rect.right) < 600 * scale_), EffectiveSidebarWidth(rect.right),
-            vm.pane.filter_expand, vm.archive_view || archive_toolbar_motion_.value > 0.0f, vm.pane.is_recycle, vm.toolbar_order);
+            vm.pane.filter_expand, vm.archive_view || archive_toolbar_motion_.value > 0.0f, EmptyRecycleButtonWidthPx(vm.pane.is_recycle), vm.toolbar_order);
         const HitTestResult::Region nav[] = {HitTestResult::NavBack, HitTestResult::NavForward,
             HitTestResult::NavUp, HitTestResult::NavRefresh};
         const bool searchOverlay=vm.address_searching && rect.right-EffectiveSidebarWidth(rect.right)<480*scale_;

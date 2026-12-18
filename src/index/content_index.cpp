@@ -231,9 +231,9 @@ bool Accessible(const std::wstring& path) {
     if (h == INVALID_HANDLE_VALUE) return false;
     CloseHandle(h); return true;
 }
-std::wstring FileVersion(const std::wstring& path) {
+std::wstring PathVersion(const std::wstring& path, DWORD flags) {
     HANDLE h = CreateFileW(LongPath(path).c_str(), FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | flags, nullptr);
     if (h == INVALID_HANDLE_VALUE) return {};
     BY_HANDLE_FILE_INFORMATION id{}; FILE_BASIC_INFO basic{};
     const bool ok = GetFileInformationByHandle(h, &id) && GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic));
@@ -247,6 +247,9 @@ std::wstring FileVersion(const std::wstring& path) {
     if (dot != std::wstring::npos && IsExtractedDocumentExtension(std::wstring_view(path).substr(dot)))
         version += L":extract2";
     return version;
+}
+std::wstring FileVersion(const std::wstring& path) {
+    return PathVersion(path, 0);
 }
 unsigned DiskReaders(const std::wstring& path) {
     const auto volume = L"\\\\.\\" + path.substr(0, 2);
@@ -343,7 +346,59 @@ bool IsInternalContentPath(const std::wstring& path) {
     const auto n = GetEnvironmentVariableW(L"PULSE_CONTENT_TIMING_DIR", directory, ARRAYSIZE(directory));
     return n && n < ARRAYSIZE(directory) && ContentPathUnder(ContentScopeKey(path), ContentScopeKey(std::wstring(directory, n)));
 }
+// A one-shot notification stays signalled after any change (including overflow).
+// Arm before walking. Reopening the root also catches replacement of the root itself.
+struct VerifiedContentScope {
+    ContentIndexConfig config;
+    std::wstring root, filename;
+    std::vector<std::wstring> roots;
+    bool recursive, skip_system;
+    uint64_t minimum, maximum, document_maximum;
+    uint64_t revision = 0;
+    struct Watch {
+        std::wstring version;
+        HANDLE event = INVALID_HANDLE_VALUE;
+    };
+    std::vector<Watch> watches;
+
+    VerifiedContentScope(const ContentIndexConfig& c, const ContentSearchRequest& r)
+        : config(c), root(r.root), filename(r.filename_query), roots(r.roots), recursive(r.recursive),
+          skip_system(r.skip_system_locations), minimum(r.minimum_file_bytes), maximum(r.maximum_file_bytes),
+          document_maximum(r.maximum_document_bytes), watches(c.roots.size()) {}
+    ~VerifiedContentScope() {
+        for (auto& watch : watches)
+            if (watch.event != INVALID_HANDLE_VALUE) FindCloseChangeNotification(watch.event);
+    }
+    bool Matches(const ContentIndexConfig& c, const ContentSearchRequest& r) const {
+        return config == c && root == r.root && roots == r.roots && filename == r.filename_query &&
+            recursive == r.recursive && skip_system == r.skip_system_locations && minimum == r.minimum_file_bytes &&
+            maximum == r.maximum_file_bytes && document_maximum == r.maximum_document_bytes;
+    }
+    bool Arm() {
+        constexpr DWORD mask = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+            FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE |
+            FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_SECURITY;
+        for (size_t i = 0; i < watches.size(); ++i) {
+            const auto& path = config.roots[i].path;
+            auto& watch = watches[i];
+            watch.version = PathVersion(path, FILE_FLAG_BACKUP_SEMANTICS);
+            if (watch.version.empty() || !Accessible(path)) return false;
+            watch.event = FindFirstChangeNotificationW(LongPath(path).c_str(), TRUE, mask);
+            if (watch.event == INVALID_HANDLE_VALUE) return false;
+        }
+        return true;
+    }
+    bool Unchanged() const {
+        for (size_t i = 0; i < watches.size(); ++i) {
+            const auto& watch = watches[i];
+            if (watch.version != PathVersion(config.roots[i].path, FILE_FLAG_BACKUP_SEMANTICS) ||
+                WaitForSingleObject(watch.event, 0) != WAIT_TIMEOUT) return false;
+        }
+        return true;
+    }
+};
 struct ContentIndex::Impl {
+    std::unique_ptr<VerifiedContentScope> verified_scope;
     std::wstring path;
     HANDLE writer_mutex = nullptr;
     HANDLE pause_event = nullptr;
@@ -1491,6 +1546,9 @@ bool ContentIndex::SearchTask(const ContentSearchRequest& request, const std::at
     const auto cache_started = ContentTiming::NowMicros();
     auto config = Configuration();
     FilterPersistentRoots(config, WorkerPersistentDeviceFacts);
+    std::unique_ptr<VerifiedContentScope> scope;
+    std::atomic<uint64_t> verified_files{0};
+    bool supplement_done = false;
     struct Version { uint64_t size = 0, modified = 0; std::wstring value; };
     std::map<std::wstring, Version> versions;
     std::mutex versions_mutex;
@@ -1517,6 +1575,8 @@ bool ContentIndex::SearchTask(const ContentSearchRequest& request, const std::at
     size_t hits = 0;
     bool accepted = true;
     auto deliver = [&](const ContentSearchProgress& state, std::vector<ContentHit> batch) {
+        if (state.done && !state.truncated && !state.error && state.total_files == state.scanned_files &&
+            state.scanned_files == verified_files.load()) supplement_done = true;
         if (prefetch.done || state.done || cancel) { prefetch.Stop(); read_slot.reset(); }
         try {
             if (accepted) accepted = callback(state, std::move(batch));
@@ -1533,8 +1593,10 @@ bool ContentIndex::SearchTask(const ContentSearchRequest& request, const std::at
         const auto key = ContentScopeKey(path);
         std::lock_guard lock(versions_mutex);
         const auto found = versions.find(key);
-        return found != versions.end() && found->second.size == size && found->second.modified == modified &&
+        const bool matches = found != versions.end() && found->second.size == size && found->second.modified == modified &&
             !version.empty() && found->second.value == version;
+        if (matches) ++verified_files;
+        return matches;
     };
     if (!deliver(progress, {})) {
         timing.Finish(0, 0, 0, true, ERROR_CANCELLED);
@@ -1619,6 +1681,26 @@ bool ContentIndex::SearchTask(const ContentSearchRequest& request, const std::at
         }
         // All caller-owned statements have been finalized. Transfer this exact
         // transaction, rather than opening a newer snapshot after the hit query.
+        if (prefetch_negatives && progress.index_revision && !request.incremental && !config.shared_scope &&
+            !config.roots.empty() && !cancel) {
+            {
+                std::lock_guard lock(impl_->mu);
+                scope = std::move(impl_->verified_scope);
+            }
+            if (scope && scope->revision == progress.index_revision && scope->Matches(config, request) &&
+                versions.size() == cached_positive_paths.size() && scope->Unchanged() && !cancel) {
+                progress.done = true;
+                progress.scanned_files = progress.scanned_bytes = progress.total_files = 0;
+                timing.Finish(0, 0, hits, false, ERROR_SUCCESS);
+                if (!deliver(progress, {}) || cancel) return false;
+                std::lock_guard lock(impl_->mu);
+                impl_->verified_scope = std::move(scope);
+                return true;
+            }
+            scope = std::make_unique<VerifiedContentScope>(config, request);
+            if (scope->Arm()) scope->revision = progress.index_revision;
+            else scope.reset();
+        }
         if (prefetch_negatives) {
             sqlite3_progress_handler(db, 512, [](void* value) {
                 const auto& state = *static_cast<Prefetch*>(value);
@@ -1667,6 +1749,10 @@ bool ContentIndex::SearchTask(const ContentSearchRequest& request, const std::at
     }
     ContentTaskCache cache{FileVersion, excluded, fresh, true};
     const bool completed = RunContentTaskSupplement(config,request,cancel,cache,progress,hits,deliver, {}, &timing);
+    if (completed && accepted && supplement_done && !cancel && scope && scope->revision && scope->Unchanged()) {
+        std::lock_guard lock(impl_->mu);
+        impl_->verified_scope = std::move(scope);
+    }
     return completed && accepted;
 }
 } // namespace pulse::index

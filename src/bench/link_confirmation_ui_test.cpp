@@ -5,6 +5,7 @@
 
 #include "../ui/file_operation_dialog.h"
 #include "../app/exit_confirmation.h"
+#include "../ops/ops_manager.h"
 #include "../common/localization.h"
 #include "../common/windows_compat.h"
 #include "snapshot_output.h"
@@ -104,6 +105,11 @@ bool CaptureVisibleClient(HWND dialog, const std::filesystem::path& output, bool
     RECT client{};
     POINT origin{};
     if (!GetClientRect(dialog, &client) || !ClientToScreen(dialog, &origin)) return false;
+    for (LONG y : {16L, client.bottom / 2, client.bottom - 16}) {
+        for (LONG x : {16L, client.right / 2, client.right - 16}) {
+            if (GetAncestor(WindowFromPoint({origin.x + x, origin.y + y}), GA_ROOT) != dialog) return false;
+        }
+    }
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth = client.right;
@@ -144,10 +150,14 @@ int wmain(int argc, wchar_t** argv) {
     pulse::compat::EnableDpiAwareness();
     const HRESULT com = OleInitialize(nullptr);
     bool dark = true, exit_dialog = false, recycle_dialog = false, english = false, cancel = false, narrow = false;
+    bool recovery_dialog = false, mixed = false, retry = false;
     bool business_prompts_only = false;
     for (int i = 1; i < argc; ++i) {
         if (wcscmp(argv[i], L"--light") == 0) dark = false;
         else if (wcscmp(argv[i], L"--exit") == 0) exit_dialog = true;
+        else if (wcscmp(argv[i], L"--recovery") == 0) recovery_dialog = true;
+        else if (wcscmp(argv[i], L"--mixed-recovery") == 0) recovery_dialog = mixed = true;
+        else if (wcscmp(argv[i], L"--retry") == 0) retry = true;
         else if (wcscmp(argv[i], L"--recycle") == 0) { recycle_dialog = true; cancel = true; }
         else if (wcscmp(argv[i], L"--english") == 0) english = true;
         else if (wcscmp(argv[i], L"--cancel") == 0) cancel = true;
@@ -160,7 +170,9 @@ int wmain(int argc, wchar_t** argv) {
         if (SUCCEEDED(com)) OleUninitialize();
         return result;
     }
-    const std::wstring image_name = std::wstring(recycle_dialog ? L"recycle_confirmation_" : exit_dialog ? L"exit_confirmation_" : L"link_confirmation_") +
+    const std::wstring kind = mixed ? L"mixed_recovery" : recovery_dialog ? L"recovery" :
+        recycle_dialog ? L"recycle" : exit_dialog ? L"exit" : L"link";
+    const std::wstring image_name = kind + L"_confirmation_" +
         (dark ? L"dark" : L"light") + (english ? L"_en" : L"") +
         (narrow ? L"_144_narrow" : L"") + (cancel ? L"_cancel" : L"") + L".png";
     const auto output = std::filesystem::absolute(std::filesystem::path(L"bench_data") / image_name).wstring();
@@ -185,6 +197,8 @@ int wmain(int argc, wchar_t** argv) {
             if (SUCCEEDED(capture_com)) CoUninitialize();
             return;
         }
+        if (recovery_dialog)
+            SetWindowPos(dialog, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         Sleep(250);
         if (narrow) {
             RECT rect{}; GetWindowRect(dialog, &rect);
@@ -198,15 +212,24 @@ int wmain(int argc, wchar_t** argv) {
         pulse::ui::ConfirmDialogInspection inspection;
         RECT client{}; GetClientRect(dialog, &client);
         layout_ok = SendMessageW(dialog, pulse::ui::kConfirmInspectMessage, 0, reinterpret_cast<LPARAM>(&inspection)) &&
-            (exit_dialog || inspection.row_count == (recycle_dialog ? 2 : 4)) &&
+            (exit_dialog || inspection.row_count == (mixed ? 3u : (recovery_dialog || recycle_dialog ? 2u : 4u))) &&
             inspection.content.bottom <= std::min(inspection.primary.top, inspection.cancel.top) &&
             inspection.primary.left >= 0 && inspection.cancel.left >= 0 &&
             inspection.primary.right <= client.right && inspection.cancel.right <= client.right &&
-            (inspection.primary.left >= inspection.cancel.right || inspection.cancel.left >= inspection.primary.right);
+            (inspection.primary.left >= inspection.cancel.right || inspection.cancel.left >= inspection.primary.right ||
+                (mixed && inspection.cancel.bottom <= inspection.primary.top && inspection.primary.bottom <= client.bottom));
         const float scale = (inspection.close.right - inspection.close.left) / 46.0f;
         layout_ok = layout_ok && scale > 0 &&
             inspection.primary.right - inspection.primary.left >= 79.9f * scale &&
             inspection.cancel.right - inspection.cancel.left >= 79.9f * scale;
+        if (recovery_dialog) {
+            layout_ok = layout_ok && inspection.focus == 1 &&
+                (mixed ? inspection.alternate.right - inspection.alternate.left >= 79.9f * scale &&
+                    inspection.alternate.left >= 0 && inspection.alternate.right <= client.right &&
+                    inspection.content.bottom <= inspection.alternate.top &&
+                    (inspection.alternate.right <= inspection.cancel.left || inspection.alternate.bottom <= inspection.cancel.top)
+                    : inspection.alternate.right == inspection.alternate.left);
+        }
         DWORD_PTR result = 0;
         captured = SendMessageTimeoutW(dialog, pulse::ui::kConfirmSnapshotMessage, 0,
             reinterpret_cast<LPARAM>(output.c_str()), SMTO_ABORTIFHUNG, 5000, &result) && result;
@@ -214,8 +237,9 @@ int wmain(int argc, wchar_t** argv) {
             // Escape keeps the task running; the destructive exit is not the default.
             PostMessageW(dialog, WM_KEYDOWN, VK_ESCAPE, 0);
         } else {
-            // Cancel is the default; a single Tab reaches Continue.
+            // In mixed recovery, Tab first reaches Clear records, then Retry.
             if (!cancel) PostMessageW(dialog, WM_KEYDOWN, VK_TAB, 0);
+            if (mixed && retry && !cancel) PostMessageW(dialog, WM_KEYDOWN, VK_TAB, 0);
             PostMessageW(dialog, WM_KEYDOWN, VK_RETURN, 0);
         }
         if (SUCCEEDED(capture_com)) CoUninitialize();
@@ -226,7 +250,27 @@ int wmain(int argc, wchar_t** argv) {
     info.link_impact.path = L"C:\\备份\\项目\\" + std::wstring(140, L'长') + L"链接目录";
     info.link_impact.resolved_path = L"\\\\server\\share\\重要资料\\" + std::wstring(160, L'文') + L"项目";
     bool behavior = false;
-    if (recycle_dialog) {
+    if (recovery_dialog) {
+        pulse::ops::RecoverySnapshot snapshot;
+        auto& deletion = snapshot.entries.emplace_back();
+        deletion.was_active = true;
+        deletion.request.type = pulse::ops::OpType::RecycleDelete;
+        deletion.request.sources = {L"C:\\Projects\\资料\\report.docx", L"C:\\Projects\\资料\\notes.txt"};
+        snapshot.has_uncertain_destructive = true;
+        if (mixed) {
+            snapshot.entries.emplace_back().request.sources = {L"C:\\Projects\\draft.txt"};
+            snapshot.retryable_count = 1;
+        }
+        auto spec = pulse::ui::BuildRecoveryConfirmationSpec(snapshot);
+        bool clear = false;
+        spec.alternate_selected = &clear;
+        const bool accepted = pulse::ui::ShowConfirmDialog(nullptr, spec, dark, D2D1::ColorF(0x0078D4));
+        using I = pulse::l10n::StringId;
+        behavior = !spec.message.empty() && spec.cancel_is_default && spec.danger == !mixed &&
+            spec.confirm_text == pulse::l10n::Get(mixed ? I::LockedItemRetry : I::RecoveryClear) &&
+            spec.cancel_text == pulse::l10n::Get(I::RecoveryLater) &&
+            accepted == !cancel && clear == (accepted && mixed && !retry);
+    } else if (recycle_dialog) {
         HWND owner = CreateWindowExW(0, L"STATIC", L"Isolated recycle UI fixture",
             WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 1000, 700, nullptr, nullptr,
             GetModuleHandleW(nullptr), nullptr);
@@ -300,8 +344,8 @@ int wmain(int argc, wchar_t** argv) {
     const bool ok = captured && behavior && layout_ok && visible_ok;
     std::printf("capture=%d behavior=%d layout=%d visible=%d\n",
         captured.load(), behavior, layout_ok.load(), visible_ok.load());
-    std::printf("[%s] %s %s dialog captures and keyboard behavior is safe\n",
-        ok ? "PASS" : "FAIL", dark ? "dark" : "light", recycle_dialog ? "recycle" : exit_dialog ? "exit" : "link");
+    std::printf("[%s] %s %ls dialog captures and keyboard behavior is safe\n",
+        ok ? "PASS" : "FAIL", dark ? "dark" : "light", kind.c_str());
     if (SUCCEEDED(com)) OleUninitialize();
     return ok ? 0 : 1;
 }

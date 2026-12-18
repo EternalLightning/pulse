@@ -55,6 +55,8 @@ constexpr UINT_PTR kConnectTimeout = 2;
 constexpr UINT_PTR kScopeTooltipTimer = 3;
 constexpr UINT_PTR kScrollTimer = 4;
 constexpr UINT_PTR kResultHoldTimer = 5;
+constexpr UINT_PTR kIdleGraphicsTimer = 6;
+constexpr UINT kIdleGraphicsDelayMs = 3 * 60 * 1000;
 constexpr UINT kSearchDebounceMs = 180;
 constexpr uint64_t kSession = 0x50554c534547534full;
 constexpr float kHeader = 76, kResultsTop = 174, kFooter = 48, kRow = 88;
@@ -67,6 +69,8 @@ const std::wstring& Text(StringId id) { return l10n::Get(id); }
 struct GlobalSearchWindow::Impl {
     std::function<void(const std::wstring&, bool)> open_callback;
     HWND hwnd = nullptr, edit = nullptr;
+    ULONGLONG release_graphics_at = 0;
+    bool graphics_idle = false;
     HFONT edit_font = nullptr;
     ComPtr<IDWriteTextFormat> edit_format;
     HBRUSH background = nullptr;
@@ -122,7 +126,7 @@ struct GlobalSearchWindow::Impl {
     float empty_art_scale = 0;
     ui::Compositor compositor;
     ui::fluent::Painter painter;
-    ui::FluentMenu order_menu;
+    std::optional<ui::FluentMenu> order_menu;
     ui::WindowMaterial material;
     ui::WindowEffect effect = ui::WindowEffect::None;
     std::wstring background_image;
@@ -140,7 +144,7 @@ struct GlobalSearchWindow::Impl {
             (static_cast<UINT32>(std::lround(color.g * 255)) << 8) | static_cast<UINT32>(std::lround(color.b * 255));
     }
     void ApplyAppearance() {
-        if (!hwnd) return;
+        if (!hwnd || graphics_idle) return;
         material.Invalidate();
         backdrop = ui::ApplyWindowEffect(hwnd, background_image.empty() ? effect : ui::WindowEffect::None, dark);
         if (background) DeleteObject(background);
@@ -333,11 +337,39 @@ struct GlobalSearchWindow::Impl {
         Cancel();
         ClearPreviousResults();
         rows.clear(); groups.clear();
-        order_menu.Dismiss();
+        local_result = {}; network_result = {}; display_alias_hits.clear();
+        if (order_menu) order_menu->Dismiss();
         order_hover = order_press = Focus::Edit;
         if (GetCapture() == hwnd) ReleaseCapture();
         HideScopeTooltip();
-        if (hwnd) ShowWindow(hwnd, SW_HIDE);
+        if (!hwnd) return;
+        ShowWindow(hwnd, SW_HIDE);
+        if (!graphics_idle && !release_graphics_at) {
+            release_graphics_at = GetTickCount64() + kIdleGraphicsDelayMs;
+            if (!SetTimer(hwnd, kIdleGraphicsTimer, kIdleGraphicsDelayMs, nullptr))
+                release_graphics_at = 0;
+        }
+    }
+    void ReleaseIdleGraphics() {
+        if (!release_graphics_at || IsWindowVisible(hwnd) || order_popup != Focus::Edit) return;
+        const auto now = GetTickCount64();
+        if (now < release_graphics_at) {
+            SetTimer(hwnd, kIdleGraphicsTimer, static_cast<UINT>(release_graphics_at - now), nullptr);
+            return;
+        }
+        KillTimer(hwnd, kIdleGraphicsTimer);
+        release_graphics_at = 0;
+        // Keep the notification HWND, edit contents and borrowed clients alive.
+        // No worker joins or client restarts are needed on the UI thread.
+        graphics_idle = true;
+        order_menu.reset();
+        painter.SetCompositor(nullptr);
+        material.SetCompositor(nullptr);
+        material.Invalidate();
+        empty_art.Reset(); empty_art_target = nullptr;
+        logo.Reset(); logo_target = nullptr;
+        brush.Reset(); target.Reset(); edit_format.Reset(); write_factory.Reset();
+        compositor.Shutdown();
     }
     void ClearPreviousResults() {
         previous_results.reset();
@@ -533,15 +565,17 @@ struct GlobalSearchWindow::Impl {
         ReorderResults(anchor, now);
     }
     void OpenOrderMenu(Focus control) {
-        if (order_popup != Focus::Edit || !EnsureTarget() || !order_menu.Create(hwnd, &compositor, scale)) return;
+        if (order_popup != Focus::Edit || !EnsureTarget()) return;
+        if (!order_menu) order_menu.emplace();
+        if (!order_menu->Create(hwnd, &compositor, scale)) return;
         const auto bounds = ControlBounds(control);
         POINT points[] = {{Px(bounds.left), Px(bounds.top)}, {Px(bounds.right), Px(bounds.bottom)}};
         MapWindowPoints(hwnd, nullptr, points, 2);
-        order_menu.SetTheme(dark, accent_color);
-        order_menu.SetTopmost(true);
+        order_menu->SetTheme(dark, accent_color);
+        order_menu->SetTopmost(true);
         order_popup = control;
         Invalidate();
-        const int command = order_menu.TrackDropdown({points[0].x, points[0].y, points[1].x, points[1].y}, OrderItems(control));
+        const int command = order_menu->TrackDropdown({points[0].x, points[0].y, points[1].x, points[1].y}, OrderItems(control));
         order_popup = Focus::Edit;
         if (IsWindowVisible(hwnd)) ApplyOrderCommand(control, command);
         Invalidate();
@@ -559,7 +593,7 @@ struct GlobalSearchWindow::Impl {
         if (composing) return false;
         if (key == VK_ESCAPE) { Hide(); return true; }
         if (key == VK_TAB) {
-            if (order_popup != Focus::Edit) order_menu.RequestDismiss();
+            if (order_popup != Focus::Edit && order_menu) order_menu->RequestDismiss();
             TraverseFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
             return true;
         }
@@ -612,6 +646,7 @@ struct GlobalSearchWindow::Impl {
             EditBackground(), window, message, wp, lp);
     }
     void Layout() {
+        if (graphics_idle) return;
         RECT rect{}; GetClientRect(hwnd, &rect);
         width = static_cast<float>(rect.right) / scale; height = static_cast<float>(rect.bottom) / scale;
         ResetResultReflow();
@@ -642,6 +677,7 @@ struct GlobalSearchWindow::Impl {
         ClampSelection(); Invalidate();
     }
     bool EnsureTarget() {
+        if (graphics_idle) return false;
         if (target) return true;
         if (!write_factory && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(write_factory.GetAddressOf())))) return false;
         RECT rect{}; GetClientRect(hwnd, &rect);
@@ -987,7 +1023,9 @@ struct GlobalSearchWindow::Impl {
             SetTextColor(dc, RGB(static_cast<BYTE>(ink.r * 255), static_cast<BYTE>(ink.g * 255), static_cast<BYTE>(ink.b * 255))); return reinterpret_cast<LRESULT>(background);
         }
         case WM_TIMER:
-            if (wp == kScrollTimer) {
+            if (wp == kIdleGraphicsTimer) {
+                ReleaseIdleGraphics();
+            } else if (wp == kScrollTimer) {
                 TickMotion(ui::AnimationTimeMs());
             } else if (wp == kResultHoldTimer) {
                 if (previous_results && ui::AnimationTimeMs() >= previous_results->expires_at) {
@@ -1129,6 +1167,12 @@ struct GlobalSearchWindow::Impl {
         return self ? self->Message(message, wp, lp) : DefWindowProcW(window, message, wp, lp);
     }
     bool Show(HWND owner, bool use_dark, float requested_scale, const std::wstring& folder, bool pinyin) {
+        if (hwnd) KillTimer(hwnd, kIdleGraphicsTimer);
+        release_graphics_at = 0;
+        if (graphics_idle) {
+            graphics_idle = false;
+            EnsureTarget();
+        }
         dark = use_dark; scale = requested_scale > 0 ? requested_scale : 1;
         search_pinyin = pinyin;
         const HWND foreground = GetForegroundWindow();

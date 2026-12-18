@@ -9,6 +9,7 @@
 #include "../../third_party/sqlite/sqlite3.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -63,6 +64,9 @@ std::string SortOrder(ContentResultSort sort, bool descending, bool stable_ties 
 }
 }
 struct ContentResultStore::Impl {
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kIdleDelay = std::chrono::seconds(30);
+    static constexpr size_t kIdlePages = 2;
     HWND notify; UINT message;
     sqlite3* db = nullptr;
     std::wstring path;
@@ -71,6 +75,7 @@ struct ContentResultStore::Impl {
     std::deque<std::function<void()>> tasks;
     std::map<size_t,std::vector<Row>> pages;
     std::deque<size_t> lru;
+    Clock::time_point trim_at = Clock::time_point::max();
     std::set<size_t> pending;
     std::atomic<size_t> count{0}, raw{0};
     std::atomic<uint64_t> revision{0}, filter_epoch{0}, page_epoch{0};
@@ -88,10 +93,23 @@ struct ContentResultStore::Impl {
         if (db) sqlite3_close(db);
         if (!path.empty()) DeleteFileW(path.c_str());
     }
-    const Row* FindCachedRowLocked(size_t index) const {
+    void ScheduleTrimLocked() {
+        const bool sleeping = trim_at == Clock::time_point::max();
+        trim_at = Clock::now() + kIdleDelay;
+        if (sleeping) wake.notify_one();
+    }
+    const Row* FindCachedRowLocked(size_t index, bool touch = false) {
         const auto found = pages.find(index / kPageSize);
         const size_t row = index % kPageSize;
-        return found != pages.end() && row < found->second.size() ? &found->second[row] : nullptr;
+        if (found == pages.end() || row >= found->second.size()) return nullptr;
+        if (touch && !lru.empty()) {
+            if (lru.back() != found->first) {
+                const auto it = std::find(lru.begin(), lru.end(), found->first);
+                if (it != lru.end()) std::rotate(it, it + 1, lru.end());
+            }
+            if (trim_at != Clock::time_point::max()) trim_at = Clock::now() + kIdleDelay;
+        }
+        return &found->second[row];
     }
     void Notify() { ++revision; if(notify && message) PostMessageW(notify,message,0,0); }
     void FinishSort(uint64_t epoch) {
@@ -220,11 +238,37 @@ struct ContentResultStore::Impl {
         { std::lock_guard lock(mu); if(stopping) return; tasks.push_back(std::move(task)); }
         wake.notify_one();
     }
+    void TrimIdlePages() {
+        // Match the mutation lock order. Free row strings and SQLite pages
+        // outside the cache lock used by paints.
+        std::map<size_t, std::vector<Row>> retired;
+        std::lock_guard database(io);
+        {
+            std::lock_guard cache(mu);
+            if (stopping || !tasks.empty() || Clock::now() < trim_at) return;
+            trim_at = Clock::time_point::max();
+            while (lru.size() > kIdlePages) {
+                retired.insert(pages.extract(lru.front()));
+                lru.pop_front();
+            }
+        }
+        if (db) sqlite3_db_release_memory(db);
+    }
     void Run() {
         for (;;) {
             std::function<void()> task;
             {
-                std::unique_lock lock(mu); wake.wait(lock,[&]{return stopping || !tasks.empty();});
+                std::unique_lock lock(mu);
+                while (!stopping && tasks.empty()) {
+                    const auto deadline = trim_at;
+                    if (deadline == Clock::time_point::max()) wake.wait(lock);
+                    else if (Clock::now() < deadline) wake.wait_until(lock, deadline);
+                    else {
+                        lock.unlock();
+                        TrimIdlePages();
+                        lock.lock();
+                    }
+                }
                 if(stopping) { tasks.clear(); return; }
                 task=std::move(tasks.front()); tasks.pop_front();
             }
@@ -280,6 +324,7 @@ struct ContentResultStore::Impl {
             std::erase(lru,page);
             while(pages.size()>=kCachePages && !lru.empty()) { pages.erase(lru.front()); lru.pop_front(); }
             pages[page]=std::move(rows); lru.push_back(page);
+            ScheduleTrimLocked();
         }
         Notify();
     }
@@ -303,6 +348,7 @@ struct ContentResultStore::Impl {
         ++page_epoch; ++revision; pending.clear(); pages.swap(replacement); lru.clear();
         for (size_t page : recent) if (pages.contains(page)) lru.push_back(page);
         count=new_count;
+        ScheduleTrimLocked();
     }
 };
 ContentResultStore::ContentResultStore(HWND notify,UINT message):impl_(std::make_shared<Impl>(notify,message)) {
@@ -502,7 +548,7 @@ bool ContentResultStore::Sorting() const { return impl_->sorting; }
 bool ContentResultStore::Get(size_t index, Row& row) const {
     {
         std::lock_guard lock(impl_->mu);
-        if (const Row* cached = impl_->FindCachedRowLocked(index)) {
+        if (const Row* cached = impl_->FindCachedRowLocked(index, true)) {
             row = *cached;
             return true;
         }
@@ -513,7 +559,7 @@ bool ContentResultStore::Get(size_t index, Row& row) const {
 bool ContentResultStore::GetForDisplay(size_t index, fs::DirEntry& entry, std::wstring& snippet) const {
     {
         std::lock_guard lock(impl_->mu);
-        if (const Row* cached = impl_->FindCachedRowLocked(index)) {
+        if (const Row* cached = impl_->FindCachedRowLocked(index, true)) {
             entry = cached->entry;
             snippet = cached->snippet;
             return true;

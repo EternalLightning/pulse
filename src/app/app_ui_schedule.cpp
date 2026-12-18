@@ -122,6 +122,7 @@ void SyncUiScheduling(AppState& s) {
             plan.Include(s.folder_size_sort_due ? s.folder_size_sort_due : now);
         plan.Include(s.ui_schedule.operation_window_due);
         if (visible) {
+            plan.Include(s.dragHoverTab.due);
             plan.Include(HoverTooltipDeadline(s));
             plan.Include(s.renderer.DetailsPreviewDeadline());
             plan.Include(EmbeddedTerminalCaretDeadline(s));
@@ -166,6 +167,11 @@ bool RunUiDeadlines(AppState& s, uint64_t now) {
         if (valid) ShowRenameOverlay(s);
     }
     if (IsWindowVisible(s.hwnd) && !IsIconic(s.hwnd)) {
+        // OLE may not send another DragOver while the pointer is stationary.
+        if (s.dragHoverTab.due && s.dragHoverTab.due <= now) {
+            if (s.dropTarget && s.dropTarget->HasActiveDrag()) s.dropTarget->RefreshDragFeedback();
+            else s.dragHoverTab = {};
+        }
         if (const auto due = HoverTooltipDeadline(s); due && due <= now) {
             s.ui_schedule.tooltip_checked_since = s.hoverSince;
             s.tooltipText = TooltipForHover(s);

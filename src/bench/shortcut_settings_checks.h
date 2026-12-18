@@ -89,8 +89,52 @@ inline void RunShortcutSettingsChecks(const std::filesystem::path& root,
     check(s.settings.page() == 10 && BuildVm(s, false).settings_page == 10,
         "production BuildVm resolves the shortcuts settings page");
     const auto rows = app::BuildShortcutSettingsRows({}, {});
-    check(rows.size() == app::GetCommandCatalog().size() && !rows.empty(),
-        "shortcut settings exposes ordinary command rows from the catalog");
+    check(rows.size() == app::GetShortcutCatalog().size() &&
+          std::ranges::all_of(app::GetCommandCatalog(), [&](const auto& command) {
+              return std::ranges::any_of(rows, [&](const auto& row) { return row.command == command.command; });
+          }), "shortcut settings exposes the complete command and gesture catalog");
+    app::AppPrefs legacy;
+    legacy.command_shortcuts = {{app::CmdCopy, {'R', true}}, {app::CmdCut, {'N', true, true}}};
+    legacy.global_search_enabled = true;
+    legacy.global_search_modifiers = MOD_CONTROL;
+    legacy.global_search_key = 'N';
+    app::LoadShortcutBindings(legacy);
+    check(app::LookupCommandShortcut('R', true, false, false) == app::CmdCopy &&
+          app::LookupCommandShortcut('N', true, true, false) == app::CmdCut &&
+          app::LookupCommandShortcut('N', true, false, false) == app::CmdNone &&
+          !app::EffectiveCommandShortcut(app::CmdRefreshAlternate, legacy.command_shortcuts).key,
+          "previous custom and global bindings take priority over new defaults in settings and dispatch");
+    legacy.global_search_key = 'T';
+    app::LoadShortcutBindings(legacy);
+    check(!app::EffectiveCommandShortcut(app::CmdNewTab).key &&
+          app::LookupCommandShortcut('W', true, false, false) == app::CmdTabClose,
+          "an existing global Ctrl+T binding disables only the conflicting tab shortcut");
+    s.appPrefs.command_shortcuts = {
+        {app::CmdMiddleCloseTab, {app::kMiddleClick, true}},
+        {app::CmdDoubleProperties, {app::kDoubleClick, false, true}},
+        {app::CmdDragHoverTab, {app::kDragHover, false, false, true}},
+        {app::CmdRenameNext, {VK_F9}}};
+    app::AppPrefs saved;
+    check(saved.FromJson(s.appPrefs.ToJson()) &&
+          std::ranges::equal(saved.command_shortcuts, s.appPrefs.command_shortcuts, [](const auto& a, const auto& b) {
+              return a.command == b.command && a.shortcut == b.shortcut;
+          }),
+          "all mouse gesture types and rename bindings round trip through preferences");
+    app::LoadShortcutBindings(s.appPrefs);
+    HandleShortcutSettingsAction(s, ui::ShortcutRemove, app::CmdMiddleCloseTab);
+    check(!app::EffectiveCommandShortcut(app::CmdMiddleCloseTab).key,
+          "removing a gesture disables middle click on tabs");
+    HandleShortcutSettingsAction(s, ui::ShortcutReset, app::CmdMiddleCloseTab);
+    check(app::EffectiveCommandShortcut(app::CmdMiddleCloseTab) == app::CommandShortcut{app::kMiddleClick},
+          "reset restores the default gesture without modifiers");
+    PostMessageW(s.hwnd, WM_KEYDOWN, VK_DOWN, 0);
+    PostMessageW(s.hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    HandleShortcutSettingsAction(s, ui::ShortcutEdit, app::CmdMiddleCloseTab);
+    check(app::EffectiveCommandShortcut(app::CmdMiddleCloseTab) == app::CommandShortcut{app::kMiddleClick, true},
+          "selecting Ctrl+middle click from the gesture menu updates the live binding");
+    check(DialogAction(s, ui::ShortcutEdit, app::CmdRenameNext, L"Tab") &&
+          app::LookupRenameShortcut(VK_TAB, false, false, false) == app::CmdRenameNext,
+          "keyboard editor accepts Tab for sequential rename");
     app::CommandShortcut f8{VK_F8};
     s.appPrefs.command_shortcuts = {{app::CmdCopy, f8}};
     app::ConfigureCommandShortcuts(s.appPrefs.command_shortcuts);
@@ -109,7 +153,7 @@ inline void RunShortcutSettingsChecks(const std::filesystem::path& root,
     s.appPrefs.global_search_key = 'Y';
     check(DialogAction(s, ui::ShortcutEdit, app::CmdCopy, L"Ctrl+T", true) &&
         app::EffectiveCommandShortcut(app::CmdCopy).key == 'C',
-        "shortcut input rejects reserved navigation keys and cancel preserves the binding");
+        "shortcut input rejects a combination assigned to new tab and cancel preserves the binding");
     check(DialogAction(s, ui::ShortcutEdit, app::CmdCopy, L"Ctrl+V", true) &&
         app::EffectiveCommandShortcut(app::CmdCopy).key == 'C',
         "shortcut input rejects another command's effective binding");
@@ -156,6 +200,11 @@ inline void RunShortcutSettingsChecks(const std::filesystem::path& root,
         const auto rect = D2D1::RectF(0, 0, width * scale, 900 * scale);
         s.settings.SetScroll(0, 100000);
         auto vm = BuildVm(s, false);
+        if (dark) {
+            vm.settings_shortcut_filter = l10n::Pick(L"鼠标操作", L"Mouse actions");
+            vm.settings_shortcuts = app::BuildShortcutSettingsRows(s.appPrefs.command_shortcuts, vm.settings_shortcut_filter);
+            check(vm.settings_shortcuts.size() == 4, "mouse actions are searchable in both languages");
+        }
         const auto layout = ui::MakeSettingsLayout(vm, rect, scale, s.renderer.TitleBarHeight(), 28 * scale,
             &measuring, s.renderer.EffectiveSidebarWidth(rect.right));
         auto index_vm = vm; index_vm.settings_page = 1;

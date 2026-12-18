@@ -12,6 +12,8 @@
 
 namespace pulse::ui {
 struct NavigationMotionUiTest {
+    static void EnableMotion(MainRenderer& renderer) { renderer.motion_enabled_ = true; }
+
     static std::optional<uint32_t> BackgroundPixel(AppState& s, D2D1_RECT_F bounds, float scale) {
         using Microsoft::WRL::ComPtr;
         auto* dc = s.compositor.Dc();

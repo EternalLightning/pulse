@@ -793,20 +793,21 @@ int wmain(int argc, wchar_t** argv) {
         pulse::index::NetworkAgentClient network;
         pulse::app::SettingsController settings;
         settings.BindUi(prefs, context, index, network, {});
-        bool ok = Report("new tabs duplicate the current page by default", !prefs.new_tab_home);
+        bool ok = Report("new tabs start at Home by default", prefs.new_tab_home);
         settings.ToggleUi(20);
         pulse::app::AppPrefs loaded;
         loaded.persist = false;
-        ok &= Report("Home selection persists", prefs.new_tab_home &&
-            loaded.FromJson(prefs.ToJson()) && loaded.new_tab_home);
-        settings.ToggleUi(20);
         ok &= Report("duplicate selection persists", !prefs.new_tab_home &&
             loaded.FromJson(prefs.ToJson()) && !loaded.new_tab_home);
-        loaded.new_tab_home = true;
-        ok &= Report("legacy preferences keep duplicate behavior", loaded.FromJson(L"{}") && !loaded.new_tab_home);
-        loaded.new_tab_home = true;
+        settings.ToggleUi(20);
+        ok &= Report("Home selection persists", prefs.new_tab_home &&
+            loaded.FromJson(prefs.ToJson()) && loaded.new_tab_home);
+        loaded.new_tab_home = loaded.close_last_tab_window = false;
+        ok &= Report("missing tab preferences use Explorer defaults",
+            loaded.FromJson(L"{}") && loaded.new_tab_home && loaded.close_last_tab_window);
+        loaded.new_tab_home = loaded.close_last_tab_window = false;
         loaded.ResetToDefaults();
-        ok &= Report("reset restores duplicate behavior", !loaded.new_tab_home);
+        ok &= Report("reset restores Explorer tab defaults", loaded.new_tab_home && loaded.close_last_tab_window);
         return ok ? 0 : 1;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--layout-search-prefs") {

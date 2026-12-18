@@ -24,6 +24,12 @@
 #include <string>
 #include <string_view>
 
+namespace pulse::ops {
+struct TransferIntegrationProbe {
+    static uint32_t RequestId(const OpsManager& manager) { return manager.current_req_id_.load(); }
+};
+}
+
 namespace {
 namespace fs = std::filesystem;
 using namespace pulse::ops;
@@ -157,6 +163,62 @@ public:
 };
 
 #include "operation_permission_cases.h"
+
+void SmallFileCopy(const fs::path& root, HWND owner, size_t count) {
+    Session session(root, owner);
+    session.manager.SetVerifyCopies(false);
+    const auto destination = root / L"destination";
+    fs::create_directories(destination);
+    auto request = Request(OpType::Copy, {}, destination);
+    const auto payload = [](size_t i) {
+        auto bytes = std::to_string(i);
+        bytes.resize(4096, static_cast<char>('a' + i % 26));
+        return bytes;
+    };
+    for (size_t i = 0; i < count; ++i) {
+        const auto source = root / L"source" / (std::to_wstring(i) + L".txt");
+        Write(source, payload(i));
+        request.sources.push_back(source.wstring());
+    }
+    const auto start = GetTickCount64();
+    const auto task = session.manager.Submit(std::move(request));
+    if (!task) throw std::runtime_error("small-copy admission failed");
+    uint32_t previous = 0;
+    size_t observed = 0;
+    uint64_t first = 0, largest = 0;
+    if (!Wait([&] {
+        const auto id = TransferIntegrationProbe::RequestId(session.manager);
+        const auto current = session.manager.Status();
+        if (id && id == TransferIntegrationProbe::RequestId(session.manager)) {
+            if (previous != id) {
+                previous = id;
+                first = current.completed_items;
+                ++observed;
+            }
+            if (current.completed_items >= first)
+                largest = (std::max)(largest, current.completed_items - first);
+        }
+        return !current.active && session.Finished(task).has_value();
+    }, 900000)) {
+        Diagnostics(session.manager.Status());
+        session.manager.CancelCurrent();
+        throw std::runtime_error("small-copy timed out");
+    }
+    const auto status = *session.Finished(task);
+    const auto elapsed = GetTickCount64() - start;
+    std::printf("[DIAG] small-copy files=%zu bytes_each=4096 elapsed_ms=%llu observed_requests=%zu max_progress_delta=%llu\n",
+        count, elapsed, observed, largest);
+    Check(status.phase == OpPhase::Completed && status.completed_items == count && status.total_items == count,
+        "small copy reports every file completed");
+    size_t matched = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto name = std::to_wstring(i) + L".txt";
+        const auto expected = payload(i);
+        if (Read(destination / name) == expected && Read(root / L"source" / name) == expected)
+            ++matched;
+    }
+    Check(matched == count, "all small files retain their original contents at both paths");
+}
 
 void CopyAndMove(const fs::path& root, HWND owner) {
     Session session(root, owner);
@@ -775,7 +837,7 @@ void CreateDeleteRestore(const fs::path& root, HWND owner) {
     }
 }
 
-void OptionalCrossVolume(const fs::path& root, HWND owner, const fs::path& parent) {
+void OptionalCrossVolume(const fs::path& root, HWND owner, const fs::path& parent, std::wstring_view mode) {
     if (parent.empty()) {
         std::printf("[SKIP] cross-volume move: no second isolated fixed-volume parent supplied\n");
         return;
@@ -792,9 +854,67 @@ void OptionalCrossVolume(const fs::path& root, HWND owner, const fs::path& paren
     std::printf("[FIXTURE] second volume: %ls\n", second.c_str());
     Session session(root, owner);
     Write(root / L"source.txt", "cross-volume source");
-    auto status = session.Run(Request(OpType::Move, {root / L"source.txt"}, second));
+    const bool exercise_uac = mode == L"cross-volume-admin";
+    OpStatus status;
+    uint64_t denied_copy = 0, denied_move = 0, denied_batch = 0;
+    if (mode != L"cross-volume") {
+        ReadOnlyAcl acl(second);
+        if (!exercise_uac) {
+            Write(root / L"other.txt", "other source");
+            const auto batch = session.Run(Request(OpType::Move, {root / L"source.txt", root / L"other.txt"}, second));
+            denied_batch = batch.task_id;
+            Check(batch.phase == OpPhase::Failed && batch.elevation_retry_available &&
+                session.manager.CanResumeTransfer(denied_batch) && fs::is_empty(second),
+                "protected move keeps both pending items available for an explicit retry");
+            session.manager.CancelElevationRetry(denied_batch);
+        }
+        for (const auto type : {OpType::Copy, OpType::Move}) {
+            const auto denied = session.Run(Request(type, {root / L"source.txt"}, second));
+            if (type == OpType::Copy) denied_copy = denied.task_id;
+            else denied_move = denied.task_id;
+            Check(denied.phase == OpPhase::Failed && denied.elevation_retry_available &&
+                session.manager.IsElevationFailureCurrent(denied.task_id) &&
+                denied.elevation_source_path == (root / L"source.txt").wstring() &&
+                denied.elevation_destination_path == second.wstring(),
+                type == OpType::Copy ? "protected cross-volume copy offers administrator retry" :
+                    "protected cross-volume move offers administrator retry");
+            if (exercise_uac && type == OpType::Move) {
+                if (failures || !fs::is_empty(second) || Read(root / L"source.txt") != "cross-volume source")
+                    throw std::runtime_error("protected move was not safely rejected before UAC");
+                if (!session.manager.RetryElevatedOperation(denied.task_id) || !Wait([&] {
+                    return session.manager.Status().completed_ops > denied.completed_ops &&
+                        !session.manager.HasPendingFileOperations();
+                }, 90000)) throw std::runtime_error("authorized cross-volume retry did not finish");
+                status = session.manager.Status();
+                Diagnostics(status);
+                if (status.phase != OpPhase::Completed) {
+                    Check(Read(root / L"source.txt") == "cross-volume source" && fs::is_empty(second),
+                        "unsuccessful administrator retry preserves the original file");
+                    throw std::runtime_error("protected cross-volume move did not complete");
+                }
+                break;
+            }
+            session.manager.CancelElevationRetry(denied.task_id);
+            Check(!session.manager.IsElevationFailureCurrent(denied.task_id) &&
+                Read(root / L"source.txt") == "cross-volume source" && fs::is_empty(second),
+                "declining cross-volume elevation leaves the source intact and no destination");
+        }
+    }
+    if (!exercise_uac) status = session.Run(Request(OpType::Move, {root / L"source.txt"}, second));
+    if (denied_move) Check(!session.manager.CanResumeTransfer(denied_copy) &&
+        !session.manager.CanResumeTransfer(denied_move), "moved source is retired from earlier continuation plans");
     Check(status.phase == OpPhase::Completed && !fs::exists(root / L"source.txt") && Read(second / L"source.txt") == "cross-volume source",
         "real cross-volume Shell move preserves bytes and removes source");
+    if (denied_batch) {
+        const auto resumed = session.Finish(session.manager.ResumeIncompleteTransfer(denied_batch));
+        Check(Wait([&] { return !session.manager.HasPendingFileOperations(); }) &&
+            resumed.phase == OpPhase::Completed && resumed.total_items == 1 && !fs::exists(root / L"other.txt") &&
+            Read(second / L"other.txt") == "other source" && Read(second / L"source.txt") == "cross-volume source",
+            "older batch resumes only the other source after a separate successful move");
+        const auto returned = session.Run(Request(OpType::Move, {second / L"other.txt"}, root));
+        Check(returned.phase == OpPhase::Completed && Read(root / L"other.txt") == "other source",
+            "remaining test item returns to the isolated source");
+    }
     status = session.Run(Request(OpType::Move, {second / L"source.txt"}, root));
     Check(status.phase == OpPhase::Completed && !fs::exists(second / L"source.txt") && Read(root / L"source.txt") == "cross-volume source",
         "real cross-volume move returns its isolated fixture");
@@ -850,23 +970,33 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(token);
     }
     std::wstring selected;
+    std::optional<size_t> small_count;
     fs::path cross_volume_parent;
     fs::path fixture_parent;
     for (int i = 1; i < argc; ++i) {
         const std::wstring_view option(argv[i]);
+        if (option == L"--small-count" && i + 1 < argc) {
+            const std::wstring_view value(argv[++i]);
+            if (value.empty() || value.size() > 5 || value.find_first_not_of(L"0123456789") != value.npos) return 2;
+            small_count = std::stoul(std::wstring(value));
+            if (!*small_count || *small_count > 65536) return 2;
+            continue;
+        }
         if ((option == L"--case" || option == L"--cross-volume-parent" || option == L"--fixture-parent") && i + 1 < argc) {
             if (option == L"--case") selected = argv[++i];
             else if (option == L"--fixture-parent") fixture_parent = argv[++i];
             else cross_volume_parent = argv[++i];
         } else {
-            std::printf("usage: pulse_shell_operation_integration_test --case CASE [--fixture-parent DIRECTORY] [--cross-volume-parent DIRECTORY]\nCASES: transfer overwrite permissions permissions-admin (real UAC) merge rename cancel undo names-attributes case-recovery paths shell-path create-delete cross-volume exfat-read native-progress\n");
+            std::printf("usage: pulse_shell_operation_integration_test --case CASE [--small-count N] [--fixture-parent DIRECTORY] [--cross-volume-parent DIRECTORY]\nCASES: small-copy transfer overwrite permissions permissions-admin (real UAC) merge rename cancel undo names-attributes case-recovery paths shell-path create-delete cross-volume cross-volume-permissions cross-volume-admin (real UAC) exfat-read native-progress\n");
             return 2;
         }
     }
+    if (small_count && selected != L"small-copy") return 2;
     if (selected.empty()) { std::printf("[FAIL] select an explicit --case before running file operations\n"); return 2; }
-    if (selected != L"transfer" && selected != L"overwrite" && selected != L"permissions" &&
+    if (selected != L"small-copy" && selected != L"transfer" && selected != L"overwrite" && selected != L"permissions" &&
         selected != L"permissions-admin" && selected != L"merge" && selected != L"rename" &&
         selected != L"cancel" && selected != L"undo" && selected != L"create-delete" && selected != L"cross-volume" &&
+        selected != L"cross-volume-permissions" && selected != L"cross-volume-admin" &&
         selected != L"exfat-read" && selected != L"native-progress" && selected != L"names-attributes" &&
         selected != L"case-recovery" && selected != L"paths" && selected != L"shell-path") return 2;
     const auto run = [&](std::wstring_view name) { return selected == name; };
@@ -880,6 +1010,7 @@ int wmain(int argc, wchar_t** argv) {
     Check(owner != nullptr, "isolated message-only Shell owner exists");
     try {
         if (!owner) throw std::runtime_error("Shell owner creation failed");
+        if (run(L"small-copy")) SmallFileCopy(root / L"small-copy", owner, small_count.value_or(4096));
         if (run(L"transfer")) CopyAndMove(root / L"transfer", owner);
         if (run(L"overwrite")) OverwriteConflicts(root / L"overwrite", owner);
         if (run(L"permissions") || run(L"permissions-admin"))
@@ -894,7 +1025,8 @@ int wmain(int argc, wchar_t** argv) {
         if (run(L"paths")) LongPaths(root / L"paths", owner);
         if (run(L"shell-path")) ShellPathAvailability(root / L"shell-path");
         if (run(L"create-delete")) CreateDeleteRestore(root / L"create-delete", owner);
-        if (run(L"cross-volume")) OptionalCrossVolume(root / L"cross-volume", owner, cross_volume_parent);
+        if (run(L"cross-volume") || run(L"cross-volume-permissions") || run(L"cross-volume-admin"))
+            OptionalCrossVolume(root / L"cross-volume", owner, cross_volume_parent, selected);
         if (run(L"exfat-read")) OptionalExfatRead(root / L"exfat-read", owner);
     } catch (const std::exception& error) {
         std::printf("[FAIL] fixture aborted: %s\n", error.what());

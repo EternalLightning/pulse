@@ -206,9 +206,8 @@ void ClearTextWidthCache() {
         // Keep the on-disk name, including .lnk. Stripping hid the suffix and
         // made the icon cache treat resolved shortcuts as extensionless files.
         entry.name = pulse::format::DriveDisplayName(source);
-        entry.size_text = penetrated
-            ? (source.link_target_is_dir ? L"" : pulse::format::ByteSize(source.link_target_size, true))
-            : (source.is_dir ? L"" : pulse::format::ByteSize(source.size, true));
+        // Size sorting and selection totals describe the .lnk on disk.
+        entry.size_text = source.is_dir ? L"" : pulse::format::ByteSize(source.size, true);
         entry.date_text = pulse::format::LocalFileTime(source.mtime);
         entry.path = !source.full_path.empty() ? source.full_path
                      : (fs::IsVirtualPath(vm.path) ? L"" : JoinDirName(vm.path, source.name));
@@ -993,28 +992,39 @@ void ClearTextWidthCache() {
         return text;
     }
 
+    // Sample local time and the locale once for all rows of a painted list.
+    struct ListDateContext {
+        SYSTEMTIME now{};
+        int first_weekday = FirstDayOfWeek();
+        long long today = 0;
+
+        static long long Day(const FILETIME& local) {
+            return static_cast<long long>(((static_cast<uint64_t>(local.dwHighDateTime) << 32) |
+                local.dwLowDateTime) / 864000000000ull);
+        }
+
+        ListDateContext() {
+            GetLocalTime(&now);
+            FILETIME local{};
+            SystemTimeToFileTime(&now, &local);
+            today = Day(local);
+        }
+    };
+
     // Recent times read faster relative to today: "今天 14:32", "昨天 09:10",
     // "周三 18:00" this week, "上周五 18:00" last week, this year "4月13日 22:28", older "2024-04-02".
-    std::wstring SmartListDate(uint64_t filetime) {
+    std::wstring SmartListDate(uint64_t filetime, const ListDateContext& context) {
         if (!filetime) return L"";
         FILETIME ft{static_cast<DWORD>(filetime), static_cast<DWORD>(filetime >> 32)};
         FILETIME local{};
         SYSTEMTIME st{};
         if (!FileTimeToLocalFileTime(&ft, &local) || !FileTimeToSystemTime(&local, &st)) return L"";
-        SYSTEMTIME now{};
-        GetLocalTime(&now);
-        auto day_number = [](SYSTEMTIME day) {
-            day.wHour = day.wMinute = day.wSecond = day.wMilliseconds = 0;
-            FILETIME f{};
-            SystemTimeToFileTime(&day, &f);
-            return static_cast<long long>(((static_cast<uint64_t>(f.dwHighDateTime) << 32) |
-                                           f.dwLowDateTime) / 864000000000ull);
-        };
-        const long long diff = day_number(now) - day_number(st);
+        const auto& now = context.now;
+        const long long diff = context.today - ListDateContext::Day(local);
         wchar_t hm[16];
         swprintf_s(hm, L"%02u:%02u", st.wHour, st.wMinute);
         using pulse::l10n::StringId;
-        switch (ClassifyRecentDay(diff, now.wDayOfWeek, FirstDayOfWeek())) {
+        switch (ClassifyRecentDay(diff, now.wDayOfWeek, context.first_weekday)) {
         case RecentDayLabel::Today: return pulse::l10n::Get(StringId::DateToday) + L" " + hm;
         case RecentDayLabel::Yesterday: return pulse::l10n::Get(StringId::DateYesterday) + L" " + hm;
         case RecentDayLabel::ThisWeek: return WeekdayName(st.wDayOfWeek) + L" " + hm;
@@ -1622,6 +1632,8 @@ struct SettingsLayout {
     D2D1_RECT_F text_render_row[3]{};
     D2D1_RECT_F folder_sort_card{};
     D2D1_RECT_F folder_sort_row[3]{};
+    D2D1_RECT_F image_view_card{};
+    D2D1_RECT_F image_view_row[3]{};
     D2D1_RECT_F staging_tray_row{};
     D2D1_RECT_F language_card{};
     D2D1_RECT_F language_segment[3]{};
@@ -2254,9 +2266,14 @@ NameTrail LayoutNameTrail(float name_x, float text_y, float text_h,
     const float tags_gap = t.tag_n > 0 ? gap : 0.0f;
     const float budget = std::max(0.0f,
         dock - name_x - badge_gap - badge_w - tags_gap - tags_w);
-    const std::wstring fitted = FitHighlightedFileName(compositor, factory, fmt, name, budget, matches, scale);
-    t.name_w = std::min(budget, MeasureLayoutText(compositor, factory, fmt, fitted) +
-        HighlightPaddingWidth(name, fitted, matches, scale));
+    // Only inline decorations need the end of the fitted string. The row
+    // actions are already docked and DrawTruncatedName fits the text at paint.
+    t.name_w = std::min(budget, full_name_width);
+    if (t.tag_n || badge_w > 0.0f || !matches.empty()) {
+        const std::wstring fitted = FitHighlightedFileName(compositor, factory, fmt, name, budget, matches, scale);
+        t.name_w = std::min(budget, MeasureLayoutText(compositor, factory, fmt, fitted) +
+            HighlightPaddingWidth(name, fitted, matches, scale));
+    }
     float trail_x = name_x + t.name_w;
     if (badge_w > 0.0f && !change_badge) {
         trail_x += badge_gap;

@@ -75,6 +75,7 @@ void HandleOperationNotification(AppState& s, HWND hwnd) {
         const uint64_t finished_count = st.completed_ops - s.opsCompleted;
         s.opsCompleted = st.completed_ops;
         const auto completions = s.ops.DrainCompletions();
+        ContinueRenameSequence(s, st, completions);
         const uint64_t refused = st.deletes_without_mutation - s.deletesWithoutMutation;
         s.deletesWithoutMutation = st.deletes_without_mutation;
         const bool refresh_view = !completions.empty() || finished_count > refused;

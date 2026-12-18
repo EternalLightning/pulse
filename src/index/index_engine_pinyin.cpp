@@ -12,10 +12,7 @@ namespace pulse::index {
 namespace {
 using SidecarIdentity = std::array<uint64_t, 10>;
 constexpr uint64_t kPinyinSidecarVersion = 2;
-void HashIds(uint64_t& hash, const std::vector<int32_t>& ids) {
-    hash = (hash ^ ids.size()) * 1099511628211ull;
-    for (int32_t id : ids) hash = (hash ^ static_cast<uint32_t>(id)) * 1099511628211ull;
-}
+constexpr uint64_t kHashPrime = 1099511628211ull;
 SidecarIdentity Identity(HANDLE file, const DiskHeader& header) {
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(file, &info)) return {};
@@ -34,45 +31,64 @@ std::wstring SidecarPath(HANDLE file) {
     return path + L".pinyin-v2";
 }
 bool ReadSidecar(const std::wstring& path, const SidecarIdentity& identity,
-                 std::vector<int32_t>& chinese, std::vector<std::vector<int32_t>>& pairs) {
+                 postings::IdList& chinese, std::vector<postings::IdList>& pairs) {
     if (path.empty() || !identity[0]) return false;
     std::ifstream file(std::filesystem::path(path), std::ios::binary);
     SidecarIdentity stored{};
     if (!file.read(reinterpret_cast<char*>(stored.data()), sizeof(stored)) || stored != identity) return false;
     uint64_t hash = 1469598103934665603ull;
-    auto read_ids = [&](std::vector<int32_t>& ids) {
+    // Stream v2 raw IDs through a fixed buffer, preserving its checksum.
+    std::array<uint32_t, 4096> block;
+    auto read_ids = [&](postings::IdList& ids, uint64_t limit) {
         uint32_t count = 0;
-        if (!file.read(reinterpret_cast<char*>(&count), sizeof(count)) || count > identity[3]) return false;
-        ids.resize(count);
-        if (!file.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(ids.size() * sizeof(int32_t)))) return false;
-        HashIds(hash, ids);
-        int32_t previous = -1;
-        for (int32_t id : ids) {
-            if (id <= previous || static_cast<uint64_t>(id) >= identity[3]) return false;
-            previous = id;
+        if (!file.read(reinterpret_cast<char*>(&count), sizeof(count)) || count > limit) return false;
+        hash = (hash ^ count) * kHashPrime;
+        ids.bytes.reserve(count);
+        while (count) {
+            const auto n = (std::min)(count, static_cast<uint32_t>(block.size()));
+            if (!file.read(reinterpret_cast<char*>(block.data()), n * sizeof(uint32_t))) return false;
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto id = block[i];
+                if ((ids.count && id <= ids.last) || id >= identity[3]) return false;
+                hash = (hash ^ id) * kHashPrime;
+                ids.Append(id);
+            }
+            count -= n;
         }
         return true;
     };
-    if (!read_ids(chinese)) return false;
-    pairs.assign(676, {});
-    for (auto& ids : pairs) if (!read_ids(ids) || ids.size() > chinese.size()) return false;
+    if (!read_ids(chinese, identity[3])) return false;
+    for (auto& ids : pairs) if (!read_ids(ids, chinese.count)) return false;
     uint64_t stored_hash = 0;
     return static_cast<bool>(file.read(reinterpret_cast<char*>(&stored_hash), sizeof(stored_hash))) &&
         hash == stored_hash && file.peek() == std::char_traits<char>::eof();
 }
 void WriteSidecar(const std::wstring& path, const SidecarIdentity& identity,
-                  const std::vector<int32_t>& chinese, const std::vector<std::vector<int32_t>>& pairs) {
+                  const postings::IdList& chinese, const std::vector<postings::IdList>& pairs) {
     if (path.empty() || !identity[0]) return;
     const std::wstring temporary = path + L".tmp-" + std::to_wstring(GetCurrentProcessId());
     std::ofstream file(std::filesystem::path(temporary), std::ios::binary | std::ios::trunc);
     if (!file) return;
     file.write(reinterpret_cast<const char*>(identity.data()), sizeof(identity));
     uint64_t hash = 1469598103934665603ull;
-    auto write_ids = [&](const std::vector<int32_t>& ids) {
-        HashIds(hash, ids);
-        const uint32_t count = static_cast<uint32_t>(ids.size());
-        file.write(reinterpret_cast<const char*>(&count), sizeof(count));
-        file.write(reinterpret_cast<const char*>(ids.data()), static_cast<std::streamsize>(ids.size() * sizeof(int32_t)));
+    std::array<uint32_t, 4096> block;
+    auto write_ids = [&](const postings::IdList& ids) {
+        hash = (hash ^ ids.count) * kHashPrime;
+        file.write(reinterpret_cast<const char*>(&ids.count), sizeof(ids.count));
+        uint32_t cursor = 0, id = 0;
+        size_t n = 0;
+        while (cursor < ids.bytes.size()) {
+            if (!postings::Next(ids.bytes, cursor, id)) {
+                file.setstate(std::ios::failbit);
+                return;
+            }
+            hash = (hash ^ id) * kHashPrime;
+            block[n++] = id;
+            if (n == block.size() || cursor == ids.bytes.size()) {
+                file.write(reinterpret_cast<const char*>(block.data()), static_cast<std::streamsize>(n * sizeof(id)));
+                n = 0;
+            }
+        }
     };
     write_ids(chinese);
     for (const auto& ids : pairs) write_ids(ids);
@@ -115,8 +131,8 @@ void Engine::PinyinWorker() {
         }
         processed = generation;
         try {
-            std::vector<int32_t> chinese;
-            std::vector<std::vector<int32_t>> pairs(676);
+            postings::IdList chinese;
+            std::vector<postings::IdList> pairs(676);
             const MappedFile* snapshot;
             {
                 // Queries may run concurrently. Snapshot replacement waits until
@@ -127,20 +143,21 @@ void Engine::PinyinWorker() {
                 const auto identity = Identity(snapshot->file, *snapshot->hdr);
                 const auto path = SidecarPath(snapshot->file);
                 if (!ReadSidecar(path, identity, chinese, pairs)) {
-                    chinese.clear();
-                    pairs.assign(676, {});
+                    chinese = {};
+                    pairs.clear();
+                    pairs.resize(676);
                     for (int32_t id = 0; id < BaseCount(); ++id) {
                         if ((id & 0x3ff) == 0 && pinyin_stopping_) return;
                         const auto& node = snapshot->nodes[id];
                         const std::wstring_view name(snapshot->pool + node.off, node.len);
                         if (!HasPinyinCharacters(name)) continue;
-                        chinese.push_back(id);
+                        chinese.Append(static_cast<uint32_t>(id));
                         const auto signature = PinyinCandidatePairs(name);
                         for (size_t word = 0; word < signature.size(); ++word) {
                             uint64_t mask = signature[word];
                             while (mask) {
                                 const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
-                                pairs[word * 64 + bit].push_back(id);
+                                pairs[word * 64 + bit].Append(static_cast<uint32_t>(id));
                                 mask &= mask - 1;
                             }
                         }

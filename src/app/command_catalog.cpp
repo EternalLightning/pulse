@@ -7,6 +7,7 @@
 #include "context_menu.h"
 #include "../ui/file_view_menu.h"
 #include <algorithm>
+#include <array>
 #include <cwctype>
 
 namespace pulse::app {
@@ -74,6 +75,34 @@ constexpr CommandDescriptor kCommands[] = {
     {CmdApplications, S::ShellApplications, L"\xE71D", {}, A::Always},
 };
 
+// Bindings with an input context or a second key must not create duplicate
+// toolbar actions or commands that cannot run from the command palette.
+constexpr CommandDescriptor kInputBindings[] = {
+    {CmdNewWindow, S::ExternalOpenWindow, L"", {'N', true}, A::Always},
+    {CmdNewTab, S::TooltipNewTab, L"", {'T', true}, A::Always},
+    {CmdTabClose, S::TabClose, L"", {'W', true}, A::Always},
+    {CmdBack, S::Back, L"", {VK_BACK}, A::Always},
+    {CmdRefreshAlternate, S::Refresh, L"", {'R', true}, A::View},
+    {CmdNewFolderAlternate, S::NewFolder, L"", {'N', true, true}, A::NewItem},
+    {CmdRenameNext, S::Rename, L"", {VK_TAB}, A::Rename},
+    {CmdRenamePrevious, S::Rename, L"", {VK_TAB, false, true}, A::Rename},
+    {CmdMiddleCloseTab, S::TabClose, L"", {kMiddleClick}, A::Always},
+    {CmdDoubleOpenWindow, S::SysCtxOpenInNewWindow, L"", {kDoubleClick, true}, A::Always},
+    {CmdDoubleProperties, S::Properties, L"", {kDoubleClick, false, false, true}, A::Properties},
+    {CmdDragHoverTab, S::TooltipNewTab, L"", {kDragHover}, A::Always},
+};
+
+constexpr auto kBindings = [] {
+    std::array<CommandDescriptor, std::size(kCommands) + std::size(kInputBindings)> result{};
+    std::copy(std::begin(kInputBindings), std::end(kInputBindings),
+              std::copy(std::begin(kCommands), std::end(kCommands), result.begin()));
+    return result;
+}();
+
+bool IsRenameBinding(int command) {
+    return command == CmdRenameNext || command == CmdRenamePrevious;
+}
+
 std::vector<CommandShortcutOverride> shortcut_overrides;
 
 bool SupportedShortcutKey(unsigned key) {
@@ -84,9 +113,22 @@ bool SupportedShortcutKey(unsigned key) {
         key == VK_NEXT || (key >= VK_LEFT && key <= VK_DOWN);
 }
 
-bool ReservedShortcut(const CommandShortcut& shortcut) {
-    for (const auto& descriptor : kCommands)
-        if (shortcut == descriptor.shortcut) return false;
+bool ReservedShortcut(const CommandDescriptor& descriptor, const CommandShortcut& shortcut) {
+    if (IsMouseGesture(shortcut.key) || IsMouseGesture(descriptor.shortcut.key)) {
+        return shortcut.key != descriptor.shortcut.key ||
+            (shortcut.key == kDoubleClick && !shortcut.ctrl && !shortcut.alt && !shortcut.shift);
+    }
+    if (IsRenameBinding(descriptor.command)) {
+        if (shortcut.key == VK_TAB) return shortcut.ctrl || shortcut.alt;
+        if (shortcut.key == VK_RETURN || shortcut.key == VK_DELETE ||
+            (shortcut.ctrl && (shortcut.key == 'A' || shortcut.key == 'C' || shortcut.key == 'V' ||
+             shortcut.key == 'X' || shortcut.key == 'Z' || shortcut.key == 'Y'))) return true;
+    }
+    if (shortcut.key == VK_BACK && !shortcut.ctrl && !shortcut.alt && !shortcut.shift)
+        return descriptor.command != CmdBack;
+    if (shortcut == descriptor.shortcut) return false;
+    for (const auto& item : kCommands)
+        if (shortcut == item.shortcut) return false;
     if (!shortcut.ctrl && !shortcut.alt)
         return shortcut.key < VK_F1 || shortcut.key > VK_F24 ||
             shortcut.key == VK_F1 || shortcut.key == VK_F4 || shortcut.key == VK_F6;
@@ -98,8 +140,8 @@ bool ReservedShortcut(const CommandShortcut& shortcut) {
         shortcut.key == VK_INSERT || shortcut.key == VK_DELETE) return true;
     if (shortcut.alt && (shortcut.key == VK_F4 || shortcut.key == 'D')) return true;
     if (shortcut.ctrl &&
-        (shortcut.key == 'T' || shortcut.key == 'K' || shortcut.key == 'P' ||
-         (shortcut.key == 'F' && !shortcut.shift) || shortcut.key == 'D' || shortcut.key == 'W' || shortcut.key == 'L')) return true;
+        (shortcut.key == 'K' || shortcut.key == 'P' ||
+         (shortcut.key == 'F' && !shortcut.shift) || shortcut.key == 'D' || shortcut.key == 'L')) return true;
     return shortcut.ctrl && shortcut.shift && shortcut.key >= '1' && shortcut.key <= '7';
 }
 
@@ -144,9 +186,10 @@ bool Enabled(CommandAvailability availability, const CommandContext& context) {
 } // namespace
 
 std::span<const CommandDescriptor> GetCommandCatalog() { return kCommands; }
+std::span<const CommandDescriptor> GetShortcutCatalog() { return kBindings; }
 
 const CommandDescriptor* FindCommandDescriptor(int command) {
-    for (const auto& descriptor : kCommands)
+    for (const auto& descriptor : kBindings)
         if (descriptor.command == command) return &descriptor;
     return nullptr;
 }
@@ -171,7 +214,10 @@ std::wstring CommandShortcutText(const CommandShortcut& shortcut) {
     if (shortcut.ctrl) text += L"Ctrl+";
     if (shortcut.alt) text += L"Alt+";
     if (shortcut.shift) text += L"Shift+";
-    if (shortcut.key >= VK_F1 && shortcut.key <= VK_F24)
+    if (shortcut.key == kMiddleClick) text += l10n::Pick(L"中键", L"Middle click");
+    else if (shortcut.key == kDoubleClick) text += l10n::Pick(L"双击", L"Double-click");
+    else if (shortcut.key == kDragHover) text += l10n::Pick(L"拖动悬停", L"Drag hover");
+    else if (shortcut.key >= VK_F1 && shortcut.key <= VK_F24)
         text += L"F" + std::to_wstring(shortcut.key - VK_F1 + 1);
     else if (shortcut.key == VK_RETURN) text += L"Enter";
     else if (shortcut.key == VK_DELETE) text += L"Delete";
@@ -207,7 +253,7 @@ namespace {
 int FindCommandByShortcut(const CommandShortcut& shortcut, std::span<const CommandShortcutOverride> overrides,
                           int exclude = CmdNone) {
     if (!shortcut.key) return CmdNone;
-    for (const auto& descriptor : kCommands) {
+    for (const auto& descriptor : kBindings) {
         if (descriptor.command != exclude && EffectiveCommandShortcut(descriptor.command, overrides) == shortcut)
             return descriptor.command;
     }
@@ -272,10 +318,11 @@ bool ParseCommandShortcut(std::wstring_view text, CommandShortcut& shortcut) {
 ShortcutBindingResult ValidateCommandShortcut(int command, const CommandShortcut& shortcut,
     std::span<const CommandShortcutOverride> overrides, int* conflict_command) {
     if (conflict_command) *conflict_command = CmdNone;
-    if (!FindCommandDescriptor(command)) return ShortcutBindingResult::Invalid;
+    const auto* descriptor = FindCommandDescriptor(command);
+    if (!descriptor) return ShortcutBindingResult::Invalid;
     if (!shortcut.key) return ShortcutBindingResult::Success;
-    if (!SupportedShortcutKey(shortcut.key)) return ShortcutBindingResult::Invalid;
-    if (ReservedShortcut(shortcut)) return ShortcutBindingResult::Reserved;
+    if (!SupportedShortcutKey(shortcut.key) && !IsMouseGesture(shortcut.key)) return ShortcutBindingResult::Invalid;
+    if (ReservedShortcut(*descriptor, shortcut)) return ShortcutBindingResult::Reserved;
     if (const int conflict = FindCommandByShortcut(shortcut, overrides, command); conflict != CmdNone) {
         if (conflict_command) *conflict_command = conflict;
         return ShortcutBindingResult::Conflict;
@@ -299,8 +346,10 @@ void ResetCommandShortcut(std::vector<CommandShortcutOverride>& overrides, int c
 void ConfigureCommandShortcuts(std::span<const CommandShortcutOverride> overrides) {
     shortcut_overrides.clear();
     for (const auto& entry : overrides) {
-        if (!FindCommandDescriptor(entry.command) ||
-            (entry.shortcut.key && (!SupportedShortcutKey(entry.shortcut.key) || ReservedShortcut(entry.shortcut)))) continue;
+        const auto* descriptor = FindCommandDescriptor(entry.command);
+        if (!descriptor || (entry.shortcut.key &&
+            ((!SupportedShortcutKey(entry.shortcut.key) && !IsMouseGesture(entry.shortcut.key)) ||
+             ReservedShortcut(*descriptor, entry.shortcut)))) continue;
         ResetCommandShortcut(shortcut_overrides, entry.command);
         shortcut_overrides.push_back(entry);
     }
@@ -315,7 +364,18 @@ void ConfigureCommandShortcuts(std::span<const CommandShortcutOverride> override
 }
 
 int LookupCommandShortcut(unsigned key, bool ctrl, bool shift, bool alt) {
-    return FindCommandByShortcut({key, ctrl, shift, alt}, shortcut_overrides);
+    const int command = FindCommandByShortcut({key, ctrl, shift, alt}, shortcut_overrides);
+    if (IsRenameBinding(command)) return CmdNone;
+    if (command == CmdRefreshAlternate) return CmdRefresh;
+    if (command == CmdNewFolderAlternate) return CmdNewFolder;
+    return command;
+}
+
+int LookupRenameShortcut(unsigned key, bool ctrl, bool shift, bool alt) {
+    const CommandShortcut shortcut{key, ctrl, shift, alt};
+    if (key && EffectiveCommandShortcut(CmdRenameNext) == shortcut) return CmdRenameNext;
+    if (key && EffectiveCommandShortcut(CmdRenamePrevious) == shortcut) return CmdRenamePrevious;
+    return CmdNone;
 }
 
 ui::FluentMenuItem BuildCommandMenuItem(int command, const CommandContext& context) {

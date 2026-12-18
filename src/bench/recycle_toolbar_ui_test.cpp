@@ -51,14 +51,27 @@ int RunRecycleToolbarUiTest() {
             s.darkMode = dark;
             s.renderer.SetScale(scale);
             s.compositor.RecreateTextFormats(scale);
-            for (int width : {1100, 640, 380, 300}) {
+            for (int width : {1280, 1140, 1100, 640, 380, 300}) {
+                SetWindowPos(s.hwnd, nullptr, 0, 0, static_cast<int>(width * scale), static_cast<int>(720 * scale),
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER);
                 s.compositor.Resize(static_cast<UINT>(width * scale), static_cast<UINT>(720 * scale));
                 const auto rect = D2D1::RectF(0, 0, width * scale, 720 * scale);
                 const float left = s.renderer.EffectiveSidebarWidth(rect.right);
                 const auto layout = ui::MakeToolbarLayout(rect.right, scale, s.renderer.TitleBarHeight(),
                     s.renderer.Margin(), s.renderer.NewButtonWidthPx(rect.right - left < 600 * scale),
-                    left, 1.0f, false, true);
+                    left, 1.0f, false, s.renderer.EmptyRecycleButtonWidthPx(true));
                 const bool visible = layout.empty_recycle.right > layout.empty_recycle.left;
+                if (width == 1280) {
+                    const float dip = (layout.empty_recycle.right - layout.empty_recycle.left) / scale;
+                    check(dip > 0 && dip <= (l10n::effective_language() == l10n::Language::ZhCN ? 92 : 144),
+                        "recycle action fits its localized label with standard button padding");
+                }
+                if (visible) {
+                    const auto editor = s.renderer.FilterEditRect(rect, 1.0f, false, true);
+                    check(editor.left == layout.filter.left + 34 * scale,
+                        "filter editor follows the space left by the recycle action");
+                }
+                check(visible || layout.has_overflow, "hidden recycle action remains available in overflow");
                 check(!visible || (layout.empty_recycle.left >= layout.create.right &&
                     layout.empty_recycle.right + 8 * scale <= layout.sort.left),
                     "recycle action fits between commands and expanded filter without overlap");
@@ -78,7 +91,12 @@ int RunRecycleToolbarUiTest() {
                         const auto hit = s.renderer.HitTest(vm, rect, x, y);
                         check((hit.region == ui::HitTestResult::EmptyRecycle) == vm.can_empty_recycle,
                             "production hit test matches the rendered recycle action state");
-                        if (width == 1100 && !vm.can_empty_recycle) {
+                        if (state == 1) {
+                            vm.hover_region = ui::HitTestResult::EmptyRecycle;
+                            check(s.renderer.HitTest(vm, rect, layout.empty_recycle.right + scale, y).region !=
+                                ui::HitTestResult::EmptyRecycle, "hit target ends at the measured button edge");
+                        }
+                        if (width == 1280 && !vm.can_empty_recycle) {
                             s.hitTestVmValid = false;
                             const auto before = s.ops.TaskStatuses().size();
                             HandleLButtonDown(&s, s.hwnd, WM_LBUTTONDOWN, MK_LBUTTON,
@@ -97,7 +115,7 @@ int RunRecycleToolbarUiTest() {
                         check(s.compositor.SaveSnapshot((output / name).c_str()), "save production renderer evidence");
                     }
                 }
-                if (width == 1100) {
+                if (width == 1280) {
                     tab->loading = false;
                     s.recycle_info.bytes = 16;
                     s.recycle_info.items = 2;

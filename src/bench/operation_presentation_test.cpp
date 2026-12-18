@@ -43,6 +43,8 @@ int main() {
     }
     pulse::ops::DeleteItemProgress deletion;
     deletion.Reset(delete_plan);
+    check(deletion.Percent(L"", 0) < 0 && deletion.Percent(delete_plan.targets[0].path, 50) > 2 &&
+        deletion.Completed() == 0, "partial delete work advances without confirming a selected item");
     bool running_count = deletion.Total() == 22 && deletion.Completed() == 0;
     for (int i = 21; i >= 0; --i) {
         const auto done = deletion.Complete(delete_plan.targets[static_cast<size_t>(i)].path);

@@ -23,7 +23,7 @@ void MainRenderer::DrawNavigationBar(const WindowViewModel& vm, const D2D1_RECT_
     auto* dc = compositor_->Dc();
     const float left = EffectiveSidebarWidth(rect.right);
     const bool compact = rect.right-left < 600*scale_;
-    const auto layout = MakeToolbarLayout(rect.right,scale_,title_bar_height_,margin_,NewButtonWidthPx(compact),left,vm.pane.filter_expand,vm.archive_view,vm.pane.is_recycle,vm.toolbar_order);
+    const auto layout = MakeToolbarLayout(rect.right,scale_,title_bar_height_,margin_,NewButtonWidthPx(compact),left,vm.pane.filter_expand,vm.archive_view,EmptyRecycleButtonWidthPx(vm.pane.is_recycle),vm.toolbar_order);
     const float address_opacity = rect.right - left < 480 * scale_
         ? AddressSearchContentOpacity(1.0f - vm.address_search_animation) : 1.0f;
     if (address_opacity > 0.0f) {
@@ -157,7 +157,7 @@ void MainRenderer::DrawCommandBar(const WindowViewModel& vm, const D2D1_RECT_F& 
     const bool compact = rect.right-left < 600*scale_;
     const float archive_opacity = archive_toolbar_motion_.value;
     const auto layout = MakeToolbarLayout(rect.right,scale_,title_bar_height_,margin_,NewButtonWidthPx(compact),left,
-        vm.pane.filter_expand,vm.archive_view || archive_opacity > 0.0f,vm.pane.is_recycle,vm.toolbar_order);
+        vm.pane.filter_expand,vm.archive_view || archive_opacity > 0.0f,EmptyRecycleButtonWidthPx(vm.pane.is_recycle),vm.toolbar_order);
     MakeBrush(dc,theme.stroke_divider,brStrokeDivider_);
     FillRect(dc,brStrokeDivider_.get(),left+margin_,title_bar_height_+44*scale_,rect.right-left-2*margin_,scale_);
     constexpr float icon_slot_dip = 18.0f;

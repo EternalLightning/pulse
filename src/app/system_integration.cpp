@@ -115,12 +115,15 @@ DefaultManagerOptions Options(const AppPrefs& prefs) {
     return {prefs.open_folders_in_pulse, prefs.take_over_win_e, prefs.take_over_this_pc};
 }
 bool ConfigureFileDialogs(SystemIntegration::Shared& shared, AppState& state) {
-    if (!shared.services_enabled || !state.appPrefs.foreground_file_dialog_takeover)
-        return shared.file_dialog_takeover.Configure(false, false, {}, {});
+    using Scope = NativeDialogScope;
+    if (!shared.services_enabled ||
+        (!state.appPrefs.foreground_file_dialog_takeover && !state.appPrefs.file_dialog_bridge_registered))
+        return shared.file_dialog_takeover.Configure(Scope::Disabled, false, {}, {});
+    const auto scope = state.appPrefs.foreground_file_dialog_takeover ? Scope::All : Scope::SystemPickerHost;
     auto* active = state.core.windows.MostRecent();
     const auto* tab = active ? ActiveTab(*active) : nullptr;
     const auto folder = tab && !fs::IsVirtualPath(tab->current_path) ? ShellPathText(tab->current_path) : L"";
-    return shared.file_dialog_takeover.Configure(true, state.darkMode, state.accentColor,
+    return shared.file_dialog_takeover.Configure(scope, state.darkMode, state.accentColor,
         {state.appPrefs.show_hidden_files, state.appPrefs.show_protected_os_files}, folder,
         state.appPrefs.verify_copies, state.appPrefs.list_zebra_rows);
 }
@@ -395,6 +398,7 @@ bool SystemIntegration::Tick(AppState& s) {
             ui_->error = l10n::Get(l10n::StringId::SettingsSystemApplySaveError);
         if (result->dialog_bridge_inspected) {
             s.appPrefs.file_dialog_bridge_registered = result->dialog_bridge_registered;
+            ui_->next_publish = 0;
             if (result->dialog_bridge_conflict)
                 ui_->error = l10n::Get(l10n::StringId::PickerBridgeConflict);
             else if (result->dialog_bridge_error)

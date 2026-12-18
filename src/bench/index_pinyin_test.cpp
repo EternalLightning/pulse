@@ -29,10 +29,21 @@ struct EngineTestAccess {
         if (!e.WriteIndexFile(path, store, volumes, 123456) ||
             !MoveFileExW((path + L".tmp").c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
         std::unique_ptr<Engine::MappedFile> mapped;
+        const auto start = std::chrono::steady_clock::now();
         if (!e.MapIndexFile(path, mapped)) return false;
+        std::cout << "[METRIC] map_us=" << std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count() << " nodes=" << mapped->n << '\n';
         e.AdoptMappedLocked(std::move(mapped));
         for (int i = 0; i < 1000 && !e.PinyinReady(); ++i) Sleep(10);
-        return e.PinyinReady();
+        if (!e.PinyinReady()) return false;
+        size_t bytes = e.pinyin_chinese_ids_.bytes.capacity();
+        size_t raw = e.pinyin_chinese_ids_.count * sizeof(int32_t);
+        for (const auto& ids : e.pinyin_pair_ids_) {
+            bytes += ids.bytes.capacity();
+            raw += ids.count * sizeof(int32_t);
+        }
+        std::cout << "[METRIC] posting_capacity=" << bytes << " raw_id_bytes=" << raw << '\n';
+        return bytes < raw;
     }
     static bool Reload(Engine& e, const std::wstring& path) {
         std::unique_ptr<Engine::MappedFile> mapped;
@@ -54,7 +65,7 @@ struct EngineTestAccess {
         e.InvalidateFilterLocked();
     }
     static void ClearQueryCache(Engine& e) { e.InvalidateFilterLocked(); }
-    static size_t ChineseCandidates(const Engine& e) { return e.pinyin_chinese_ids_.size(); }
+    static size_t ChineseCandidates(const Engine& e) { return e.pinyin_chinese_ids_.count; }
 };
 }
 int wmain(int argc, wchar_t** argv) {

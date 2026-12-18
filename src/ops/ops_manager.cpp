@@ -1670,12 +1670,16 @@ void OpsManager::StartShellClient() {
             if (!st.active || transfer_pause_.load()) return;
             const bool deleting = delete_active_.load();
             if (deleting) {
-                // Authorized backends report this path only after its root
-                // has been removed; recursive work totals are not row counts.
+                // A zero completed count never confirms a root. During recycle
+                // enumeration the second counter carries the number seen so far.
+                const bool scanning = !items_done && total_items && pct < 0;
                 if (items_done > 0) delete_item_progress_.Complete(item);
                 st.completed_items = delete_item_progress_.Completed();
-                pct = st.total_items ? 100.0f * static_cast<float>(st.completed_items) /
-                    static_cast<float>(st.total_items) : -1.0f;
+                if (st.phase != OpPhase::Cancelling)
+                    st.phase = scanning ? OpPhase::Scanning : OpPhase::Running;
+                if (scanning) {
+                    item = std::to_wstring(total_items) + l10n::Get(l10n::StringId::OpCountSuffix) + L"  " + item;
+                } else pct = delete_item_progress_.Percent(item, pct);
             }
             if (!deleting && shell_progress_total_.load()) {
                 st.total_items = shell_progress_total_.load();

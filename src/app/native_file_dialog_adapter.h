@@ -38,7 +38,8 @@ struct NativeFileDialog {
 
 // Inspect and prepare on a COM-initialized worker on the source desktop.
 // The caller verifies foreground ownership before opening the replacement.
-bool InspectNativeFileDialog(HWND window, NativeFileDialog& dialog, std::wstring& reason);
+bool InspectNativeFileDialog(HWND window, NativeFileDialog& dialog, std::wstring& reason,
+                             bool system_picker_only = false);
 // Window and control identity only. Safe to poll while a native modal prompt is active.
 bool NativeDialogStillMatches(const NativeFileDialog& dialog);
 

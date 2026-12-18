@@ -3,6 +3,7 @@
 
 #include "ui_compositor.h"
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,8 @@ struct InputDialogSpec {
     bool select_all = false;
     std::wstring checkbox_text;
     bool checked = false;
+    // When set, the final field has an inline checkbox. Unchecked fields are omitted from values.
+    std::optional<bool> last_field_checked;
     std::wstring browse_text;
     std::function<bool(HWND, std::wstring&)> browse;
     std::function<InputDialogValidation(const std::vector<std::wstring>&)> validate;
@@ -64,7 +67,7 @@ struct InputDialogFieldInspection {
 struct InputDialogInspection {
     float scale = 1.0f, title_font_size = 0.0f;
     DWRITE_FONT_WEIGHT title_weight = DWRITE_FONT_WEIGHT_NORMAL;
-    D2D1_RECT_F close{}, primary{}, cancel{}, checkbox{}, browse{};
+    D2D1_RECT_F close{}, primary{}, cancel{}, checkbox{}, field_checkbox{}, browse{};
     bool enabled = false, checked = false, high_contrast = false;
     int focus = 0;
     std::wstring checkbox_text, error;

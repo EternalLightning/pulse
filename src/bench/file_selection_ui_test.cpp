@@ -8,10 +8,16 @@
 #include "../ui/text_diff_window.h"
 #include "../common/localization.h"
 #include "../common/windows_compat.h"
+#include "../common/user_storage.h"
 #include "../app/app_internal.h"
 #include "../app/app_exit.h"
 #include "../app/context_menu.h"
 #include "../ui/ui_renderer_internal.h"
+#include "drag_hover_checks.h"
+#include "list_selection_checks.h"
+#include "mouse_action_checks.h"
+#include "rename_sequence_checks.h"
+#include "shortcut_settings_checks.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -72,6 +78,10 @@ int LastTabCloseChecks() {
     CloseLayoutTab(s, 0);
     Check(ActiveTab(s)->current_path == L"C:\\closed-folder", "tab close protects pinned singleton");
     s.window_tabs.Active()->pinned = false;
+    // Background close requires a registered owner that can restore the hidden window.
+    s.core.windows.Add(s.hwnd, &s);
+    s.core.global_ui_owner = s.hwnd;
+    s.tray_controller.Attach(s.hwnd, GetModuleHandleW(nullptr));
     s.appPrefs.keep_running_on_close = true;
     RequestAppWindowClose(s);
     Check(is_home() && !s.exit_requested, "background window close retires singleton navigation without exiting");
@@ -86,6 +96,9 @@ int LastTabCloseChecks() {
     RequestAppWindowClose(s);
     Check(s.window_tabs.items.size() == 2 && ActiveTab(s)->current_path == retained_path,
         "window close preserves existing multiple-tab behavior");
+    s.tray_controller.Detach();
+    s.core.global_ui_owner = nullptr;
+    s.core.windows.Remove(s.hwnd);
     s.watches.Stop();
     s.renderer.SetCompositor(nullptr);
     s.compositor.Shutdown();
@@ -129,7 +142,78 @@ bool HasBlueLine(pulse::ui::Compositor& compositor, D2D1_RECT_F cell, float scal
     return blue_width >= static_cast<int>(44 * scale);
 }
 
-void InteractionChecks(const std::filesystem::path& output) {
+void MiddleClickChecks(pulse::AppState& s, const std::filesystem::path& output) {
+    using namespace pulse;
+    const auto folder = output / L"folder";
+    const auto pinned = output / L"pinned";
+    std::filesystem::create_directories(folder);
+    std::filesystem::create_directories(pinned);
+    auto* tab = ActiveTab(s);
+    tab->current_path = fs::NormalizePath(output.wstring());
+    tab->loading = false;
+    tab->view_mode = ui::ViewMode::LargeIcons;
+    auto entries = std::make_shared<std::vector<fs::DirEntry>>(3);
+    entries->at(0).name = L"folder";
+    entries->at(0).is_dir = true;
+    entries->at(1).name = L"a.txt";
+    entries->at(2).name = L"b.txt";
+    tab->SetSnapshot(entries);
+    tab->SelectRange(1, 2);
+    s.places.quick_access_paths = {pinned.wstring()};
+    s.sidebar.quick_access.clear();
+    app::Workspace workspace;
+    workspace.root = tab->current_path;
+    s.places.workspaces.push_back(workspace);
+    const auto vm = BuildVm(s, false);
+    const auto& slot = vm.pane_slots.front();
+    const auto list = s.renderer.PaneListRect(slot.pane, slot.rect);
+    ui::ViewLayout layout(slot.pane.view_mode, list, slot.pane.EntryCount(), 0, 0, s.scale);
+    const auto center = [](D2D1_RECT_F r) {
+        return MAKELPARAM(static_cast<int>((r.left + r.right) / 2), static_cast<int>((r.top + r.bottom) / 2));
+    };
+    const auto down = [&](LPARAM pt) { WndProcImpl(s.hwnd, WM_MBUTTONDOWN, MK_MBUTTON, pt); };
+    const auto up = [&](LPARAM pt) { WndProcImpl(s.hwnd, WM_MBUTTONUP, 0, pt); };
+    const auto dir = center(layout.ItemRect(0));
+    const auto file = center(layout.ItemRect(1));
+    down(file);
+    up(file);
+    Check(s.window_tabs.items.size() == 1 && !s.middleClick, "middle click ignores regular files");
+    down(dir);
+    Check(s.middleClick && GetCapture() == s.hwnd && ActiveTab(s) == tab, "folder press waits for release");
+    WndProcImpl(s.hwnd, WM_MOUSEMOVE, MK_MBUTTON, file);
+    up(dir);
+    Check(s.window_tabs.items.size() == 1 && !GetCapture(), "dragging away cancels even after returning");
+    down(dir);
+    auto refreshed = std::make_shared<std::vector<fs::DirEntry>>(*entries);
+    refreshed->at(0).name = L"pinned";
+    tab->SetSnapshot(refreshed);
+    up(dir);
+    Check(s.window_tabs.items.size() == 1, "refresh cannot redirect a pending middle click");
+    tab->SetSnapshot(entries);
+    down(dir);
+    up(dir);
+    Check(s.window_tabs.items.size() == 2 && ActiveTab(s)->current_path == fs::NormalizePath(folder.wstring()) &&
+          tab->SelectedCount() == 2 && tab->IsSelected(1) && tab->IsSelected(2),
+          "one middle click opens only the pointed folder and preserves the original selection");
+    WndProcImpl(s.hwnd, WM_MBUTTONDBLCLK, MK_MBUTTON, dir);
+    up(dir);
+    Check(s.window_tabs.items.size() == 2, "double-click message does not open a second tab");
+    const auto sidebar = [&](app::SidebarSectionId section, const std::wstring& path) {
+        D2D1_RECT_F rc{};
+        Check(s.renderer.SidebarRowRect(BuildVm(s, false), static_cast<float>(s.compositor.Width()),
+            static_cast<float>(s.compositor.Height()), static_cast<int>(section), 0, &rc),
+            "sidebar row has visible geometry");
+        const auto count = s.window_tabs.items.size();
+        down(center(rc));
+        up(center(rc));
+        Check(s.window_tabs.items.size() == count + 1 && ActiveTab(s)->current_path == path &&
+              !s.pinDragPending && !s.groupDragPending, "sidebar opens a fresh tab without a reorder gesture");
+    };
+    sidebar(app::SidebarSectionId::QuickAccess, fs::NormalizePath(pinned.wstring()));
+    sidebar(app::SidebarSectionId::Workspaces, tab->current_path);
+}
+
+void InteractionChecks(const std::filesystem::path& output, bool middle_only = false) {
     using namespace pulse;
     auto owned = std::make_unique<AppState>();
     auto& s = *owned;
@@ -152,6 +236,13 @@ void InteractionChecks(const std::filesystem::path& output) {
     s.settings.BindUi(s.appPrefs, s.ctxMenuPrefs, s.index, s.networkIndex, {});
     s.window_tabs.EnsureDefault();
     s.pane = s.window_tabs.Active()->FocusedPane();
+    if (middle_only) {
+        MiddleClickChecks(s, output);
+        s.watches.Stop();
+        DestroyWindow(s.hwnd);
+        s.hwnd = nullptr;
+        return;
+    }
     auto* tab = ActiveTab(s);
     tab->current_path = output.wstring();
     tab->view_mode = ui::ViewMode::LargeIcons;
@@ -255,6 +346,36 @@ int main(int argc, char** argv) {
     OleInitialize(nullptr);
     compat::EnableDpiAwareness();
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
+    const std::string_view option = argc == 2 ? argv[1] : "";
+    if (option == "--list-selection" || option == "--preview-space") {
+        const auto root = std::filesystem::absolute(L"bench_data/file-selection-ui/list-selection");
+        std::filesystem::create_directories(root / L"profile");
+        storage::OverrideDefaultRootForTesting((root / L"profile").wstring());
+        const int result = bench::RunListSelectionChecks(root, option == "--preview-space");
+        OleUninitialize();
+        return result;
+    }
+    if (option == "--mouse-actions" || option == "--drag-hover" ||
+        option == "--rename-sequence" || option == "--shortcut-settings") {
+        const auto root = std::filesystem::absolute(L"bench_data/explorer-shortcuts");
+        std::filesystem::create_directories(root / L"profile");
+        storage::OverrideDefaultRootForTesting((root / L"profile").wstring());
+        int result = 0;
+        if (option == "--mouse-actions") result = RunMouseActionChecks();
+        else if (option == "--drag-hover") result = RunDragHoverChecks();
+        else if (option == "--rename-sequence") result = RunRenameSequenceChecks();
+        else {
+            bench::RunShortcutSettingsChecks(root, Check);
+            result = failures ? 1 : 0;
+        }
+        OleUninitialize();
+        return result;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--middle-click") {
+        InteractionChecks(std::filesystem::absolute(L"bench_data/file-selection-ui/middle-click"), true);
+        OleUninitialize();
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--last-tab-close-only") {
         const int result = LastTabCloseChecks();
         OleUninitialize();

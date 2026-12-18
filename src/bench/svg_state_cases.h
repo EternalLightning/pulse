@@ -62,11 +62,12 @@ inline int pulse::ui::ItemReflowUiTest::RunSvgState() {
             }
         }
     }
-    for (float scale : {1.0f, 1.5f, 2.0f}) for (int resource :
+    for (float scale : {1.0f, 1.5f, 1.75f, 2.0f}) for (int resource :
         {IDR_FILES_FILTER_SVG, IDR_FILES_STATUS_CENTER_SVG, IDR_FLUENT_HOME_SVG}) {
         renderer.SetScale(scale);
+        const float side = (scale == 1.75f ? 16 : 32) * scale;
         const auto frame = [&](float opacity, const D2D1_COLOR_F& color, float phase = 0.0f,
-                               bool transformed = false, bool recorded = false) {
+                               bool transformed = false, bool recorded = false, float phase_y = 0.0f) {
             auto* dc = compositor.Dc();
             dc->BeginDraw(); dc->Clear(D2D1::ColorF(0, 0));
             ComPtr<ID2D1Image> target;
@@ -80,7 +81,7 @@ inline int pulse::ui::ItemReflowUiTest::RunSvgState() {
             const auto transform = transformed ? D2D1::Matrix3x2F::Translation(0.25f, 0.25f)
                                                : D2D1::Matrix3x2F::Identity();
             dc->SetTransform(transform);
-            check(renderer.DrawFluentSvg(resource, {8 + phase, 8, 8 + phase + 32 * scale, 8 + 32 * scale},
+            check(renderer.DrawFluentSvg(resource, {8 + phase, 8 + phase_y, 8 + phase + side, 8 + phase_y + side},
                 opacity, &color, true), "SVG artwork renders at the requested scale");
             dc->SetTransform(D2D1::Matrix3x2F::Identity());
             if (recorded) {
@@ -108,8 +109,8 @@ inline int pulse::ui::ItemReflowUiTest::RunSvgState() {
                 if (!commands.get()) return std::vector<uint32_t>{};
                 dc->SetTarget(commands.get());
             }
-            dc->SetTransform(D2D1::Matrix3x2F::Scale(32 * scale / 24, 32 * scale / 24) *
-                D2D1::Matrix3x2F::Translation(8 + phase, 8) * transform);
+            dc->SetTransform(D2D1::Matrix3x2F::Scale(side / 24, side / 24) *
+                D2D1::Matrix3x2F::Translation(8 + phase, 8 + phase_y) * transform);
             renderer.empty_state_svg_dc_->DrawSvgDocument(document);
             dc->SetTransform(D2D1::Matrix3x2F::Identity());
             if (recorded) {
@@ -142,6 +143,13 @@ inline int pulse::ui::ItemReflowUiTest::RunSvgState() {
         check(frame(-1, red) == frame(0, red), "negative opacity clamps to transparent");
         check(frame(2, red) == original, "opacity above one clamps to opaque");
         frame(1, red, 0.5f); frame(1, red, 0, true); frame(1, red, 0, false, true);
+        if (scale == 1.75f) {
+            const auto bytes = FluentSvgRasterCacheBytes();
+            const auto offset = frame(1, red, 0.5f, false, false, 0.25f);
+            check(FluentSvgRasterCacheBytes() > bytes && offset != original &&
+                frame(1, red, 0.5f, false, false, 0.25f) == offset && frame(1, red) == original,
+                "175% sidebar icons reuse each pixel phase without shifting the original artwork");
+        }
         if (resource == IDR_FILES_FILTER_SVG && scale == 1) {
             for (int i = 0; i < 40; ++i) frame(1, D2D1::ColorF(i / 39.0f, 0.5f, 0.5f));
             check(FluentSvgRasterCacheBytes() <= 32 * 66 * 66 * 4,

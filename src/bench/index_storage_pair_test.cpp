@@ -213,7 +213,7 @@ struct EngineTestAccess {
         return ok;
     }
 
-    static bool Run() {
+    static bool Run(bool query_paths_only) {
         bool ok = true;
         const auto check = [&](bool value, const char* label) {
             std::cout << (value ? "[PASS] " : "[FAIL] ") << label << '\n'; ok &= value;
@@ -273,7 +273,10 @@ struct EngineTestAccess {
                     "independent generated-name arithmetic verifies nonempty filtered counts");
             }
             ok &= Compare(legacy, optimized, "baseline");
-            ok &= Benchmark(legacy, "legacy", "baseline"); ok &= Benchmark(optimized, "optimized", "baseline");
+            if (!query_paths_only) {
+                ok &= Benchmark(legacy, "legacy", "baseline");
+                ok &= Benchmark(optimized, "optimized", "baseline");
+            }
             for (bool old_mode : {true, false}) {
                 Engine& engine = old_mode ? legacy : optimized;
                 SetActiveIndexDirectory((old_mode ? legacy_root : optimized_root).wstring());
@@ -294,7 +297,10 @@ struct EngineTestAccess {
                     "real USN overlays apply rename delete and create on the intended volumes");
             }
             ok &= Compare(legacy, optimized, "overlay");
-            ok &= Benchmark(legacy, "legacy", "overlay"); ok &= Benchmark(optimized, "optimized", "overlay");
+            if (!query_paths_only) {
+                ok &= Benchmark(legacy, "legacy", "overlay");
+                ok &= Benchmark(optimized, "optimized", "overlay");
+            }
         }
         {
             Engine legacy, optimized;
@@ -315,6 +321,7 @@ struct EngineTestAccess {
                     "WAL restart independently verifies added renamed and deleted identities");
             }
         }
+        if (query_paths_only) return ok;
         const auto existing_root = root / L"optimized-existing";
         std::filesystem::copy(legacy_root, existing_root, std::filesystem::copy_options::recursive);
         // Seed a deliberately stale query-copy manifest alongside still-valid legacy copies.
@@ -358,6 +365,7 @@ struct EngineTestAccess {
 };
 }
 
-int wmain() {
-    return pulse::index::EngineTestAccess::Run() ? 0 : 1;
+int wmain(int argc, wchar_t** argv) {
+    const bool paths = argc == 2 && std::wstring_view(argv[1]) == L"--query-paths";
+    return pulse::index::EngineTestAccess::Run(paths) ? 0 : 1;
 }

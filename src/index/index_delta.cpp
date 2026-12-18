@@ -220,11 +220,8 @@ bool DeltaLog::Replay(const std::wstring& path, uint64_t expected_built, ReplayF
         return false;
     }
     if (error) *error = ERROR_INVALID_DATA;
-    auto read = [&](void* data, size_t bytes) {
-        return ReadAll(h, data, bytes, error);
-    };
     DiskDeltaHeader hdr{};
-    if (!read(&hdr, sizeof(hdr)) || memcmp(hdr.magic, "PDLT", 4) != 0 ||
+    if (!ReadAll(h, &hdr, sizeof(hdr), error) || memcmp(hdr.magic, "PDLT", 4) != 0 ||
         hdr.base_built != expected_built) {
         CloseHandle(h);
         return false;
@@ -246,6 +243,28 @@ bool DeltaLog::Replay(const std::wstring& path, uint64_t expected_built, ReplayF
     }
     const uint64_t total = static_cast<uint64_t>(sz.QuadPart);
     uint64_t pos = sizeof(hdr);
+    // Bound read-ahead to the captured log length. Fields and UTF-16 names
+    // can span multiple blocks, including the final short block.
+    BYTE block[64 * 1024];
+    size_t cursor = 0, available = 0;
+    uint64_t remaining = total - pos;
+    auto read = [&](void* data, size_t bytes) {
+        auto* dest = static_cast<BYTE*>(data);
+        while (bytes) {
+            if (cursor == available) {
+                available = static_cast<size_t>((std::min)(remaining, uint64_t{sizeof(block)}));
+                if (!available || !ReadAll(h, block, available, error)) return false;
+                remaining -= available;
+                cursor = 0;
+            }
+            const auto take = (std::min)(bytes, available - cursor);
+            memcpy(dest, block + cursor, take);
+            dest += take;
+            cursor += take;
+            bytes -= take;
+        }
+        return true;
+    };
     std::vector<wchar_t> name;
     auto read_u8 = [&](uint8_t& v) {
         if (pos + 1 > total) return false;

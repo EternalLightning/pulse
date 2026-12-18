@@ -28,7 +28,7 @@
 #include <mutex>
 
 namespace {
-constexpr int kDestination = 100, kPassword = 101, kCreateFolder = 103;
+constexpr int kDestination = 100, kPassword = 101, kOpenAfter = 103, kCreateFolder = 105, kFolder = 106;
 constexpr COLORREF kAccent = RGB(80, 180, 220);
 COLORREF dialog_accent = kAccent;
 std::atomic_int failures = 0;
@@ -185,16 +185,25 @@ void CheckPasswordMask(HWND dialog, bool dark) {
         SendMessageW(edit, WM_IME_ENDCOMPOSITION, 0, 0);
         const auto info = Inspect(dialog);
         std::vector<int> actions;
-        if (info.browse.right > info.browse.left) actions.push_back(102);
-        if (info.checkbox.right > info.checkbox.left) actions.push_back(kCreateFolder);
+        if (info.field_checkbox.right > info.field_checkbox.left) {
+            actions.push_back(kCreateFolder);
+            if (IsWindowEnabled(GetDlgItem(dialog, kFolder))) actions.push_back(kFolder);
+        }
+        if (info.checkbox.right > info.checkbox.left) actions.push_back(kOpenAfter);
         actions.push_back(IDCANCEL); actions.push_back(IDOK); actions.push_back(104);
         for (const int action : actions) {
             SendMessageW(GetFocus(), WM_KEYDOWN, VK_TAB, 0);
-            Check(GetFocus() == dialog && Inspect(dialog).focus == action,
-                "archive Tab traverses browse, checkbox and shared footer actions in visual order");
+            Check(GetFocus() == (action == kFolder ? GetDlgItem(dialog, kFolder) : dialog) &&
+                Inspect(dialog).focus == action, "Tab traverses the optional folder, open checkbox and actions");
         }
         SendMessageW(dialog, WM_KEYDOWN, VK_TAB, 0);
         Check(GetFocus() == info.fields.front().edit, "archive Tab wraps from Close to the first native editor");
+        if (info.browse.right > info.browse.left) {
+            SendMessageW(GetFocus(), WM_KEYDOWN, VK_TAB, 0);
+            Check(GetFocus() == dialog && Inspect(dialog).focus == 102, "browse follows destination");
+            SendMessageW(dialog, WM_KEYDOWN, VK_TAB, 0);
+            Check(GetFocus() == edit, "password follows browse");
+        }
         SetFocus(edit);
         ShowCaret(edit);
     });
@@ -322,7 +331,7 @@ void CheckArchiveStyle(HWND dialog, UINT dpi) {
     RECT client{}; GetClientRect(dialog, &client);
     const auto info = Inspect(dialog);
     const auto primary = info.primary, cancel = info.cancel, close = info.close;
-    Check(close.right - close.left == px(46) && close.bottom == px(44),
+    Check(close.right - close.left == 46 * info.scale && close.bottom == px(44),
         "archive close target follows 46 by 44 DIP header contract");
     Check(primary.bottom - primary.top == px(32) && cancel.bottom == primary.bottom &&
         primary.left - cancel.right == px(8) && client.right - primary.right == px(20) &&
@@ -345,7 +354,7 @@ void CheckArchiveDpi(HWND dialog, UINT dpi, bool password_only, const wchar_t* s
     const HWND destination = GetDlgItem(dialog, kDestination);
     const std::wstring path = destination ? Text(destination) : L"";
     const auto info = Inspect(dialog);
-    const int height = password_only ? 224 : info.checkbox.right > info.checkbox.left ? 348 : 306;
+    const int height = password_only ? 224 : info.field_checkbox.right > info.field_checkbox.left ? 408 : 348;
     RECT rect{}; GetWindowRect(dialog, &rect);
     rect.right = rect.left + MulDiv(password_only ? 420 : 520, static_cast<int>(dpi), 96);
     rect.bottom = rect.top + MulDiv(height, static_cast<int>(dpi), 96);
@@ -404,11 +413,23 @@ void RunExtractCases(HWND owner, DWORD thread) {
             }
             Check(Text(GetDlgItem(dialog, kDestination)) == L"C:\\archive-dialog-fixture",
                 "all: destination defaults to archive parent");
-            Check(!Inspect(dialog).checkbox_text.empty(), "all: create-folder control exists");
+            const auto info = Inspect(dialog);
+            Check(!info.checked && info.checkbox_text == pulse::l10n::Get(pulse::l10n::StringId::ArchiveOpenAfterExtract)
+                && !info.checkbox_text.empty(), "all: opening the destination is opt-in");
             Check((GetWindowLongPtrW(GetDlgItem(dialog, kPassword), GWL_STYLE) & ES_PASSWORD) != 0,
                 "all: password edit masks text");
-            Check(Inspect(dialog).checkbox_text.find(L"example") != std::wstring::npos,
-                "all: folder label uses archive stem");
+            Check(info.fields.size() == 3 && info.field_checkbox.right < info.fields.back().bounds.left &&
+                info.fields.back().bounds.bottom < info.checkbox.top &&
+                Text(GetDlgItem(dialog, kFolder)) == L"example" && IsWindowEnabled(GetDlgItem(dialog, kFolder)),
+                "all: editable folder defaults to archive stem and does not overlap either checkbox");
+            OnUi(dialog, [&] {
+                const HWND folder = GetDlgItem(dialog, kFolder);
+                const auto initial = EditPixels(dialog, folder, dark);
+                SetWindowTextW(folder, L"");
+                const auto empty = EditPixels(dialog, folder, dark);
+                SetWindowTextW(folder, L"example");
+                Check(initial && empty && initial != empty, "unfocused name editor renders the default folder text");
+            });
             CheckArchiveStyle(dialog, pulse::compat::WindowDpi(dialog));
             CheckPasswordMask(dialog, dark);
             Check(SaveScreenshot(dialog, dark ? L"extract-dark" : L"extract-light"),
@@ -421,16 +442,51 @@ void RunExtractCases(HWND owner, DWORD thread) {
         helper.join();
         Check(accepted && options.create_folder && options.destination == L"C:\\archive-dialog-fixture",
             "all: accepting preserves default create-folder option");
+        Check(options.folder_name == L"example" && !options.open_after_extract, "all: default folder is returned");
+    }
+    {
+        pulse::app::ArchiveExtractOptions options;
+        pulse::l10n::SetLanguage(L"en-US");
+        auto helper = Automate(thread, owner, [](HWND dialog) {
+            const HWND folder = GetDlgItem(dialog, kFolder);
+            Check(Text(folder) == L"demo.v1", "split ZIP defaults to the original archive stem");
+            for (const auto* invalid : {L"", L"CON", L"..", L"..\\escape", L"bad.", L"bad "}) {
+                SetWindowTextW(folder, invalid);
+                Check(!Inspect(dialog).enabled && !Inspect(dialog).error.empty(), "invalid folder blocks extraction");
+            }
+            SendMessageW(dialog, WM_COMMAND, kCreateFolder, 0);
+            Check(!IsWindowEnabled(folder) && Inspect(dialog).enabled && Inspect(dialog).error.empty(),
+                "unchecked folder is excluded from validation");
+            SendMessageW(dialog, WM_COMMAND, kCreateFolder, 0);
+            Check(IsWindowEnabled(folder) && !Inspect(dialog).enabled && Text(folder) == L"bad ",
+                "re-enabling restores and validates the edited name");
+            SetWindowTextW(folder, L"自定义 v1.2");
+            Check(Inspect(dialog).enabled, "a valid Unicode name enables extraction");
+            OnUi(dialog, [&] {
+                SetFocus(folder);
+                SendMessageW(folder, WM_KEYDOWN, VK_TAB, 0);
+                SendMessageW(dialog, WM_KEYDOWN, VK_SPACE, 0);
+            });
+            Check(Inspect(dialog).checked, "Space toggles open destination independently");
+            CheckArchiveDpi(dialog, 120, false, L"extract-light-en120");
+            Confirm(dialog);
+        });
+        const bool accepted = pulse::app::ShowArchiveExtractDialog(owner, false, dialog_accent,
+            L"C:\\archive-dialog-fixture\\demo.v1.zip.001", true, options);
+        helper.join();
+        pulse::l10n::SetLanguage(L"zh-CN");
+        Check(accepted && options.create_folder && options.folder_name == L"自定义 v1.2" && options.open_after_extract,
+            "all: return edited folder and open choice after DPI change");
     }
     {
         pulse::app::ArchiveExtractOptions options;
         auto helper = Automate(thread, owner, [](HWND dialog) {
-            const auto checkbox = Inspect(dialog).checkbox;
+            const auto checkbox = Inspect(dialog).field_checkbox;
             const LPARAM point = MAKELPARAM(static_cast<int>((checkbox.left + checkbox.right) / 2),
                 static_cast<int>((checkbox.top + checkbox.bottom) / 2));
             SendMessageW(dialog, WM_LBUTTONDOWN, MK_LBUTTON, point);
             SendMessageW(dialog, WM_LBUTTONUP, 0, point);
-            Check(!Inspect(dialog).checked, "create-folder checkbox toggles through actual mouse messages");
+            Check(!IsWindowEnabled(GetDlgItem(dialog, kFolder)), "clicking create-folder disables its editor");
             SetWindowTextW(GetDlgItem(dialog, kPassword), L"fixture-password");
             Confirm(dialog);
         });
@@ -443,13 +499,19 @@ void RunExtractCases(HWND owner, DWORD thread) {
     {
         pulse::app::ArchiveExtractOptions options;
         auto helper = Automate(thread, owner, [](HWND dialog) {
-            Check(Inspect(dialog).checkbox_text.empty(), "selected: checkbox is absent");
+            const auto info = Inspect(dialog);
+            Check(!GetDlgItem(dialog, kFolder) && !info.checked && !info.checkbox_text.empty(),
+                "selected: show only the open destination option");
+            const LPARAM pt = MAKELPARAM(static_cast<int>(info.checkbox.left + 8), static_cast<int>(info.checkbox.top + 8));
+            SendMessageW(dialog, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+            SendMessageW(dialog, WM_LBUTTONUP, 0, pt);
+            Check(SaveScreenshot(dialog, L"selected-light"), "selected: capture open destination option");
             Confirm(dialog);
         });
         const bool accepted = pulse::app::ShowArchiveExtractDialog(owner, false, dialog_accent,
             L"C:\\archive-dialog-fixture\\example.zip", false, options);
         helper.join();
-        Check(accepted && !options.create_folder, "selected: extracts directly to destination");
+        Check(accepted && !options.create_folder && options.open_after_extract, "selected: extracts directly to destination");
     }
     {
         pulse::app::ArchiveExtractOptions options{L"C:\\original", L"original-password", false};
@@ -457,13 +519,16 @@ void RunExtractCases(HWND owner, DWORD thread) {
             SetWindowTextW(GetDlgItem(dialog, kDestination), L"C:\\changed");
             SetWindowTextW(GetDlgItem(dialog, kPassword), L"changed-password");
             SendMessageW(dialog, WM_COMMAND, kCreateFolder, 0);
+            SendMessageW(dialog, WM_COMMAND, kOpenAfter, 0);
+            SetWindowTextW(GetDlgItem(dialog, kFolder), L"changed");
             Cancel(dialog);
         });
         const bool accepted = pulse::app::ShowArchiveExtractDialog(owner, false, dialog_accent,
             L"C:\\archive-dialog-fixture\\example.zip", true, options);
         helper.join();
         Check(!accepted && options.destination == L"C:\\original" &&
-            options.password == L"original-password" && !options.create_folder,
+            options.password == L"original-password" && !options.create_folder &&
+            options.folder_name.empty() && !options.open_after_extract,
             "cancel: options remain unchanged");
     }
 }

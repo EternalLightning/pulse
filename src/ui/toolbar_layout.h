@@ -40,7 +40,7 @@ struct ToolbarLayout {
 
 inline ToolbarLayout MakeToolbarLayout(float width, float scale, float top, float margin, float create_width,
                                       float left, float filter_expand = 0.0f, bool archive = false,
-                                      bool recycle = false,
+                                      float recycle_width = 0.0f,
                                       std::span<const int> command_order = kDefaultToolbarOrder) {
     ToolbarLayout out;
     const float available = width - left;
@@ -76,10 +76,13 @@ inline ToolbarLayout MakeToolbarLayout(float width, float scale, float top, floa
         x += command_width + (command == 186 ? 12*scale : 4*scale);
     }
     if (!out.placed_commands.empty()) x -= 4*scale;
-    if (recycle && x+8*scale+144*scale <= left_limit) {
-        out.empty_recycle = {x+8*scale,top+50*scale,x+152*scale,top+82*scale};
-        x = out.empty_recycle.right;
-    } else if (recycle) out.has_overflow = true;
+    if (recycle_width > 0.0f) {
+        const float right = x + action_gap + recycle_width;
+        if (right <= left_limit) {
+            out.empty_recycle = {x + action_gap, top + 50 * scale, right, top + 82 * scale};
+            x = right;
+        } else out.has_overflow = true;
+    }
     const float filter_max = std::clamp(filter_right-x-dropdown_span-action_gap,
                                         filter_base,220*scale);
     const float filter_width = filter_base + (filter_max-filter_base)*std::clamp(filter_expand,0.0f,1.0f);

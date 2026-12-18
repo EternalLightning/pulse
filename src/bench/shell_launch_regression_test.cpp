@@ -16,6 +16,7 @@
 
 namespace fixture {
 bool mock_process = false, mock_shell = false;
+bool probe_shortcut = false;
 DWORD process_error = ERROR_ELEVATION_REQUIRED, shell_error = ERROR_CANCELLED;
 bool shell_success = true;
 int shell_calls = 0, process_calls = 0;
@@ -41,6 +42,18 @@ BOOL WINAPI ProbeCreateProcess(LPCWSTR app, LPWSTR command, LPSECURITY_ATTRIBUTE
     SetLastError(process_error); return FALSE;
 }
 BOOL WINAPI ProbeShellExecute(SHELLEXECUTEINFOW* shell) {
+    if (probe_shortcut) {
+        shell->fMask |= SEE_MASK_NOCLOSEPROCESS;
+        shell->nShow = SW_HIDE;
+        if (!ShellExecuteExW(shell) || !shell->hProcess) return FALSE;
+        DWORD code = 1;
+        if (WaitForSingleObject(shell->hProcess, 10000) == WAIT_OBJECT_0)
+            GetExitCodeProcess(shell->hProcess, &code);
+        CloseHandle(shell->hProcess);
+        std::printf("[INFO] shortcut child exit=%lu\n", code);
+        if (code) SetLastError(ERROR_INVALID_DATA);
+        return code == 0;
+    }
     if (!mock_shell) return ShellExecuteExW(shell);
     ++shell_calls;
     shell_file = shell->lpFile ? shell->lpFile : L"";
@@ -321,6 +334,49 @@ void InfInstallCommand() {
         "581 INF command preserves the entry point, install flags and quoted selected path");
     fixture::mock_process = false;
 }
+DWORD LaunchIntegrity() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
+    alignas(TOKEN_MANDATORY_LABEL) BYTE bytes[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
+    DWORD size = 0;
+    const bool ok = GetTokenInformation(token, TokenIntegrityLevel, bytes, sizeof(bytes), &size) != FALSE;
+    CloseHandle(token);
+    if (!ok) return 0;
+    const PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(bytes)->Label.Sid;
+    return *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1);
+}
+void OpenShortcuts(const std::filesystem::path& root, const wchar_t* module) {
+    const auto integrity = LaunchIntegrity();
+    std::printf("[INFO] launch host integrity RID=%lu\n", integrity);
+    Check(integrity == SECURITY_MANDATORY_MEDIUM_RID, "shortcut launch host has medium integrity");
+    if (integrity != SECURITY_MANDATORY_MEDIUM_RID) return;
+    const auto target = root / L"test application" / L"PulseShortcutProbe.exe";
+    const auto custom = root / L"working directory";
+    std::filesystem::create_directory(target.parent_path());
+    std::filesystem::create_directory(custom);
+    std::filesystem::copy_file(module, target);
+    const auto run = [&](const wchar_t* name, const std::filesystem::path& working,
+                         const std::filesystem::path& expected) {
+        Microsoft::WRL::ComPtr<IShellLinkW> link;
+        Microsoft::WRL::ComPtr<IPersistFile> file;
+        const auto path = root / name;
+        const auto args = L"--check-directory \"" + expected.wstring() + L"\" \"two words\"";
+        if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+            FAILED(link->SetPath(target.c_str())) || FAILED(link->SetArguments(args.c_str())) ||
+            FAILED(link->SetShowCmd(SW_HIDE)) || FAILED(link->SetWorkingDirectory(working.c_str())) ||
+            FAILED(link.As(&file)) || FAILED(file->Save(path.c_str(), TRUE))) return false;
+        pulse::ipc::ShellLaunchRequest request;
+        request.flags = 0;
+        request.paths = {path.wstring()};
+        fixture::probe_shortcut = true;
+        const auto result = Execute(request);
+        fixture::probe_shortcut = false;
+        return SUCCEEDED(result);
+    };
+    Check(run(L"empty.lnk", {}, target.parent_path()), "empty start location uses application folder and preserves arguments");
+    Check(run(L"missing.LNK", root / L"missing", target.parent_path()), "missing start location falls back to application folder");
+    Check(run(L"valid.lnk", custom, custom), "valid custom start location and quoted arguments are preserved");
+}
 void OpenDirectories(const std::filesystem::path& root) {
     wchar_t previous[32768]{};
     GetCurrentDirectoryW(ARRAYSIZE(previous), previous);
@@ -433,6 +489,13 @@ void Elevation(const std::filesystem::path& root) {
 }
 }
 int wmain(int argc, wchar_t** argv) {
+    wchar_t module[32768]{};
+    GetModuleFileNameW(nullptr, module, ARRAYSIZE(module));
+    if (_wcsicmp(PathFindFileNameW(module), L"PulseShortcutProbe.exe") == 0) {
+        if (argc != 4 || wcscmp(argv[1], L"--check-directory") || wcscmp(argv[3], L"two words")) return 10;
+        if (LaunchIntegrity() != SECURITY_MANDATORY_MEDIUM_RID) return 11;
+        return _wcsicmp(std::filesystem::current_path().c_str(), argv[2]) ? 12 : 0;
+    }
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (argc == 2 && wcscmp(argv[1], L"--admin-menu-only") == 0) {
         AdminMenu();
@@ -446,9 +509,13 @@ int wmain(int argc, wchar_t** argv) {
     if (!std::filesystem::create_directory(root)) return 2;
     const bool commands_only = argc == 2 && wcscmp(argv[1], L"--commands-only") == 0;
     const bool user_launch_only = argc == 2 && wcscmp(argv[1], L"--user-launch-only") == 0;
-    if (!commands_only && !user_launch_only) { Cache(); OpenDirectories(root); }
-    if (!user_launch_only) { CommandExpansion(); InfInstallCommand(); }
-    UserLaunchVisibility(); UnassociatedOpen(root); Elevation(root);
+    if (argc == 2 && wcscmp(argv[1], L"--shortcuts-only") == 0) {
+        OpenShortcuts(root, module);
+    } else {
+        if (!commands_only && !user_launch_only) { Cache(); OpenDirectories(root); }
+        if (!user_launch_only) { CommandExpansion(); InfInstallCommand(); }
+        UserLaunchVisibility(); UnassociatedOpen(root); Elevation(root);
+    }
     std::error_code error;
     std::filesystem::remove_all(root, error);
     Check(!error && !std::filesystem::exists(root), "isolated launch regression fixtures are removed");

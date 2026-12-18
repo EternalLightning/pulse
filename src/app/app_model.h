@@ -93,6 +93,7 @@ struct Tab {
     unsigned home_collapsed_mask = 0;
     std::array<ui::BinaryTransition, 3> home_group_transitions{};
     ui::ViewMode view_mode = ui::ViewMode::Details;
+    bool pending_image_view = false;
     std::wstring flat_view_root;
     bool flat_refresh_pending = false;
     std::array<float, 5> flat_column_dividers{};
@@ -439,6 +440,7 @@ struct LayoutTab {
     std::wstring title; // empty = derive from the focused folder
     uint32_t marker_rgb = 0;
     bool pinned = false;
+    bool marker_from_pin = false;
     int tab_group = 0;
     LayoutPreset layout = LayoutPreset::Single;
     std::vector<std::unique_ptr<Pane>> panes;
@@ -447,6 +449,18 @@ struct LayoutTab {
     int target_index = -1;
     std::shared_ptr<ui::TerminalSurface> terminal;
     bool terminal_open = false;
+
+    void SetMarker(uint32_t color) {
+        marker_rgb = color;
+        marker_from_pin = false;
+    }
+    void SetPinned(bool pin, uint32_t automatic_color) {
+        pinned = pin;
+        if (pin && !marker_rgb) {
+            marker_rgb = automatic_color;
+            marker_from_pin = true;
+        } else if (!pin && marker_from_pin) SetMarker(0);
+    }
 
     Pane* FocusedPane();
     const Pane* FocusedPane() const;

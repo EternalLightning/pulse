@@ -256,10 +256,7 @@ void TabController::TogglePin(WindowTabs& tabs, int index) {
     const bool pin = !tab.pinned;
     WillChangeTabStrip();
     if (pin) tab.tab_group = 0;
-    tab.pinned = pin;
-    if (pin && tab.marker_rgb == 0) {
-        tab.marker_rgb = kPalette[static_cast<size_t>(index) % std::size(kPalette)];
-    }
+    tab.SetPinned(pin, kPalette[static_cast<size_t>(index) % std::size(kPalette)]);
     tabs.MoveTab(static_cast<size_t>(index),
                  pin ? first_unpinned : (first_unpinned > 0 ? first_unpinned - 1 : 0));
     PruneEmptyGroups(tabs);
@@ -352,9 +349,9 @@ void TabController::ShowTabMenu(WindowTabs& tabs, int tab_index, POINT screen_pt
             tab.title.clear();
         }
     } else if (command >= CmdTabColorBase && command < CmdTabColorBase + static_cast<int>(std::size(kPalette))) {
-        tab.marker_rgb = kPalette[command - CmdTabColorBase];
+        tab.SetMarker(kPalette[command - CmdTabColorBase]);
     } else if (command == CmdTabColorNone) {
-        tab.marker_rgb = 0;
+        tab.SetMarker(0);
     } else if (command == CmdTabPin) {
         TogglePin(tabs, tab_index);
         return;

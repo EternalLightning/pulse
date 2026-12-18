@@ -5,6 +5,7 @@
 
 #pragma once
 #include <windows.h>
+#include "file_operations.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -20,7 +21,7 @@ struct RecycleResult {
     bool identity_mismatch = false;
 };
 using RecycleCancelled = std::function<bool()>;
-using RecycleProgress = std::function<void(size_t, size_t, const std::wstring&)>;
+using RecycleProgress = FileProgress;
 // STA worker only, after host admission. Shell's recycle-only API returns
 // failures to Pulse without offering or executing permanent deletion.
 RecycleResult RecycleAuthorized(const std::vector<std::wstring>& paths,

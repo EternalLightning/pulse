@@ -1710,6 +1710,8 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
     case WM_KEYDOWN: {
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        // The key that opened this window can still be down after focus moves here.
+        if (wparam == VK_SPACE && !find_open_ && (lparam & (1LL << 30))) return 0;
         if (wparam == VK_ESCAPE) {
             if (find_open_) CloseFind();
             else Close();
@@ -1720,7 +1722,7 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
                 playback_keyboard_focus_ = video_.active() ? 0 : 1;
                 playback_pressed_ = playback_keyboard_focus_;
                 InvalidateRect(hwnd_, nullptr, FALSE);
-                if (!(lparam & (1LL << 30))) TogglePlayback();
+                TogglePlayback();
                 return 0;
             }
             if (wparam == VK_OEM_COMMA || wparam == VK_OEM_PERIOD) {

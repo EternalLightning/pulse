@@ -27,10 +27,18 @@ inline bool RunTabLifecycleTests() {
     };
     auto* first_tab = restored_tabs.Active();
     restored_tabs.NewTab(L"D:\\second");
-    restored_tabs.items.front()->pinned = true;
+    first_tab->SetPinned(true, 0x0078D4);
+    first_tab->SetPinned(false, 0);
+    passed &= report("unpin clears the marker assigned by pinning", first_tab->marker_rgb == 0);
+    first_tab->SetPinned(true, 0x0078D4);
+    first_tab->SetMarker(0x0078D4);
+    first_tab->SetPinned(false, 0);
+    passed &= report("choosing even the same color makes the marker permanent", first_tab->marker_rgb == 0x0078D4);
+    first_tab->SetPinned(true, 0xE74856);
     restored_tabs.CloseTab(0);
     passed &= report("pinned tab close does not retire live work", retired_tabs == 0);
-    restored_tabs.items.front()->pinned = false;
+    first_tab->SetPinned(false, 0);
+    passed &= report("a manual marker survives repinning at another position", first_tab->marker_rgb == 0x0078D4);
     restored_tabs.CloseTab(0);
     passed &= report("all model tab closes retire the selected tab before erasing it",
         retired_tabs == 1 && retired == first_tab && restored_tabs.items.size() == 1);

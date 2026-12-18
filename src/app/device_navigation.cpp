@@ -63,20 +63,21 @@ std::wstring DeviceParent(const std::wstring& path) {
 }
 
 void QueueDeviceOperation(AppState& state, std::wstring verb,
-        std::vector<std::wstring> ids, std::wstring name) {
+        std::vector<std::wstring> ids, std::wstring name,
+        std::shared_ptr<std::atomic<uint32_t>> request_id) {
     if (ids.empty() || std::any_of(ids.begin(), ids.end(), [](const auto& id) { return id.empty(); })) return;
     const uint32_t paste_sequence = verb == L"paste" ? GetClipboardSequenceNumber() : 0;
     if (verb == L"paste" && !paste_sequence) return;
     if (!state.device_shell_owner) {
         ipc::ShellClient::Callbacks callbacks;
-        callbacks.done = [mailbox = state.device_operation_mailbox](uint32_t, uint32_t hr,
+        callbacks.done = [mailbox = state.device_operation_mailbox](uint32_t id, uint32_t hr,
                 bool cancelled, std::wstring) {
-            if (mailbox) mailbox->Publish({static_cast<HRESULT>(hr), cancelled});
+            if (mailbox) mailbox->Publish({static_cast<HRESULT>(hr), cancelled, {}, {}, id});
         };
-        callbacks.device_done = [mailbox = state.device_operation_mailbox](HRESULT hr,
+        callbacks.device_done = [mailbox = state.device_operation_mailbox](uint32_t id, HRESULT hr,
                 std::wstring folder, std::vector<std::wstring> names) {
             if (mailbox) mailbox->Publish({hr, hr == HRESULT_FROM_WIN32(ERROR_CANCELLED),
-                std::move(folder), std::move(names)});
+                std::move(folder), std::move(names), id});
         };
         state.device_shell_owner = ipc::ShellClient::Instance().Acquire(std::move(callbacks));
     }
@@ -86,14 +87,18 @@ void QueueDeviceOperation(AppState& state, std::wstring verb,
     const auto* tab = ActiveTab(state);
     const std::wstring folder = IsDeviceTab(tab) ? tab->current_path : L"";
     const bool queued = state.worker.EnqueueIo([window, owner, mailbox, verb = std::move(verb),
-            ids = std::move(ids), name = std::move(name), folder, paste_sequence] {
-        if (!ipc::ShellClient::Instance().DeviceOperation(window, verb, ids, name, folder, paste_sequence, owner) && mailbox)
+            ids = std::move(ids), name = std::move(name), folder, paste_sequence, request_id] {
+        // Register before sending so a fast Shell reply cannot beat the request identifier.
+        const auto before_send = [&](uint32_t id) { if (request_id) request_id->store(id); };
+        if (!ipc::ShellClient::Instance().DeviceOperation(window, verb, ids, name, folder,
+                paste_sequence, owner, before_send) && mailbox)
             mailbox->Publish({HRESULT_FROM_WIN32(ERROR_NOT_READY), false});
     });
     if (!queued && mailbox) mailbox->Publish({HRESULT_FROM_WIN32(ERROR_NOT_READY), false});
 }
 
 void ApplyDeviceOperationResult(AppState& state, const DeviceOperationResult& result) {
+    const bool continued = ContinueDeviceRenameSequence(state, result);
     if (FAILED(result.error) && !result.cancelled) {
         wchar_t code[32]{};
         swprintf_s(code, L" (0x%08lX)", static_cast<unsigned long>(result.error));
@@ -107,7 +112,8 @@ void ApplyDeviceOperationResult(AppState& state, const DeviceOperationResult& re
     ForEachPane(state, [&](Pane& pane) {
         auto* tab = pane.ActiveTab();
         if (!tab) return;
-        if (IsDeviceTab(tab) && !result.names.empty() && tab->current_path == result.folder) {
+        if (IsDeviceTab(tab) && !result.names.empty() && tab->current_path == result.folder &&
+            !(continued && tab == ActiveTab(state))) {
             tab->pending_created_name = result.names.front();
             tab->pending_created_names = result.names;
         }

@@ -642,6 +642,14 @@ void Engine::SetAttrLocked(int32_t id, Attr attr) {
         live_.attrs[static_cast<size_t>(id - base)] = attr;
         return;
     }
+    const auto original = map_->attrs ? map_->attrs[static_cast<size_t>(id)] : Attr{};
+    if (original.mtime == attr.mtime && original.size == attr.size) {
+        const auto it = patches_.find(id);
+        if (it == patches_.end()) return;
+        if (it->second.has_name || it->second.has_meta) it->second.has_attr = false;
+        else patches_.erase(it);
+        return;
+    }
     auto& patch = patches_[id];
     patch.attr = attr;
     patch.has_attr = true;
@@ -1023,7 +1031,7 @@ void Engine::CollectMatchesLocked(const CompiledQuery& cq, int32_t prefix_node,
         }
         if (term.pinyin && pinyin_ready_.load() && pinyin_snapshot_ == map_.get() &&
             pinyin_version_ == kPinyinDataVersion) {
-            const std::vector<int32_t>* candidate_ids = &pinyin_chinese_ids_;
+            const auto* candidate_ids = &pinyin_chinese_ids_;
             // Every adjacent Latin pair in a successful match must exist in the
             // pronunciation graph. Pick its smallest posting without expanding paths.
             const auto* fold = FoldTable();
@@ -1031,12 +1039,13 @@ void Engine::CollectMatchesLocked(const CompiledQuery& cq, int32_t prefix_node,
                 const wchar_t a = fold[term.name[i - 1]], b = fold[term.name[i]];
                 if (a < L'a' || a > L'z' || b < L'a' || b > L'z') continue;
                 const auto& posting = pinyin_pair_ids_[(a - L'a') * 26 + b - L'a'];
-                if (posting.size() < candidate_ids->size()) candidate_ids = &posting;
+                if (posting.count < candidate_ids->count) candidate_ids = &posting;
             }
-            const auto& candidates = *candidate_ids;
-            size_t checked = 0;
-            for (int32_t id : candidates) {
-                if ((checked++ & 0x3ff) == 0 && latest && latest->load() != expected) return;
+            uint32_t cursor = 0, current = 0;
+            for (uint32_t checked = 0; checked < candidate_ids->count; ++checked) {
+                if ((checked & 0x3ff) == 0 && latest && latest->load() != expected) return;
+                if (!postings::Next(candidate_ids->bytes, cursor, current)) return;
+                const int32_t id = static_cast<int32_t>(current);
                 if (patches_.contains(id)) continue; // current names below
                 const auto name = QueryNameOfLocked(id);
                 // Literal matches were already visited by the disk postings.
@@ -1210,6 +1219,26 @@ void Engine::PartialSortPage(std::vector<int32_t>& ids, size_t offset, size_t li
     SortSearchPage(ids.begin(), first, last, ids.end(), less);
 }
 
+std::wstring Engine::BuildQueryPathLocked(int32_t id, std::vector<std::wstring_view>& parts) const {
+    parts.clear();
+    size_t length = 0;
+    ParentChainGuard guard(LiveCount());
+    for (int32_t current = id; current >= 0;) {
+        if (!guard.Visit(current)) return {};
+        parts.push_back(QueryNameOfLocked(current));
+        length += parts.back().size() + 1;
+        current = QueryNodeAtLocked(current).parent;
+    }
+    std::wstring path;
+    if (length) path.reserve(length - 1);
+    for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+        if (!path.empty() && path.back() != L'\\') path += L'\\';
+        path.append(it->data(), it->size());
+        if (it == parts.rbegin() && it->size() == 2 && (*it)[1] == L':') path += L'\\';
+    }
+    return path;
+}
+
 SearchResult Engine::Search(const Query& q, const std::atomic<uint32_t>* latest,
                             uint32_t expected,
                             const std::function<bool(const std::wstring&)>& authorize,
@@ -1276,6 +1305,8 @@ SearchResult Engine::Search(const Query& q, const std::atomic<uint32_t>* latest,
         diagnostics->raw_candidates = raw_matches.total;
         diagnostics->cache_hit = exact_cached_page;
     }
+    // Name views stay inside this request's snapshot lock.
+    std::vector<std::wstring_view> path_parts;
     MatchSet visible;
     if (authorize) {
         visible.Begin(LiveCount());
@@ -1283,7 +1314,7 @@ SearchResult Engine::Search(const Query& q, const std::atomic<uint32_t>* latest,
             if (latest && latest->load() != expected) return false;
             if (should_stop && should_stop()) { out.incomplete = true; return false; }
             const auto path_began = now_us();
-            const auto path = BuildQueryPathLocked(id);
+            const auto path = BuildQueryPathLocked(id, path_parts);
             if (diagnostics) diagnostics->path_us += now_us() - path_began;
             // Keep the snapshot stable through authorization and page materialization.
             // Ordinary USN updates must not turn a valid response into an empty page.
@@ -1307,6 +1338,7 @@ SearchResult Engine::Search(const Query& q, const std::atomic<uint32_t>* latest,
     const size_t start = q.offset;
     const size_t want = (std::min)(q.limit, matches.total - start);
     std::vector<int32_t> ids;
+    std::shared_ptr<const SortedPage> sorted;
     std::span<const int32_t> page;
     if (q.rank) {
         struct Ranked {
@@ -1374,26 +1406,70 @@ SearchResult Engine::Search(const Query& q, const std::atomic<uint32_t>* latest,
             page = ids;
         }
     } else {
-        if (!matches.dense) {
-            ids = matches.ids;
-        } else {
-            ids.reserve(matches.total);
-            matches.ForEachWhile([&](int32_t id) { ids.push_back(id); return true; });
+        // The UI grows a sorted prefix as it merges providers. Keep only IDs,
+        // never paths or caller-specific authorization decisions.
+        const bool reusable = !authorize && want <= kSearchPageCap;
+        if (reusable) {
+            std::lock_guard guard(sorted_page_mu_);
+            sorted = snapshot->sorted;
         }
-        PartialSortPage(ids, start, want, q.sort, q.sort_desc);
-        page = std::span(ids).subspan(start, want);
+        const bool same_order = sorted && sorted->sort == q.sort && sorted->descending == q.sort_desc;
+        if (same_order && sorted->offset <= start && start + want <= sorted->offset + sorted->ids.size()) {
+            page = std::span(sorted->ids).subspan(start - sorted->offset, want);
+            if (diagnostics) diagnostics->sorted_page_hit = true;
+        } else {
+            if (!matches.dense) {
+                ids = matches.ids;
+            } else {
+                ids.reserve(matches.total);
+                matches.ForEachWhile([&](int32_t id) { ids.push_back(id); return true; });
+            }
+            size_t first = start;
+            size_t count = want;
+            // Expand only after a forward request. A one-off search pays for
+            // exactly the rows it asked for, regardless of the candidate count.
+            if (same_order && start >= sorted->offset && start <= sorted->offset + sorted->ids.size() &&
+                start + want - sorted->offset <= kSearchPageCap) {
+                first = sorted->offset;
+                const auto requested = start + want - first;
+                const auto lookahead = (std::min)(requested, 4 * kSearchUiPageSize);
+                count = (std::min)({requested + lookahead, kSearchPageCap, matches.total - first});
+            }
+            PartialSortPage(ids, first, count, q.sort, q.sort_desc);
+            if (latest && latest->load() != expected) return SearchResult{};
+            page = std::span(ids).subspan(start, want);
+            if (reusable) {
+                auto next = std::make_shared<SortedPage>();
+                next->sort = q.sort;
+                next->descending = q.sort_desc;
+                next->offset = first;
+                next->ids.assign(ids.data() + first, ids.data() + first + count);
+                std::lock_guard guard(sorted_page_mu_);
+                if (snapshot->sorted == sorted) snapshot->sorted = std::move(next);
+            }
+        }
     }
 
     if (diagnostics) diagnostics->page_us = now_us() - page_began;
     const auto emit_began = now_us();
     out.hits.reserve(page.size());
+    int32_t previous_parent = -1;
+    size_t prefix_length = 0;
     for (const int32_t id : page) {
         if (latest && latest->load() != expected) return SearchResult{};
         const Node n = QueryNodeAtLocked(id);
         const Attr a = QueryAttrAtLocked(id);
         Hit h;
-        h.path = BuildQueryPathLocked(id);
         h.name.assign(QueryNameOfLocked(id));
+        if (prefix_length && n.parent == previous_parent) {
+            h.path.reserve(prefix_length + h.name.size());
+            h.path.append(out.hits.back().path, 0, prefix_length);
+            h.path += h.name;
+        } else {
+            h.path = BuildQueryPathLocked(id, path_parts);
+            previous_parent = n.parent;
+            prefix_length = n.parent >= 0 && h.path.size() > h.name.size() ? h.path.size() - h.name.size() : 0;
+        }
         h.is_dir = (n.flags & kFlagDir) != 0;
         h.size = a.size;
         h.mtime = UnixToFt(a.mtime);
@@ -1788,11 +1864,14 @@ bool Engine::MapIndexFile(const std::wstring& path, std::unique_ptr<MappedFile>&
     m->attrs = reinterpret_cast<const Attr*>(m->view + m->hdr->attrs_off);
     m->pool = reinterpret_cast<const wchar_t*>(m->view + m->hdr->pool_off);
     m->n = m->hdr->node_count;
+    // DFS snapshots have strictly decreasing parent chains, hence no cycles.
+    bool parent_first = true;
     for (uint32_t i = 0; i < m->n; ++i) {
         const Node& node = m->nodes[i];
+        parent_first &= node.parent < static_cast<int32_t>(i);
         if (static_cast<uint64_t>(node.off) + node.len > m->hdr->pool_chars) return fail("filename_map_validation_failed", ERROR_INVALID_DATA);
     }
-    if (!ValidParentForest(static_cast<int32_t>(m->n), [&](int32_t i) { return m->nodes[i].parent; }))
+    if (!parent_first && !ValidParentForest(static_cast<int32_t>(m->n), [&](int32_t i) { return m->nodes[i].parent; }))
         return fail("filename_map_validation_failed", ERROR_INVALID_DATA);
     m->vols = m->hdr->vol_count
         ? reinterpret_cast<const DiskVol*>(m->view + m->hdr->vols_off) : nullptr;
@@ -1843,7 +1922,7 @@ void Engine::AdoptMappedLocked(std::unique_ptr<MappedFile> mapped) {
     ++snapshot_epoch_;
     pinyin_snapshot_ = nullptr;
     pinyin_version_ = 0;
-    pinyin_chinese_ids_.clear();
+    pinyin_chinese_ids_ = {};
     pinyin_pair_ids_.clear();
 #if defined(PULSE_INDEX_LEGACY_QUERY_SHARDS)
     query_shards_.clear();
@@ -1958,23 +2037,6 @@ std::wstring_view Engine::QueryNameOfLocked(int32_t id) const {
     if (!shard) return NameOf(id);
     const Node& node = shard->mapped->nodes[static_cast<size_t>(id - shard->first)];
     return { shard->mapped->pool + node.off, node.len };
-}
-
-std::wstring Engine::BuildQueryPathLocked(int32_t id) const {
-    std::vector<std::wstring_view> parts;
-    ParentChainGuard guard(LiveCount());
-    for (int32_t current = id; current >= 0;) {
-        if (!guard.Visit(current)) return {};
-        parts.push_back(QueryNameOfLocked(current));
-        current = QueryNodeAtLocked(current).parent;
-    }
-    std::wstring path;
-    for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
-        if (!path.empty() && path.back() != L'\\') path += L'\\';
-        path.append(it->data(), it->size());
-        if (it == parts.rbegin() && it->size() == 2 && (*it)[1] == L':') path += L'\\';
-    }
-    return path;
 }
 
 bool Engine::MatchQueryNodeLocked(int32_t id, const CompiledQuery& query,
@@ -2201,19 +2263,31 @@ void Engine::ReplayDeltasLocked() {
         std::wstring name;
     };
     struct Log {
-        std::wstring volume_id;
+        VolState* volume;
         std::vector<Record> records;
         size_t next = 0;
     };
     std::vector<Log> logs;
+    size_t additions = 0, name_chars = 0;
     bool valid = true;
     auto read_log = [&](const std::wstring& path, const std::wstring& volume_id) {
-        logs.push_back({volume_id, {}, 0});
+        // Resolve each stable volume identity once, including alias spellings.
+        VolState* volume = nullptr;
+        const auto key = NormalizeVolumeId(volume_id);
+        for (auto& v : vols_) {
+            if (volume_id.empty() || NormalizeVolumeId(v.volume_id) == key) {
+                volume = &v;
+                break;
+            }
+        }
+        logs.push_back({volume, {}, 0});
         DWORD error = ERROR_SUCCESS;
         if (!DeltaLog::Replay(path, built_unix_,
             [&](DeltaOp op, int32_t idx, int32_t parent, uint8_t flags, uint8_t which,
                 uint32_t mtime, uint64_t size, std::wstring_view name, uint64_t frn,
                 uint64_t journal_id, int64_t next_usn) {
+                additions += op == DeltaOp::Add;
+                name_chars += name.size();
                 logs.back().records.push_back({op, idx, parent, flags, which, mtime,
                     size, frn, journal_id, next_usn, std::wstring(name)});
             }, &error)) {
@@ -2255,19 +2329,18 @@ void Engine::ReplayDeltasLocked() {
         indexed_.store(static_cast<size_t>(BaseCount()));
         InvalidateFilterLocked();
     };
-    if (!valid) { reject(); return; }
-    auto apply = [&](const std::wstring& vid, DeltaOp op, int32_t idx, int32_t parent,
+    if (!valid || additions + LiveCount() > kIndexCap + 64 ||
+        name_chars + live_.pool.size() > UINT32_MAX) {
+        reject();
+        return;
+    }
+    live_.nodes.reserve(live_.nodes.size() + additions);
+    live_.attrs.reserve(live_.attrs.size() + additions);
+    live_.pool.reserve(live_.pool.size() + name_chars);
+    auto apply = [&](VolState* vol, DeltaOp op, int32_t idx, int32_t parent,
                      uint8_t flags, uint8_t which, uint32_t mtime, uint64_t size,
                      std::wstring_view name, uint64_t frn, uint64_t journal_id,
                      int64_t next_usn) {
-        // Match by stable volume id: a letter reused across sessions must not
-        // pull another volume's records into this one.
-        VolState* vol = nullptr;
-        for (auto& v : vols_)
-            if (vid.empty() || NormalizeVolumeId(v.volume_id) == NormalizeVolumeId(vid)) {
-                vol = &v;
-                break;
-            }
         if (op == DeltaOp::UsnCkpt) {
             if (vol) {
                 vol->journal_id = journal_id;
@@ -2299,7 +2372,10 @@ void Engine::ReplayDeltasLocked() {
                 valid = false;
                 return;
             }
-            AddNodeLocked(live_, parent, name, flags, frn, size, UnixToFt(mtime), true, vol);
+            // Replay resolves by ID. Build the child lookup once after all
+            // renames and tombstones, using the final names and parents.
+            AddNodeLocked(live_, parent, name, flags, 0, size, UnixToFt(mtime), false);
+            if (frn && vol) MapFrnLocked(*vol, frn, idx);
             return;
         }
         if (op == DeltaOp::Patch) {
@@ -2320,7 +2396,7 @@ void Engine::ReplayDeltasLocked() {
         while (valid && log.next < log.records.size()) {
             const auto& r = log.records[log.next];
             if (r.op == DeltaOp::Add) { pending.emplace(r.idx, li); return; }
-            apply(log.volume_id, r.op, r.idx, r.parent, r.flags, r.which, r.mtime,
+            apply(log.volume, r.op, r.idx, r.parent, r.flags, r.which, r.mtime,
                 r.size, r.name, r.frn, r.journal_id, r.next_usn);
             ++log.next;
         }
@@ -2331,10 +2407,11 @@ void Engine::ReplayDeltasLocked() {
         pending.pop();
         auto& log = logs[li];
         const auto& r = log.records[log.next++];
-        apply(log.volume_id, r.op, r.idx, r.parent, r.flags, r.which, r.mtime,
+        apply(log.volume, r.op, r.idx, r.parent, r.flags, r.which, r.mtime,
             r.size, r.name, r.frn, r.journal_id, r.next_usn);
         advance(li);
     }
+    logs.clear();
     if (!valid || !ValidParentForest(LiveCount(), [&](int32_t id) { return NodeAt(id).parent; })) {
         reject();
         return;

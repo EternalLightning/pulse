@@ -18,6 +18,8 @@ inline std::wstring DetailsColumnLabel(model::DetailsColumnKind kind) {
     case K::Cloud: return l10n::Get(StringId::CloudStatusColumn);
     case K::Dimensions: return l10n::Get(StringId::PreviewPropertyDimensions);
     case K::Duration: return l10n::Get(StringId::PreviewPropertyDuration);
+    case K::Bitrate: return l10n::Get(StringId::PreviewPropertyBitrate);
+    case K::SampleRate: return l10n::Get(StringId::PreviewPropertySampleRate);
     case K::DateTaken: return l10n::Get(StringId::PreviewPropertyDateTaken);
     }
     return {};

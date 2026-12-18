@@ -29,6 +29,7 @@ struct NetworkIndexHooks {
     decltype(&FindNextFileW) find_next = nullptr;
     decltype(&FindClose) find_close = nullptr;
     DWORD (WINAPI* universal_name)(LPCWSTR, DWORD, LPVOID, LPDWORD) = nullptr;
+    decltype(&GetDriveTypeW) drive_type = nullptr;
     std::wstring shard_base;
     std::wstring config_path;
     void (*before_watch_wait)(const std::vector<HANDLE>& events) = nullptr;

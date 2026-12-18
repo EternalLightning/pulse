@@ -5,6 +5,7 @@
 
 // app_worker.cpp
 #include "app_worker.h"
+#include "image_folder.h"
 #include "device_registry.h"
 #include "app_model.h"
 #include "directory_projection.h"
@@ -568,6 +569,8 @@ void WorkerPool::Publish(const std::shared_ptr<State>& state, const WorkItem& it
     const std::wstring cache_path = res.path;
     const fs::SnapshotPtr cache_snapshot = res.snapshot;
     const bool final = res.final;
+    if (cache_snapshot && !item.flat && !fs::IsVirtualPath(cache_path))
+        res.image_folder = IsImageFolder(*cache_snapshot, [&] { return IsCancelled(state, item); });
     {
         std::lock_guard lock(state->callback_mutex);
         if (!IsCancelled(state, item) && state->callback) {

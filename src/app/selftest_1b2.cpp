@@ -3315,12 +3315,17 @@ void TestSnapshotStoreOversized() {
         auto& entry = large->front();
         size_t large_bytes = sizeof(std::vector<fs::DirEntry>) +
             large->capacity() * sizeof(fs::DirEntry);
-        for (auto field : {&fs::DirEntry::name, &fs::DirEntry::full_path, &fs::DirEntry::shell_id,
-                           &fs::DirEntry::recycle_path, &fs::DirEntry::change_type_text,
-                           &fs::DirEntry::change_old_path, &fs::DirEntry::link_target}) {
+        for (auto field : {&fs::DirEntry::name, &fs::DirEntry::full_path}) {
             auto& value = entry.*field;
             value.reserve(512);
             large_bytes += (value.capacity() + 1) * sizeof(wchar_t);
+        }
+        for (auto field : {&fs::DirEntry::shell_id, &fs::DirEntry::recycle_path,
+                           &fs::DirEntry::change_type_text, &fs::DirEntry::change_old_path,
+                           &fs::DirEntry::link_target}) {
+            auto& value = entry.*field;
+            value = std::wstring(512, L'x');
+            large_bytes += sizeof(std::wstring) + (value.Get().capacity() + 1) * sizeof(wchar_t);
         }
         measured.Put(small_path, large);
         Check(measured.ResidentBytes() == large_bytes,
@@ -5523,7 +5528,7 @@ void TestLinkResolve() {
     std::error_code link_error;
     // Shell may expand a short TEMP path; compare the referenced file identity.
     Check(ResolveLink(lnk_file, e1) &&
-          std::filesystem::equivalent(e1.link_target, target_file, link_error) &&
+          std::filesystem::equivalent(e1.link_target.Get(), target_file, link_error) &&
           !e1.link_target_is_dir && e1.link_target_size == sizeof(body) - 1,
           L"link: file target resolves with size");
     fs::DirEntry e2;

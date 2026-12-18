@@ -188,6 +188,9 @@ bool ActivateSettingsControl(AppState& state, const ui::HitTestResult& hit, bool
     } else if (hit.region == ui::HitTestResult::SettingsFolderSort) {
         s->settings.FolderSort(hit.index);
         InvalidateRect(hwnd, nullptr, FALSE);
+    } else if (hit.region == ui::HitTestResult::SettingsImageFolderView) {
+        s->settings.ImageFolderView(hit.index);
+        InvalidateRect(hwnd, nullptr, FALSE);
     } else if (hit.region == ui::HitTestResult::SettingsWallpaperLook) {
         std::wstring value = std::to_wstring(s->appPrefs.wallpaper_visibility);
         while (app::PromptSettingsValue(hwnd, l10n::Get(l10n::StringId::SettingsWallpaperLook),

@@ -163,6 +163,17 @@ enum MenuCmd : int {
     CmdCopyFileName,
     CmdCopyFileStem,
     CmdCopyFileExtension,
+    CmdNewWindow = 5830,
+    CmdNewTab,
+    CmdBack,
+    CmdRefreshAlternate,
+    CmdNewFolderAlternate,
+    CmdRenameNext,
+    CmdRenamePrevious,
+    CmdMiddleCloseTab,
+    CmdDoubleOpenWindow,
+    CmdDoubleProperties,
+    CmdDragHoverTab,
     // Explorer integration (优化.md §7): registry static verbs bound to the
     // current selection (+index into the StaticVerb list) and pulse_shell
     // IContextMenu session items (+host menu id, up to 0x7FFF).

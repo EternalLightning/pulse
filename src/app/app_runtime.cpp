@@ -1439,6 +1439,7 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     vm.settings_list_size_bar = s.appPrefs.list_size_bar;
     vm.settings_auto_folder_size = s.appPrefs.auto_folder_size;
     vm.settings_folder_sort = s.appPrefs.folder_sort_mode;
+    vm.settings_image_folder_view = s.appPrefs.image_folder_view;
     vm.sidebar_scroll = s.sidebarScroll;
     vm.staging_tray_enabled = s.appPrefs.staging_tray_enabled;
     s.stagingTrayAnimation.Tick(vm.staging_tray_enabled, fold_now,
@@ -1777,6 +1778,15 @@ std::wstring TooltipForHover(AppState& s) {
     using R = ui::HitTestResult;
     using I = l10n::StringId;
     auto text = [](I id) -> const std::wstring& { return l10n::Get(id); };
+    const auto with_keys = [&](I id, int command, int alternate = app::CmdNone) {
+        auto label = text(id);
+        for (const int binding : {command, alternate}) {
+            if (binding == app::CmdNone) continue;
+            const auto keys = app::CommandShortcutText(app::EffectiveCommandShortcut(binding));
+            if (!keys.empty()) label += L"  " + keys;
+        }
+        return label;
+    };
     switch (static_cast<R::Region>(s.hoverRegion)) {
     case R::AddressSearch: return text(I::Search);
     case R::AddressSearchScope: {
@@ -1792,7 +1802,7 @@ std::wstring TooltipForHover(AppState& s) {
     case R::SettingsContentIndex: return text(I::ContentIndexManage);
     case R::AddressSearchClear: return text(I::Clear);
     case R::AddressSearchClose: return text(I::Back);
-    case R::TabClose: return text(I::TooltipCloseTab);
+    case R::TabClose: return with_keys(I::TooltipCloseTab, app::CmdTabClose);
     case R::Tab: {
         if (!s.pane) return L"";
         int i = s.hoverControlIndex;
@@ -1808,7 +1818,7 @@ std::wstring TooltipForHover(AppState& s) {
             label += L" — " + pulse::path::StripExtendedPathPrefix(folder->current_path);
         return label;
     }
-    case R::TabNew: return text(I::TooltipNewTab);
+    case R::TabNew: return with_keys(I::TooltipNewTab, app::CmdNewTab);
     case R::ThemeToggle: return text(I::TooltipToggleTheme);
     case R::SettingsButton: return text(I::Settings);
     case R::HomeButton: return text(I::Home);
@@ -1849,6 +1859,7 @@ std::wstring TooltipForHover(AppState& s) {
             ? I::TooltipClearBackground : I::TooltipChooseBackground);
     case R::SettingsDensity: return text(I::SettingsRowHeight);
     case R::SettingsFolderSort: return text(I::SettingsFolderSort);
+    case R::SettingsImageFolderView: return text(I::ImageFolderView);
     case R::SettingsWallpaperLook: return text(I::SettingsWallpaperLook);
     case R::SettingsWallpaperBlur: return text(I::SettingsWallpaperBlur);
     case R::SettingsAccent:
@@ -1873,10 +1884,10 @@ std::wstring TooltipForHover(AppState& s) {
     case R::Minimize: return text(I::Minimize);
     case R::Maximize: return text(s.maximized ? I::Restore : I::Maximize);
     case R::Close: return text(I::Close);
-    case R::NavBack: return text(I::Back);
+    case R::NavBack: return with_keys(I::Back, app::CmdBack);
     case R::NavForward: return text(I::Forward);
     case R::NavUp: return text(I::Up);
-    case R::NavRefresh: return text(I::Refresh);
+    case R::NavRefresh: return with_keys(I::Refresh, app::CmdRefresh, app::CmdRefreshAlternate);
     case R::BreadcrumbSegment: return s.hoverLabel;
     case R::CustomToolbarCommand: {
         if (const auto* program = app::FindToolbarProgram(s.appPrefs.toolbar_programs, s.hoverControlIndex))

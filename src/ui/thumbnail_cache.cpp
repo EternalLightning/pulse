@@ -21,6 +21,7 @@ l10n::StringId PreviewPropertyId(std::wstring_view label) {
     static const auto known = [] {
         constexpr Id ids[]{Id::PreviewPropertyDimensions, Id::PreviewPropertyDateTaken, Id::PreviewPropertyCamera,
             Id::PreviewPropertyDuration, Id::PreviewPropertyResolution, Id::PreviewPropertyFrameRate,
+            Id::PreviewPropertyBitrate, Id::PreviewPropertySampleRate,
             Id::PreviewPropertyCodec, Id::PreviewPropertyArtist, Id::PreviewPropertyAlbum,
             Id::PreviewPropertyTitle, Id::PreviewPropertyAuthor, Id::PreviewPropertyPageCount};
         std::array<Labels, std::size(ids)> result;
@@ -64,6 +65,7 @@ void ThumbnailCache::BeginFrame(Consumer consumer) {
 void ThumbnailCache::EndFrame(Consumer consumer) {
     std::lock_guard lock(mutex_);
     auto& state = consumers_[static_cast<size_t>(consumer)];
+    if (state.visible_keys != state.frame_keys) ScheduleIdleTrim();
     state.visible_keys.swap(state.frame_keys);
     state.frame_keys.clear();
     state.painting = false;
@@ -121,6 +123,7 @@ void ThumbnailCache::Reset() {
     for (auto& host : hosts_) if (host.worker.joinable()) host.worker.join();
     for (size_t lane = 0; lane < lane_count_; ++lane) StopChild(lane);
     std::lock_guard lock(mutex_); queue_.clear(); pending_.clear(); items_.clear(); lru_.clear();
+    trim_due_ = 0;
     SetCacheBytes(0);
     for (auto& state : consumers_) {
         state.dc = nullptr; state.hwnd = nullptr;
@@ -160,6 +163,7 @@ void ThumbnailCache::Evict(Consumer consumer) {
     state.visible_keys.clear(); state.frame_keys.clear(); state.painting = false;
     CancelInterests(consumer, false);
     Trim();
+    ScheduleIdleTrim();
 }
 void ThumbnailCache::InvalidatePath(const std::wstring& path, bool descendants) {
     if (path.empty()) return;
@@ -549,7 +553,9 @@ bool ThumbnailCache::StoreResult(const Request& req, Item result) {
             }
         }
     }
+    result.grid_thumbnail = req.kind == ipc::PreviewRequestKind::Thumbnail && !result.failed;
     SetCacheBytes(cache_bytes_ + result.cost);
+    if (result.grid_thumbnail) ScheduleIdleTrim();
     lru_.push_back(req.key);
     result.lru_position = std::prev(lru_.end());
     items_.emplace(req.key, std::move(result));
@@ -572,22 +578,29 @@ bool ThumbnailCache::StoreResult(const Request& req, Item result) {
             InvalidateRect(consumers_[index].hwnd, nullptr, FALSE);
     return true;
 }
-void ThumbnailCache::Trim() {
-    // Reclaim this window's idle payloads under process-wide pressure; other
-    // windows keep their visible sets without taking cross-cache locks.
-    while (!lru_.empty() && (lru_.size() > 128 || cache_bytes_ > kCacheBudget || ThumbnailImageBudget().OverBudget())) {
-        const auto victim = std::find_if(lru_.begin(), lru_.end(), [&](const std::wstring& key) {
-            return std::none_of(consumers_.begin(), consumers_.end(), [&](const ConsumerState& state) {
-                return state.visible_keys.contains(key) || state.frame_keys.contains(key);
-            });
-        });
-        // The visible working set may exceed the idle budget. Evicting it
-        // would alternate every redraw between covers and Shell icons.
-        if (victim == lru_.end()) break;
-        auto oldest = items_.find(*victim);
-        SetCacheBytes(cache_bytes_ - oldest->second.cost);
-        items_.erase(oldest);
-        lru_.erase(victim);
+void ThumbnailCache::ScheduleIdleTrim() {
+    if (!cache_bytes_) return;
+    const bool wake = !trim_due_;
+    trim_due_ = (worker_clock_ ? worker_clock_() : GetTickCount64()) + 30000;
+    // Any lane can reclaim. Extending an existing deadline needs no wakeup.
+    if (wake) cv_.notify_one();
+}
+
+void ThumbnailCache::Trim(bool idle) {
+    for (auto it = lru_.begin(); it != lru_.end();) {
+        if (!idle && lru_.size() <= 128 && cache_bytes_ <= kCacheBudget &&
+            !ThumbnailImageBudget().OverBudget()) break;
+        const auto item = items_.find(*it);
+        if ((idle && !item->second.grid_thumbnail) ||
+            std::any_of(consumers_.begin(), consumers_.end(), [&](const ConsumerState& state) {
+                return state.visible_keys.contains(*it) || state.frame_keys.contains(*it);
+            })) {
+            ++it;
+            continue;
+        }
+        SetCacheBytes(cache_bytes_ - item->second.cost);
+        items_.erase(item);
+        it = lru_.erase(it);
     }
 }
 
@@ -709,6 +722,11 @@ void ThumbnailCache::Worker(size_t lane) {
                     continue;
                 }
                 ULONGLONG next_due = lane_pipe != INVALID_HANDLE_VALUE ? idle_deadline : MAXULONGLONG;
+                if (trim_due_ && now >= trim_due_) {
+                    trim_due_ = 0;
+                    Trim(true);
+                }
+                if (trim_due_) next_due = std::min(next_due, trim_due_);
                 for (const auto& queued : queue_)
                     if (lane != 0 || !queued.prefetch) next_due = std::min(next_due, queued.retry_due);
                 if (next_due == MAXULONGLONG) cv_.wait(lock);

@@ -41,7 +41,7 @@ void ProbePinnedNetworks(AppState& s);
 void WarmupUnc(AppState& s, const std::wstring& path);
 std::wstring PinCandidate(AppState& s);
 std::wstring ProjectSearchRoot(AppState& s);
-void OpenWorkspace(AppState& s, int index);
+void OpenWorkspace(AppState& s, int index, bool force_new_tab = false);
 index::Query MakeSearchPageQuery(const app::Tab& tab, const std::wstring& rest,
                                         size_t offset);
 void DispatchIndexSearch(AppState& s, const index::Query& query, uint32_t id);
