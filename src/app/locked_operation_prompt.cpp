@@ -11,7 +11,7 @@
 namespace pulse {
 void PumpLockedOperationPrompt(AppState& state) {
     if (state.exit_requested || state.lockedOperationPromptActive || !IsWindow(state.hwnd)) return;
-    const auto status = state.ops.Status();
+    const auto status = state.ops.PendingRetry();
     const bool rename = status.type == ops::OpType::Rename && status.lock_retry_available;
     const bool plain_retry = status.lock_retry_available &&
         (status.type == ops::OpType::Copy || status.type == ops::OpType::Move || ops::IsDeleteOperation(status.type));
@@ -29,7 +29,8 @@ void PumpLockedOperationPrompt(AppState& state) {
                 return !state.exit_requested && IsWindow(state.hwnd) && state.ops.IsLockedFailureCurrent(id);
             });
         state.lockedOperationPromptActive = false;
-        if (retry) state.ops.RetryLockedOperation(status.task_id, false);
+        if (!retry || !state.ops.RetryLockedOperation(status.task_id, false))
+            state.ops.CancelLockedRetry(status.task_id);
         if (IsWindow(state.hwnd) && !state.exit_requested) PostMessageW(state.hwnd, WM_OPS_NOTIFY, 0, 0);
         return;
     }
@@ -50,8 +51,9 @@ void PumpLockedOperationPrompt(AppState& state) {
     state.lockedOperationPromptActive = false;
     // Cancel/Esc/close dismisses this failed attempt only. It never queues a
     // retry or ends a process; the original failure remains available in history.
-    if (choice != ui::LockedItemChoice::Cancel)
-        state.ops.RetryLockedOperation(status.task_id, choice == ui::LockedItemChoice::EndAndRetry);
+    if (choice == ui::LockedItemChoice::Cancel ||
+        !state.ops.RetryLockedOperation(status.task_id, choice == ui::LockedItemChoice::EndAndRetry))
+        state.ops.CancelLockedRetry(status.task_id);
     if (IsWindow(state.hwnd) && !state.exit_requested)
         PostMessageW(state.hwnd, WM_OPS_NOTIFY, 0, 0);
 }

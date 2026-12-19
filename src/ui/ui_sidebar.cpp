@@ -79,15 +79,22 @@ void DrawSidebarInsertionLine(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* brus
 
 } // namespace
 
+D2D1_RECT_F MainRenderer::SidebarHomeRect(float w) const {
+    auto home = HomeButtonRect(NavigationWidth(w), title_bar_height_ + margin_, scale_);
+    home.left += VerticalTabsWidth(w);
+    home.right += VerticalTabsWidth(w);
+    return home;
+}
+
 D2D1_RECT_F MainRenderer::SidebarRect(float w, float h) const {
-    float top = title_bar_height_ + margin_ + 48 * scale_;
-    float bottom = SidebarSettingsRect(w, h).top - 4.0f * scale_;
-    return D2D1::RectF(0.0f, top, EffectiveSidebarWidth(w), bottom);
+    const float top = SidebarHomeRect(w).bottom + 4.0f * scale_;
+    const float bottom = SidebarSettingsRect(w, h).top - 4.0f * scale_;
+    return D2D1::RectF(VerticalTabsWidth(w), top, EffectiveSidebarWidth(w), bottom);
 }
 
 D2D1_RECT_F MainRenderer::SidebarSettingsRect(float w, float h) const {
     const float bottom = h - status_height_ - margin_;
-    return D2D1::RectF(8.0f * scale_, bottom - 40.0f * scale_,
+    return D2D1::RectF(VerticalTabsWidth(w) + 8.0f * scale_, bottom - 40.0f * scale_,
         EffectiveSidebarWidth(w) - 8.0f * scale_, bottom);
 }
 
@@ -126,7 +133,12 @@ void MainRenderer::DrawSidebar(const WindowViewModel& vm, const D2D1_RECT_F& rec
     const float settings_hot = high_contrast ? (settings_hover ? 1.0f : 0.0f)
         : ControlHoverOpacity(settings, settings_hover);
     if (!vm.settings_open) settings_fill.a *= settings_hot;
-    const auto home = HomeButtonRect(EffectiveSidebarWidth(rect.right), title_bar_height_ + margin_, scale_);
+    if (VerticalTabs()) {
+        const float edge = VerticalTabsWidth(rect.right);
+        FillRect(dc, brStrokeDivider_.get(), edge - 1.0f, title_bar_height_,
+                 1.0f, rect.bottom - title_bar_height_ - status_height_);
+    }
+    const auto home = SidebarHomeRect(rect.right);
     const bool home_hover = vm.hover_region == HitTestResult::HomeButton;
     const bool home_selected = vm.pane.is_home;
     auto home_fill = home_selected ? theme.fill_selected : theme.fill_hover;
@@ -135,7 +147,7 @@ void MainRenderer::DrawSidebar(const WindowViewModel& vm, const D2D1_RECT_F& rec
     if (!home_selected) home_fill.a *= home_hot;
     if (home_fill.a > 0.0f)
         painter_.FillRoundedRect(home, theme.radius_control * scale_, home_fill);
-    const bool home_rail = SidebarRailLayout(EffectiveSidebarWidth(rect.right), scale_);
+    const bool home_rail = SidebarRailLayout(NavigationWidth(rect.right), scale_);
     const float home_icon_size = (home_rail ? 20 : 16) * scale_;
     const float home_icon_left = home_rail ? (home.left + home.right - home_icon_size) * 0.5f : home.left + 10 * scale_;
     const float home_icon_top = (home.top + home.bottom - home_icon_size) * 0.5f;
@@ -144,7 +156,7 @@ void MainRenderer::DrawSidebar(const WindowViewModel& vm, const D2D1_RECT_F& rec
     if (high_contrast || !DrawFluentSvg(IDR_FLUENT_HOME_SVG, home_icon, 1.0f, nullptr, true))
         DrawIconText(home_icon_left, home.top, home_icon_size, home.bottom - home.top,
             kIconHome, L"", home_highlighted ? theme.text_selected : home_selected ? theme.accent_ink : theme.text, 0.85f);
-    if (!SidebarRailLayout(EffectiveSidebarWidth(rect.right), scale_))
+    if (!SidebarRailLayout(NavigationWidth(rect.right), scale_))
         painter_.DrawText(l10n::Get(l10n::StringId::Home), D2D1::RectF(home.left + 40 * scale_, home.top, home.right - 8 * scale_, home.bottom), compositor_->TextFormat(), home_highlighted ? theme.text_selected : theme.text);
     D2D1_RECT_F sb = SidebarRect(rect.right, rect.bottom);
     const float w = sb.right - sb.left;

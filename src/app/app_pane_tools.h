@@ -14,6 +14,8 @@ void FillPaneToolsCommandContext(const AppState& s, app::CommandContext& context
 void SynchronizePaneNavigation(AppState& s, app::Tab& tab);
 void ResetInvalidPaneTools(AppState& s);
 void ToggleLinkedBrowsing(AppState& s);
+void RunPaneComparisonCommand(AppState& s, int command);
+void ValidatePaneComparison(AppState& s);
 void BeginDirectorySync(AppState& s, fs::DirectorySyncMode mode);
 void ApplyPaneToolsResults(AppState& s, WPARAM identity);
 void ClosePaneTools(AppState& s);

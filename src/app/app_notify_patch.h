@@ -23,6 +23,7 @@ struct NotifyPatchTarget {
     uint64_t applied_generation = 0;
     ui::SortColumn column = ui::SortColumn::Name;
     ui::SortDirection direction = ui::SortDirection::Asc;
+    model::SecondarySort secondary;
 };
 
 struct NotifyProjection {
@@ -30,6 +31,7 @@ struct NotifyProjection {
     ui::SortColumn column;
     ui::SortDirection direction;
     fs::SnapshotPtr snapshot;
+    model::SecondarySort secondary;
 };
 
 struct NotifyPatchRequest {

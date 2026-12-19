@@ -83,6 +83,8 @@ public:
                     Consumer consumer = Consumer::Main, bool details = true);
     bool CachedProperties(const std::wstring& path, uint64_t modified, uint64_t size,
                           std::vector<PreviewProperty>& properties);
+    float CachedThumbnailAspect(const std::wstring& path, DWORD attrs, uint32_t pixels,
+                                uint64_t modified, uint64_t size);
 private:
     friend struct ThumbnailCacheTestAccess;
     friend struct ThumbnailPipelineTestAccess;

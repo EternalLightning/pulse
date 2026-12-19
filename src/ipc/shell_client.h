@@ -58,6 +58,7 @@ public:
     };
 
     static ShellClient& Instance();
+    static ShellClient& TransferInstance();
 
     using Owner = std::shared_ptr<CallbackOwner>;
     Owner Acquire(Callbacks cb);
@@ -102,7 +103,8 @@ private:
                               bool recycle = false, HWND owner = nullptr,
                               const std::vector<FileIdentity>& expected_identities = {},
                               const Owner& callbacks = {}, bool elevation_authorized = false);
-    ShellClient() = default;
+    explicit ShellClient(bool transfer = false) : transfer_(transfer) {}
+    const bool transfer_;
     ~ShellClient();
 
     struct Pending {

@@ -880,7 +880,11 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                              + pulse::compat::SystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
             const bool left = screenPt.x >= wr.left && screenPt.x < wr.left + frameX;
             const bool right = screenPt.x < wr.right && screenPt.x >= wr.right - frameX;
-            const bool top = screenPt.y >= wr.top && screenPt.y < wr.top + frameY;
+            // The caption address field begins inside the usual resize border.
+            const int top_frame = s && s->renderer.VerticalTabs()
+                ? std::min(frameY, static_cast<int>(s->renderer.AddressBarRect(
+                    static_cast<float>(s->compositor.Width())).top)) : frameY;
+            const bool top = screenPt.y >= wr.top && screenPt.y < wr.top + top_frame;
             const bool bottom = screenPt.y < wr.bottom && screenPt.y >= wr.bottom - frameY;
             if (s && s->appPrefs.lock_window_size && (left || right || top || bottom)) return HTCLIENT;
             if (top && left) return HTTOPLEFT;

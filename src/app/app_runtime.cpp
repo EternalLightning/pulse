@@ -407,7 +407,32 @@ void RecordRecentOpen(AppState& s, const std::wstring& path,
                              app::PlaceItemKind kind) {
     s.places.RecordRecent(path, kind);
 }
-void FillPaneSlots(AppState& s, ui::WindowViewModel& vm) {
+// Keep the first visible row in place when late thumbnails change the
+// heights above it. A view at the bottom should follow its last row.
+static void PreparePhotoRows(AppState& s, ui::PaneViewModel& view, const D2D1_RECT_F& rect, bool focused) {
+    if (!view.EntryCount() || view.loading || view.projection_loading) return;
+    const auto rows = s.renderer.PaneListRect(view, rect);
+    const auto before = s.renderer.MakeFileLayout(view, rows, 0, view.scroll_y);
+    const float maximum = before.MaxScrollY();
+    const bool bottom = maximum > 0 && view.scroll_y >= maximum - 0.5f;
+    const auto range = before.VisibleRange();
+    int anchor = range.first;
+    while (anchor < range.second && before.ItemRect(anchor).bottom <= rows.top) ++anchor;
+    const float previous = before.ItemRect(anchor).top;
+    const auto after = s.renderer.MakeFileLayout(view, rows, 0, view.scroll_y, true);
+    if (s.scrollbarDragging || view.scroll_y <= 0 || anchor < 0) return;
+    const float shift = bottom ? after.MaxScrollY() - view.scroll_y :
+        after.ItemRect(anchor).top - previous +
+            std::min(view.scroll_y, after.MaxScrollY()) - std::min(view.scroll_y, maximum);
+    if (std::abs(shift) < 0.01f) return;
+    view.scroll_y += shift;
+    if (focused && s.scrollAnimating) {
+        s.scrollTargetY = std::max(0.0f, s.scrollTargetY + shift);
+        if (s.keyboardScroll) s.keyboardScrollFrom.y += shift;
+    }
+}
+
+static void FillPaneSlotsImpl(AppState& s, ui::WindowViewModel& vm, bool painting) {
     D2D1_RECT_F content = s.renderer.ContentRect(
         static_cast<float>(s.compositor.Width()), static_cast<float>(s.compositor.Height()));
     std::vector<std::pair<app::Pane*, D2D1_RECT_F>> laid;
@@ -460,16 +485,22 @@ void FillPaneSlots(AppState& s, ui::WindowViewModel& vm) {
             view.drop_target_index = s.dropRow;
             view.header_drop = s.dropHeader;
         }
-        if (view.is_home || view.file_group_positions) {
+        if (painting && IsPhotoView(view.view_mode)) PreparePhotoRows(s, view, rect, slot.focused);
+        if (view.is_home || view.file_group_positions || (IsPhotoView(view.view_mode) && !view.projection_loading)) {
             const float maximum = s.renderer.MaxScrollForPane(view, rect);
             tab.scroll_y = view.scroll_y = std::clamp(view.scroll_y, 0.0f, maximum);
             if (slot.focused) {
                 vm.pane.scroll_y = view.scroll_y;
-                if (view.file_group_positions) s.scrollTargetY = std::min(s.scrollTargetY, maximum);
+                if (view.file_group_positions || IsPhotoView(view.view_mode))
+                    s.scrollTargetY = std::min(s.scrollTargetY, maximum);
             }
         }
     }
 }
+void FillPaneSlots(AppState& s, ui::WindowViewModel& vm) {
+    FillPaneSlotsImpl(s, vm, false);
+}
+
 // ---------------------------------------------------------------------------
 // Staging tray card deck: display entries (newest batch first) + eased poses.
 // ---------------------------------------------------------------------------
@@ -1284,6 +1315,7 @@ static void PublishReadyPaneProjections(AppState& s) {
 
 void PrepareViewState(AppState& s) {
     s.hitTestVmValid = false;
+    ValidatePaneComparison(s);
     if (s.hwnd) {
         const auto* active = s.window_tabs.Active();
         auto title = active ? app::LayoutTabTitle(*active) : std::wstring{};
@@ -1386,7 +1418,7 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     constexpr int starred_id = static_cast<int>(app::SidebarSectionId::Starred);
     const bool starred_disclosure_visible = !(s.sidebarHiddenMask & (1u << starred_id)) &&
         !s.sidebar.starred.empty() && !ui::SidebarRailLayout(
-            s.renderer.EffectiveSidebarWidth(static_cast<float>(s.compositor.Width())), s.scale);
+            s.renderer.NavigationWidth(static_cast<float>(s.compositor.Width())), s.scale);
     s.sidebarStarredAnimation.Tick(s.starredExpanded, fold_now, animate_sidebar && starred_disclosure_visible,
                                    ui::BinaryTransition::kDisclosureMs);
     const float starred_progress = s.sidebarStarredAnimation.value;
@@ -1433,6 +1465,8 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     }
     vm_profile.Mark(profile::VmPhase::Sidebar);
     FillTabStripView(s, vm);
+    vm.vertical_tabs = s.appPrefs.vertical_tabs;
+    s.renderer.SetVerticalTabs(vm, static_cast<float>(s.compositor.Height()));
     vm_profile.Mark(profile::VmPhase::Tabs);
     vm.settings_list_smart_date = s.appPrefs.list_smart_date;
     vm.settings_list_zebra_rows = s.appPrefs.list_zebra_rows;
@@ -1723,7 +1757,7 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     vm_profile.Mark(profile::VmPhase::Other);
     const auto& current = *s.pane->ActiveTab();
     FillSettingsView(s, current, vm);
-    FillPaneSlots(s, vm);
+    FillPaneSlotsImpl(s, vm, include_status);
     if (vm.pane.is_home) {
         vm.status.status_text = l10n::Get(vm.pane.home_loading ? l10n::StringId::HomeLoading : l10n::StringId::Home);
         vm.status.selection_text.clear();
@@ -1757,11 +1791,11 @@ const ui::WindowViewModel& HitTestVm(AppState& s) {
 }
 
 // True while the sidebar is collapsed to its icon rail: rows carry no text, so
-// every hover needs a name hint. EffectiveSidebarWidth returns pixels (the
+// every hover needs a name hint. NavigationWidth returns pixels (the
 // upstream DIP-scaling fix), which is what the rail test expects.
 bool SidebarRailActive(const AppState& s) {
     return ui::SidebarRailLayout(
-        s.renderer.EffectiveSidebarWidth(static_cast<float>(s.compositor.Width())), s.scale);
+        s.renderer.NavigationWidth(static_cast<float>(s.compositor.Width())), s.scale);
 }
 
 void ApplyHoverTarget(AppState& s, const ui::HitTestResult& hit) {

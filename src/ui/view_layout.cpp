@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "view_layout.h"
+#include "photo_layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +17,9 @@ std::optional<ViewMode> ViewModeForWheel(ViewMode mode, int delta, int& remainde
     const int steps = accumulated / WHEEL_DELTA;
     remainder = accumulated % WHEEL_DELTA;
     if (!steps) return std::nullopt;
+    if (IsPhotoView(mode))
+        return ViewModeFromIndex(std::clamp(ViewModeIndex(mode) + steps,
+            ViewModeIndex(ViewMode::PhotosSmall), ViewModeIndex(ViewMode::PhotosExtraLarge)));
     return ViewModeFromIndex(std::clamp(ViewModeIndex(mode) - steps, 0, ViewModeIndex(ViewMode::Content)));
 }
 
@@ -30,7 +34,7 @@ bool ShowsFolderSize(ViewMode mode) noexcept {
 bool UsesThumbnails(ViewMode mode) noexcept {
     return mode == ViewMode::ExtraLargeIcons || mode == ViewMode::LargeIcons ||
            mode == ViewMode::MediumIcons || mode == ViewMode::Tiles ||
-           mode == ViewMode::Content;
+           mode == ViewMode::Content || IsPhotoView(mode);
 }
 
 D2D1_RECT_F DetailsContentRect(D2D1_RECT_F bounds, float scale) noexcept {
@@ -44,7 +48,8 @@ D2D1_RECT_F DetailsContentRect(D2D1_RECT_F bounds, float scale) noexcept {
 ViewLayout::ViewLayout(ViewMode mode, D2D1_RECT_F viewport, size_t item_count,
                        float scroll_x, float scroll_y, float scale,
                        float row_height_dip, const std::vector<DateGroup>* date_groups,
-                       const FileGroupPositions* positions, bool paint_groups)
+                       const FileGroupPositions* positions, bool paint_groups,
+                       std::shared_ptr<const PhotoLayout> photos)
     : mode_(mode), viewport_(viewport), count_(item_count),
       scroll_x_(std::max(0.0f, scroll_x)), scroll_y_(std::max(0.0f, scroll_y)),
       scale_(std::max(0.5f, scale)),
@@ -68,6 +73,20 @@ ViewLayout::ViewLayout(ViewMode mode, D2D1_RECT_F viewport, size_t item_count,
         content_height_ = static_cast<float>(rows) * metrics_.cell_height;
     };
     switch (mode_) {
+    case ViewMode::PhotosSmall:
+    case ViewMode::PhotosMedium:
+    case ViewMode::Photos:
+    case ViewMode::PhotosExtraLarge:
+        photos_ = photos ? std::move(photos) :
+            std::make_shared<PhotoLayout>(static_cast<int>(count_), width, scale_, mode_);
+        metrics_.icon_size = PhotoHeight(mode_) * scale_;
+        metrics_.cell_height = metrics_.icon_size + 34.0f * scale_;
+        metrics_.cell_width = std::min(width, metrics_.icon_size * 1.25f + 12.0f * scale_);
+        metrics_.columns = std::max(1, static_cast<int>(width / metrics_.cell_width));
+        content_width_ = width;
+        content_height_ = photos_->Height();
+        scroll_y_ = std::min(scroll_y_, MaxScrollY());
+        break;
     case ViewMode::ExtraLargeIcons: grid(280.0f, 240.0f + 64.0f * scale_, 240.0f, true); break;
     case ViewMode::LargeIcons: grid(116.0f, 160.0f, 96.0f); break;
     case ViewMode::MediumIcons: grid(112.0f, 112.0f, 48.0f); break;
@@ -139,6 +158,11 @@ size_t ViewLayout::GroupForRow(int grouped_row) const noexcept {
 
 D2D1_RECT_F ViewLayout::ItemRect(int index) const noexcept {
     if (index < 0 || static_cast<size_t>(index) >= count_) return {};
+    if (photos_) {
+        const auto cell = photos_->Cell(index);
+        const float top = viewport_.top - scroll_y_;
+        return {viewport_.left + cell.left, top + cell.top, viewport_.left + cell.right, top + cell.bottom};
+    }
     if (positions_) {
         const int grouped = paint_groups_ ? index : positions_->ToGroupedRow(*date_groups_, index);
         const size_t group = GroupForRow(grouped);
@@ -248,6 +272,10 @@ bool ViewLayout::IsStripedRow(int index) const noexcept {
 
 D2D1_RECT_F ViewLayout::IconRect(int index) const noexcept {
     const D2D1_RECT_F cell = ItemRect(index);
+    if (photos_) {
+        const float inset = std::min(6.0f * scale_, (cell.right - cell.left) * 0.1f);
+        return {cell.left + inset, cell.top + 4 * scale_, cell.right - inset, cell.bottom - 30 * scale_};
+    }
     const float icon = metrics_.icon_size;
     const float pad = (mode_ == ViewMode::Details ? 18.0f : 8.0f) * scale_;
     if (mode_ == ViewMode::ExtraLargeIcons || mode_ == ViewMode::LargeIcons ||
@@ -263,6 +291,10 @@ D2D1_RECT_F ViewLayout::IconRect(int index) const noexcept {
 
 D2D1_RECT_F ViewLayout::NameRect(int index) const noexcept {
     D2D1_RECT_F cell = ItemRect(index);
+    if (photos_) {
+        const auto icon = IconRect(index);
+        return {icon.left, icon.bottom + 2 * scale_, icon.right, cell.bottom - 4 * scale_};
+    }
     const float pad = (mode_ == ViewMode::Details ? 18.0f : 8.0f) * scale_;
     const float icon = metrics_.icon_size;
     if (mode_ == ViewMode::ExtraLargeIcons || mode_ == ViewMode::LargeIcons ||
@@ -295,6 +327,14 @@ int ViewLayout::HitTest(float x, float y) const noexcept {
         return -1;
     const float local_x = x - viewport_.left + scroll_x_;
     const float local_y = y - viewport_.top + scroll_y_;
+    if (photos_) {
+        const int i = photos_->At(local_x, local_y);
+        if (i < 0) return -1;
+        const auto cell = ItemRect(i);
+        const float gutter = std::min(3 * scale_, (cell.right - cell.left) * 0.15f);
+        return x >= cell.left + gutter && x < cell.right - gutter &&
+            y >= cell.top + scale_ && y < cell.bottom - scale_ ? i : -1;
+    }
     const int col = std::max(0, static_cast<int>(local_x / metrics_.cell_width));
     if (date_groups_) {
         int lo = 0, hi = static_cast<int>(count_);
@@ -329,6 +369,11 @@ int ViewLayout::HitTest(float x, float y) const noexcept {
 
 std::pair<int, int> ViewLayout::VisibleRange() const noexcept {
     if (count_ == 0) return {-1, -1};
+    if (photos_) {
+        const float pad = metrics_.cell_height;
+        return {photos_->First(scroll_y_ - pad),
+            photos_->End(scroll_y_ + viewport_.bottom - viewport_.top + pad) - 1};
+    }
     if (date_groups_) {
         auto first_at = [&](float y) {
             int lo = 0, hi = static_cast<int>(count_);
@@ -368,6 +413,16 @@ int ViewLayout::IndexForKey(int current, WPARAM key) const noexcept {
     const int horizontal = metrics_.column_major ? metrics_.rows_per_column : 1;
     const int vertical = metrics_.column_major ? 1 : metrics_.columns;
     const int row = std::clamp(current, 0, last);
+    if (photos_ && (key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT)) {
+        if (current < 0) return 0;
+        const auto rc = photos_->Cell(row);
+        const bool up = key == VK_UP || key == VK_PRIOR;
+        const float page = viewport_.bottom - viewport_.top;
+        const float step = key == VK_PRIOR || key == VK_NEXT ?
+            std::max(0.0f, page - (rc.bottom - rc.top)) : 0.0f;
+        const float y = up ? std::max(0.0f, std::nextafter(rc.top, -1.0f) - step) : rc.bottom + step;
+        return photos_->At((rc.left + rc.right) * 0.5f, y, true);
+    }
     switch (key) {
     case VK_LEFT:  return std::max(0, row - horizontal);
     case VK_RIGHT: return current < 0 ? 0 : std::min(last, row + horizontal);

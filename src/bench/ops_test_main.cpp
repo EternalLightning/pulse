@@ -37,6 +37,51 @@ using namespace pulse;
 
 namespace pulse::ops {
 struct TransferIntegrationProbe {
+    static bool ParallelPermissionFailures(bool peer_first) {
+        OpsManager manager, peer;
+        manager.running_ = peer.running_ = true;
+        manager.primary_copy_shared_ = true;
+        const auto prepare = [](OpsManager& worker, uint64_t id, const wchar_t* path) {
+            auto& item = worker.active_item_.emplace();
+            item.seq = id;
+            item.req.type = OpType::Copy;
+            item.req.sources = {path};
+            worker.status_.task_id = id;
+            worker.status_.type = OpType::Copy;
+            worker.status_.active = true;
+            worker.elevation_retry_ = item;
+            worker.elevation_retry_->retry_generation = worker.lock_retry_generation_.load();
+        };
+        prepare(manager, 11, L"first.bin");
+        prepare(peer, 12, L"peer.bin");
+        manager.parallel_item_ = peer.active_item_;
+        const auto fail = [](OpsManager& worker) {
+            worker.SetStatus([](OpStatus& status) {
+                status.active = false;
+                status.phase = OpPhase::Failed;
+                status.failure_hr = E_ACCESSDENIED;
+                ++status.completed_ops;
+            });
+        };
+        const auto finish_peer = [&] {
+            fail(peer);
+            manager.CompleteParallelCopy(peer);
+        };
+        if (peer_first) finish_peer();
+        fail(manager);
+        manager.active_item_.reset();
+        if (!peer_first) finish_peer();
+        const uint64_t first = peer_first ? 12 : 11, second = peer_first ? 11 : 12;
+        if (manager.PendingRetry().task_id != first || !manager.IsElevationFailureCurrent(first) ||
+            !manager.IsElevationFailureCurrent(second) || manager.RetryLockedOperation(first, false)) return false;
+        manager.CancelElevationRetry(first);
+        const auto next = manager.PendingRetry();
+        return next.task_id == second && next.elevation_source_path == (peer_first ? L"first.bin" : L"peer.bin") &&
+            !manager.RetryElevatedOperation(first) && manager.RetryElevatedOperation(second) &&
+            !manager.RetryElevatedOperation(second) && manager.queue_.size() == 1 &&
+            manager.queue_.front().seq == second && manager.queue_.front().elevated_retry &&
+            manager.queue_.front().req.sources.front() == next.elevation_source_path;
+    }
     static void ExecuteDriveRequest(OpsManager& manager, OpRequest request) {
         OpsManager::QueueItem item;
         item.req = std::move(request); item.seq = 1;
@@ -1088,6 +1133,172 @@ int RunNetworkIdentityRegressions() {
     return g_fail ? 1 : 0;
 }
 
+int RunSchedulerFixture(bool fail_cleanup) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    const auto suffix = L"pulse-schedule-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(GetTickCount64());
+    const auto root = SandboxRoot() + L"-" + suffix;
+    const auto dest = root + L"\\dst";
+    const auto first = root + L"\\first.bin", bulk = root + L"\\bulk.bin", tiny = root + L"\\tiny.bin";
+    const auto created = dest + L"\\new.txt", overlapping = dest + L"\\FIRST.bin";
+    std::error_code error;
+    struct Cleanup {
+        std::wstring path;
+        ~Cleanup() {
+            if (path.empty()) return;
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+            Check(!ec, L"scheduler fixture removed");
+        }
+    };
+    if (fail_cleanup) {
+        std::filesystem::create_directories(std::filesystem::path(root).parent_path(), error);
+        const auto held = CreateFileW(root.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (held == INVALID_HANDLE_VALUE) return 2;
+        { Cleanup locked{root}; }
+        CloseHandle(held);
+        return 0;
+    }
+    if (!std::filesystem::create_directories(root, error)) return 2;
+    Cleanup primary{root}, peer{};
+    Check(ops::TransferIntegrationProbe::ParallelPermissionFailures(false),
+        L"primary permission decline preserves exact secondary consent and retires it once");
+    Check(ops::TransferIntegrationProbe::ParallelPermissionFailures(true),
+        L"secondary permission decline preserves exact primary consent and retires it once");
+    if (!std::filesystem::create_directory(dest, error) || !MakePatternFile(first, 2097152) ||
+        !MakePatternFile(bulk, 2097152) || !MakePatternFile(tiny, 1024)) return 2;
+    const auto wait = [](auto ready) {
+        const auto deadline = GetTickCount64() + 10000;
+        do {
+            if (ready()) return true;
+            Sleep(5);
+        } while (GetTickCount64() < deadline);
+        return false;
+    };
+    std::atomic<bool> pause_next{true};
+    g_ops.Start([&] {
+        if (!pause_next.load()) return;
+        for (const auto& task : g_ops.TaskStatuses()) {
+            if (task.active && task.phase == ops::OpPhase::Scanning && pause_next.exchange(false))
+                g_ops.PauseTask(task.task_id);
+        }
+    });
+    const auto copy = [](const std::wstring& source, const std::wstring& target) {
+        return g_ops.Submit(SimpleOp(ops::OpType::Copy, {source.c_str()}, target.c_str()));
+    };
+    const auto first_id = copy(first, dest);
+    Check(wait([] { return g_ops.Status().phase == ops::OpPhase::Paused; }), L"first copy paused");
+    const auto bulk_id = copy(bulk, dest);
+    const auto tiny_id = copy(tiny, dest);
+    const auto create_id = g_ops.Submit(SimpleOp(ops::OpType::CreateTextFile, {created.c_str()}));
+    Check(wait([&] { return FinishedTask(create_id).has_value(); }) && FileSize(created) == 0 &&
+        g_ops.CanUndo(), L"independent create bypasses queued bulk transfers with undo identity");
+    wchar_t other[32768]{};
+    const auto length = GetEnvironmentVariableW(L"PULSE_TEST_SCHEDULER_PEER", other, ARRAYSIZE(other));
+    if (length && length < ARRAYSIZE(other)) {
+        const auto parent = std::filesystem::path(other) / suffix;
+        if (std::filesystem::create_directory(parent, error)) {
+            peer.path = parent.wstring();
+            const auto source = peer.path + L"\\peer.bin", target = peer.path + L"\\dst";
+            MakeDir(target);
+            Check(MakePatternFile(source, 2097152), L"create independent volume fixture");
+            pause_next.store(true);
+            const auto id = copy(source, target);
+            Check(wait([&] {
+                for (const auto& task : g_ops.TaskStatuses())
+                    if (task.task_id == id && task.phase == ops::OpPhase::Paused) return true;
+                return false;
+            }), L"second volume copy can pause while primary remains paused");
+            Check(g_ops.Status(id).task_id == id && g_ops.Status(first_id).task_id == first_id &&
+                g_ops.Status().task_id == first_id, L"detail status selects either active task by ID");
+            pause_next.store(false);
+            Check(g_ops.ResumeTask(id) && wait([&] { return FinishedTask(id).has_value(); }) &&
+                FileHash(source) == FileHash(target + L"\\peer.bin") &&
+                g_ops.Status().phase == ops::OpPhase::Paused && g_ops.Status().task_id == first_id,
+                L"second volume copy completes through independent Shell session");
+        } else Check(false, L"create isolated peer directory on second volume");
+    } else wprintf(L"[LIMIT] set PULSE_TEST_SCHEDULER_PEER to an existing folder on another fixed volume\n");
+    const auto blocked = g_ops.Submit(SimpleOp(ops::OpType::CreateTextFile, {overlapping.c_str()}));
+    Sleep(100);
+    Check(!Exists(overlapping) && !FinishedTask(blocked) && !Exists(dest + L"\\bulk.bin") &&
+        !Exists(dest + L"\\tiny.bin"), L"same volume copies and overlapping create stay queued");
+    Check(g_ops.CancelTask(first_id) && wait([] { return !g_ops.HasPendingFileOperations(); }),
+        L"cancelling primary releases queued operations");
+    const auto completed = g_ops.DrainCompletions();
+    const auto position = [&](uint64_t id) {
+        return std::find_if(completed.begin(), completed.end(), [&](const auto& op) { return op.task_id == id; });
+    };
+    Check(position(tiny_id) < position(bulk_id) && position(bulk_id) != completed.end() &&
+        FileHash(tiny) == FileHash(dest + L"\\tiny.bin") && FileHash(bulk) == FileHash(dest + L"\\bulk.bin"),
+        L"small independent copy runs before queued large copy and both finish intact");
+    Check(position(blocked) != completed.end() && FileSize(overlapping) == 0,
+        L"overlapping create runs after cancelled copy");
+    if (!peer.path.empty() && !g_fail) {
+        const auto source = peer.path + L"\\peer.bin";
+        for (bool peer_first : {false, true}) {
+            const auto name = peer_first ? L"\\peer-first" : L"\\primary-first";
+            const auto local = root + name, remote = peer.path + name;
+            MakeDir(local);
+            MakeDir(remote);
+            const auto pause_copy = [&](const auto& path, const auto& output) {
+                pause_next.store(true);
+                const auto id = copy(path, output);
+                Check(wait([&] {
+                    const auto task = g_ops.Status(id);
+                    return task.task_id == id && task.phase == ops::OpPhase::Paused;
+                }), L"copy paused before locked transfer");
+                pause_next.store(false);
+                return id;
+            };
+            const auto a = pause_copy(first, local);
+            const auto b = pause_copy(source, remote);
+            const auto hold = [](const std::wstring& path) {
+                return CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_WRITE, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            };
+            const auto held_a = hold(first), held_b = hold(source);
+            Check(held_a != INVALID_HANDLE_VALUE && held_b != INVALID_HANDLE_VALUE,
+                L"both sources deny read sharing");
+            const auto fail_copy = [&](uint64_t id) {
+                Check(g_ops.ResumeTask(id) && wait([&] { return g_ops.IsLockedFailureCurrent(id); }),
+                    L"locked copy retains its own retry");
+            };
+            const auto early = peer_first ? b : a, late = peer_first ? a : b;
+            fail_copy(early);
+            if (!peer_first) {
+                const auto extra = dest + L"\\while-paused.txt";
+                const auto id = g_ops.Submit(SimpleOp(ops::OpType::CreateTextFile, {extra.c_str()}));
+                const auto another = dest + L"\\also-while-paused.txt";
+                const auto next = g_ops.Submit(SimpleOp(ops::OpType::CreateTextFile, {another.c_str()}));
+                Check(wait([&] { return FinishedTask(id) && FinishedTask(next); }) &&
+                    FileSize(extra) == 0 && FileSize(another) == 0 &&
+                    g_ops.Status(b).task_id == b && g_ops.Status(b).phase == ops::OpPhase::Paused,
+                    L"free primary processes independent creates while secondary remains paused");
+            }
+            fail_copy(late);
+            if (held_a != INVALID_HANDLE_VALUE) CloseHandle(held_a);
+            if (held_b != INVALID_HANDLE_VALUE) CloseHandle(held_b);
+            if (g_fail) break;
+            for (const auto id : {early, late}) {
+                Check(wait([&] { return g_ops.PendingRetry().task_id == id; }) &&
+                    g_ops.RetryLockedOperation(id, false) && !g_ops.RetryLockedOperation(id, false) &&
+                    wait([] { return !g_ops.HasPendingFileOperations(); }), L"retry consumes only its own failure once");
+            }
+            Check(FileHash(first) == FileHash(local + L"\\first.bin") &&
+                FileHash(source) == FileHash(remote + L"\\peer.bin"), L"both retries preserve source contents");
+        }
+    }
+    g_ops.Stop();
+    return 0;
+}
+
+int TestOperationScheduler(bool fail_cleanup) {
+    const int result = RunSchedulerFixture(fail_cleanup);
+    if (result) return result;
+    return g_fail ? 1 : 0;
+}
+
 void TestTransferControl(const std::wstring& srcDir, const std::wstring& dstDir) {
     // --- Shell pause, resume, cancellation and replacement ----
     {
@@ -1585,6 +1796,8 @@ int RunOpsTests(int argc, wchar_t** argv) {
     }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--filter") {
         const std::wstring filter = argv[2];
+        if (filter == L"scheduler" || filter == L"scheduler-cleanup-failure")
+            return TestOperationScheduler(filter == L"scheduler-cleanup-failure");
         if (filter == L"terminal-arguments") return RunTerminalArgumentTests();
         if (filter == L"case-sensitive-transfer") return RunCaseSensitiveTransferRegressions();
         if (filter == L"batch-replacement") return RunBatchReplacementRegressions();

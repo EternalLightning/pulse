@@ -973,6 +973,7 @@ float MainRenderer::SettingsDestinationOffset(const WindowViewModel& vm, int set
     case I::SettingsShowHidden: target=l.hidden_files_row;break;
     case I::SettingsShowProtected: target=l.protected_files_row;break;
     case I::PinnedNames: target=l.pinned_names_row;break;
+    case I::VerticalTabs: target=l.vertical_tabs_row;break;
     case I::SettingsBlankClickBack: target=l.blank_click_row;break;
     case I::SettingsNewTabHome: target=l.new_tab_row;break;
     case I::SettingsExternalOpen: target=l.external_open_card;break;

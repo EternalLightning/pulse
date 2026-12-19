@@ -428,7 +428,7 @@ void ClearTextWidthCache() {
                     if (y + rowH > sb.bottom - trayH) break;
                     SidebarSlot slot;
                     slot.kind = SidebarSlot::Rail;
-                    slot.rc = D2D1::RectF(4.0f * scale, y, width - 4.0f * scale, y + rowH);
+                    slot.rc = D2D1::RectF(sb.left + 4.0f * scale, y, sb.right - 4.0f * scale, y + rowH);
                     slot.group = g;
                     slot.item = -1;
                     slot.run = run++;
@@ -448,7 +448,7 @@ void ClearTextWidthCache() {
                     SidebarSlot slot;
                     slot.kind = group.items[i].is_drive ? SidebarSlot::Drive
                               : group.items[i].is_tag ? SidebarSlot::Tag : SidebarSlot::Item;
-                    slot.rc = D2D1::RectF(4.0f * scale, y, width - 4.0f * scale, y + rowH);
+                    slot.rc = D2D1::RectF(sb.left + 4.0f * scale, y, sb.right - 4.0f * scale, y + rowH);
                     slot.group = g;
                     slot.item = i;
                     slot.run = run++;
@@ -460,8 +460,8 @@ void ClearTextWidthCache() {
             if (tray_presence <= 0.0f) return;
             SidebarSlot tray;
             tray.kind = SidebarSlot::TrayPanel;
-            tray.rc = D2D1::RectF(4.0f * scale, sb.bottom - trayH,
-                                  width - 4.0f * scale, sb.bottom - trayH + 40.0f * scale);
+            tray.rc = D2D1::RectF(sb.left + 4.0f * scale, sb.bottom - trayH,
+                                  sb.right - 4.0f * scale, sb.bottom - trayH + 40.0f * scale);
             out.push_back(tray);
             return;
         }
@@ -1633,7 +1633,7 @@ struct SettingsLayout {
     D2D1_RECT_F folder_sort_card{};
     D2D1_RECT_F folder_sort_row[3]{};
     D2D1_RECT_F image_view_card{};
-    D2D1_RECT_F image_view_row[3]{};
+    D2D1_RECT_F image_view_row[4]{};
     D2D1_RECT_F staging_tray_row{};
     D2D1_RECT_F language_card{};
     D2D1_RECT_F language_segment[3]{};
@@ -1659,6 +1659,7 @@ struct SettingsLayout {
     D2D1_RECT_F hidden_files_row{};
     D2D1_RECT_F protected_files_row{};
     D2D1_RECT_F pinned_names_row{};
+    D2D1_RECT_F vertical_tabs_row{};
     D2D1_RECT_F blank_click_row{};
     D2D1_RECT_F change_tracking_row{}, change_days_row{}, change_days[3]{};
     D2D1_RECT_F search_pinyin_row{};
@@ -1746,7 +1747,7 @@ SettingsLayout MakeSettingsLayout(const WindowViewModel& vm, const D2D1_RECT_F& 
     SettingsLayout l;
     if (sidebar_width < 0) sidebar_width = (rect.right / scale < kSidebarRailWindowDip
         ? kSidebarRailWidthDip : 224.0f) * scale;
-    l.body = D2D1::RectF(rect.left + sidebar_width + 4*scale, title_h + 48*scale,
+    l.body = D2D1::RectF(rect.left + sidebar_width + 4*scale, title_h + (vm.vertical_tabs ? 4 : 48)*scale,
         rect.right - 4*scale, rect.bottom - status_h - 4*scale);
     const float nav_width = (l.body.right - l.body.left < 760 * scale ? 64.0f : 220.0f) * scale;
     l.nav = D2D1::RectF(l.body.left, l.body.top, l.body.left + nav_width, l.body.bottom);

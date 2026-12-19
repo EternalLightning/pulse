@@ -74,47 +74,51 @@ bool EntryLess(const fs::DirEntry& a, const fs::DirEntry& b,
 
 bool EntryLess(const fs::DirEntry& a, const fs::DirEntry& b,
                SortColumn col, SortDirection dir, FolderSortMode folders,
-               std::wstring_view parent, bool flat) {
+               std::wstring_view parent, bool flat, const SecondarySort& secondary,
+               const EntrySortSize* left_size, const EntrySortSize* right_size) {
     const bool a_folder = a.is_dir || (!a.link_target.empty() && a.link_target_is_dir);
     const bool b_folder = b.is_dir || (!b.link_target.empty() && b.link_target_is_dir);
     // FoldersFirst pins folders above the direction flip below; FollowDirection
     // feeds the group through it so descending order sends folders down.
-    if (!flat && col != SortColumn::Mtime && a_folder != b_folder) {
+    if (!flat && (col != SortColumn::Mtime || !secondary.Levels().empty()) && a_folder != b_folder) {
         if (folders == FolderSortMode::FoldersFirst) return a_folder;
         if (folders == FolderSortMode::FollowDirection)
             return (dir == SortDirection::Desc) ? !a_folder : a_folder;
     }
-    int cmp = 0;
-    switch (col) {
-    case SortColumn::Name:
-        cmp = EntryNameCompare(a, b, parent);
-        break;
-    case SortColumn::Size:
-        if (a.size < b.size) cmp = -1;
-        else if (a.size > b.size) cmp = 1;
-        else cmp = EntryNameCompare(a, b, parent);
-        break;
-    case SortColumn::Mtime:
-        cmp = CompareFileTime(&a.mtime, &b.mtime);
-        if (cmp == 0) cmp = EntryNameCompare(a, b, parent);
-        break;
-    case SortColumn::Type: {
-        cmp = ExtensionCompare(a.name, b.name);
-        if (cmp == 0) cmp = EntryNameCompare(a, b, parent);
-        break;
-    }
-    case SortColumn::Path:
-        if (flat) {
+    const auto compare = [&](SortColumn column, SortDirection direction) -> int {
+        switch (column) {
+        case SortColumn::Name:
+            return EntryNameCompare(a, b, parent);
+        case SortColumn::Size: {
+            // Unknown totals stay last within their group in either direction.
+            if (left_size && right_size && left_size->known != right_size->known)
+                return (left_size->known == (direction == SortDirection::Asc)) ? -1 : 1;
+            const auto left = left_size ? left_size->bytes : a.size;
+            const auto right = right_size ? right_size->bytes : b.size;
+            return (left > right) - (left < right);
+        }
+        case SortColumn::Mtime:
+            return CompareFileTime(&a.mtime, &b.mtime);
+        case SortColumn::Type:
+            return ExtensionCompare(a.name, b.name);
+        case SortColumn::Path: {
+            if (!flat) return _wcsicmp(a.full_path.c_str(), b.full_path.c_str());
             const auto left = path::RelativeParentPath(parent, a.full_path);
             const auto right = path::RelativeParentPath(parent, b.full_path);
-            if (left.empty() || right.empty()) cmp = static_cast<int>(right.empty()) - static_cast<int>(left.empty());
-            else cmp = CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+            if (left.empty() || right.empty()) return static_cast<int>(right.empty()) - static_cast<int>(left.empty());
+            return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
                 right.data(), static_cast<int>(right.size()), TRUE) - CSTR_EQUAL;
-        } else {
-            cmp = _wcsicmp(a.full_path.c_str(), b.full_path.c_str());
         }
-        if (cmp == 0) cmp = EntryNameCompare(a, b, parent);
-        break;
+        }
+        return 0;
+    };
+    int cmp = compare(col, dir);
+    if (cmp == 0) {
+        for (const auto& level : secondary.Levels()) {
+            cmp = compare(level.column, level.direction);
+            if (cmp) return level.direction == SortDirection::Desc ? cmp > 0 : cmp < 0;
+        }
+        if (col != SortColumn::Name) cmp = EntryNameCompare(a, b, parent);
     }
     if (flat && cmp == 0) cmp = wcscmp(a.full_path.c_str(), b.full_path.c_str());
     if (dir == SortDirection::Desc) cmp = -cmp;

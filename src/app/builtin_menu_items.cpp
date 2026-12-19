@@ -14,6 +14,7 @@ namespace {
 std::optional<BuiltinMenuItem> ItemForCommand(int command) {
     if (command >= CmdTagBase && command < CmdTagBase + 7) return BuiltinMenuItem::Tags;
     if (command >= CmdViewBase && command < CmdViewBase + 8) return BuiltinMenuItem::View;
+    if (command >= CmdPhotoViewBase && command < CmdPhotoViewBase + 4) return BuiltinMenuItem::View;
     if ((command >= CmdGroupAuto && command <= CmdGroupSize) ||
         command == CmdGroupAscending || command == CmdGroupDescending ||
         command == CmdExpandFileGroups || command == CmdCollapseFileGroups) return BuiltinMenuItem::Group;

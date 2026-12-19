@@ -109,53 +109,6 @@ std::wstring JoinPath(const std::wstring& dir, const std::wstring& name) {
     return dir + L"\\" + name;
 }
 
-std::wstring FixedPath(std::wstring_view path) {
-    auto plain = pulse::path::StripExtendedPathPrefix(path);
-    if (plain.size() < 3 || plain[1] != L':' || plain[2] != L'\\') return {};
-    const wchar_t root[]{plain[0], L':', L'\\', L'\0'};
-    return GetDriveTypeW(root) == DRIVE_FIXED ? plain : std::wstring{};
-}
-
-std::wstring ExistingFixedPath(const std::wstring& path) {
-    if (FixedPath(path).empty()) return {};
-    const auto handle = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return {};
-    std::wstring canonical(32768, L'\0');
-    const auto n = GetFinalPathNameByHandleW(handle, canonical.data(), static_cast<DWORD>(canonical.size()),
-        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    CloseHandle(handle);
-    if (!n || n >= canonical.size()) return {};
-    canonical.resize(n);
-    return FixedPath(canonical);
-}
-
-bool SameOrChild(std::wstring_view path, std::wstring_view parent) {
-    if (path.size() < parent.size()) return false;
-    if (path.size() != parent.size() && !parent.ends_with(L'\\') && path[parent.size()] != L'\\') return false;
-    const auto length = static_cast<int>(parent.size());
-    return CompareStringOrdinal(path.data(), length, parent.data(), length, TRUE) == CSTR_EQUAL;
-}
-
-std::wstring IndependentFolderPath(const std::wstring& folder, const OpRequest& copy) {
-    const auto name = FileName(folder);
-    if (!pulse::path::IsValidFileName(name)) return {};
-    const auto parent = ExistingFixedPath(ParentOf(folder));
-    const auto destination = ExistingFixedPath(copy.dest_dir);
-    if (parent.empty() || destination.empty()) return {};
-    const auto path = JoinPath(parent, name);
-    const auto overlaps = [&](const auto& other) { return SameOrChild(path, other) || SameOrChild(other, path); };
-    for (const auto& source : copy.sources) {
-        const auto input = ExistingFixedPath(source);
-        if (input.empty() || overlaps(input)) return {};
-        const auto output = JoinPath(destination, FileName(source));
-        if (overlaps(output)) return {};
-        const auto existing = ExistingFixedPath(output);
-        if (!existing.empty() && overlaps(existing)) return {};
-    }
-    return L"\\\\?\\" + path;
-}
-
 std::wstring DisplayPath(const std::wstring& path) {
     return pulse::path::StripExtendedPathPrefix(path);
 }
@@ -321,7 +274,7 @@ void OpsManager::Start(std::function<void()> notify) {
 
 bool OpsManager::HasPendingFileOperations() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return file_operation_in_flight_ || concurrent_folder_status_ || std::any_of(queue_.begin(), queue_.end(),
+    return file_operation_in_flight_ || parallel_item_ || std::any_of(queue_.begin(), queue_.end(),
         [](const QueueItem& item) { return item.open_path.empty(); });
 }
 
@@ -354,6 +307,8 @@ void OpsManager::BeginShutdown() {
         }
     }
     ui_hwnd_.store(nullptr);
+    scheduler_cv_.notify_all();
+    if (auto copy = ParallelCopy()) copy->BeginShutdown();
     CancelCurrent();
     WakeTransferWaiter(transfer_control_mutex_, transfer_control_cv_);
     delete_wait_cv_.notify_all();
@@ -370,6 +325,7 @@ void OpsManager::Stop() {
         std::lock_guard<std::mutex> lock(delete_wait_mutex_);
         stopping_ = true;
     }
+    if (auto copy = ParallelCopy()) copy->BeginShutdown();
     CancelCurrent(); // Release a deletion presenter before waiting on other threads.
     delete_wait_cv_.notify_all();
     {
@@ -400,12 +356,19 @@ void OpsManager::Stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
-        concurrent_folder_status_.reset();
     }
     CancelCurrent(); // unblock an in-flight RunShellOp via DONE(cancelled)
     cv_.notify_all();
     done_cv_.notify_all();
+    scheduler_cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    if (scheduler_thread_.joinable()) scheduler_thread_.join();
+    std::shared_ptr<OpsManager> copy;
+    {
+        std::lock_guard lock(mutex_);
+        copy = std::move(parallel_copy_);
+    }
+    if (copy) copy->ReleaseShellClients({});
     ReleaseShellClients(mailbox);
     {
         std::lock_guard lock(done_mutex_);
@@ -420,43 +383,31 @@ uint64_t OpsManager::Submit(OpRequest req) {
     item.req = std::move(req);
     uint64_t seq = 0;
     {
-        std::scoped_lock lock(mutex_, menu_mutex_);
+        std::lock_guard lock(mutex_);
         if (!accepting_) return 0;
         seq = next_seq_++;
         item.seq = seq;
-        if (item.req.type == OpType::CreateFolder && item.req.sources.size() == 1 &&
-            !(item.req.name_input && item.req.name_input->retry_anchor.Valid()) &&
-            item.req.folder_action == FolderAction::None && !item.req.is_undo && !item.req.undo_group &&
-            !item.req.folder_metadata && menu_running_ && !concurrent_folder_status_ && queue_.empty() &&
-            active_item_ && active_item_->req.type == OpType::Copy && transfer_active_.load() &&
-            active_item_->req.sources.size() <= 32) {
-            MenuJob job;
-            job.kind = MenuJob::Kind::CreateFolder;
-            auto status = QueuedTaskStatus(item.req, item.seq);
-            job.create_folder = [this, item = std::move(item), copy = active_item_->req]() mutable {
-                CreateFolderDuringCopy(std::move(item), copy);
-            };
-            menu_queue_.push_front(std::move(job));
-            concurrent_folder_status_ = std::move(status);
-            menu_cv_.notify_one();
-        } else queue_.push_back(std::move(item));
+        queue_.push_back(std::move(item));
+        ++schedule_revision_;
     }
+    scheduler_cv_.notify_one();
     if (notify_) notify_();
     cv_.notify_one();
     return seq;
 }
 
-void OpsManager::CreateFolderDuringCopy(QueueItem item, const OpRequest& copy) {
+void OpsManager::CreateDuringCopy(QueueItem item) {
     FileIdentity identity;
     bool created = false;
+    const auto& path = item.req.sources.front();
     if (!stopping_.load()) {
-        const auto path = IndependentFolderPath(item.req.sources.front(), copy);
-        if (!path.empty() && !stopping_.load()) {
-            if (const HANDLE handle = pulse::CreateDirectoryHandle(path)) {
-                created = true;
-                ReadFileIdentity(handle, identity);
-                CloseHandle(handle);
-            }
+        const auto handle = item.req.type == OpType::CreateFolder ? pulse::CreateDirectoryHandle(path) :
+            CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle && handle != INVALID_HANDLE_VALUE) {
+            created = true;
+            ReadFileIdentity(handle, identity);
+            CloseHandle(handle);
         }
     }
     if (created) {
@@ -465,7 +416,7 @@ void OpsManager::CreateFolderDuringCopy(QueueItem item, const OpRequest& copy) {
     }
     {
         std::lock_guard lock(mutex_);
-        concurrent_folder_status_.reset();
+        parallel_item_.reset();
         if (created) {
             auto done = QueuedTaskStatus(item.req, item.seq);
             done.phase = OpPhase::Completed;
@@ -476,6 +427,7 @@ void OpsManager::CreateFolderDuringCopy(QueueItem item, const OpRequest& copy) {
             if (finished_tasks_.size() > kFinishedTaskLimit) finished_tasks_.pop_front();
             ++status_.completed_ops;
         } else if (accepting_ && !stopping_.load()) {
+            item.bypasses = UINT_MAX; // use normal Shell handling after a failed create
             queue_.push_front(std::move(item));
         }
     }
@@ -582,6 +534,10 @@ void OpsManager::OpenTerminal(const std::wstring& dir) {
 }
 
 void OpsManager::CancelCurrent() {
+    if (auto copy = ParallelCopy(Status().task_id)) {
+        copy->CancelCurrent();
+        if (!stopping_.load()) return;
+    }
     bool undo_released = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -593,6 +549,7 @@ void OpsManager::CancelCurrent() {
         }
         lock_retry_.reset();
         elevation_retry_.reset();
+        copy_failures_.clear();
         status_.elevation_retry_available = false;
         // A retry already dequeued retains its generation; a queued one is
         // revoked here. Neither can be revived by the worker's next reset.
@@ -622,7 +579,7 @@ void OpsManager::CancelCurrent() {
     shell_cancel_requested_ = true;
     WakeTransferWaiter(transfer_control_mutex_, transfer_control_cv_);
     uint32_t id = current_req_id_.load();
-    if (id != 0) ipc::ShellClient::Instance().Cancel(id);
+    if (id != 0) OperationClient().Cancel(id);
 }
 
 void OpsManager::PauseCurrent() {
@@ -640,6 +597,7 @@ bool OpsManager::MatchesActiveTransferLocked(uint64_t task_id) const {
 }
 
 bool OpsManager::CancelTask(uint64_t task_id) {
+    if (auto copy = ParallelCopy(task_id)) return copy->CancelTask(task_id);
     uint32_t request = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -650,12 +608,13 @@ bool OpsManager::CancelTask(uint64_t task_id) {
         request = current_req_id_.load();
     }
     WakeTransferWaiter(transfer_control_mutex_, transfer_control_cv_);
-    if (request) ipc::ShellClient::Instance().Cancel(request);
+    if (request) OperationClient().Cancel(request);
     if (notify_) notify_();
     return true;
 }
 
 bool OpsManager::PauseTask(uint64_t task_id) {
+    if (auto copy = ParallelCopy(task_id)) return copy->PauseTask(task_id);
     uint32_t request = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -664,12 +623,13 @@ bool OpsManager::PauseTask(uint64_t task_id) {
         status_.phase = OpPhase::Paused;
         request = current_req_id_.load();
     }
-    if (request) ipc::ShellClient::Instance().SetFileOperationPaused(request, true);
+    if (request) OperationClient().SetFileOperationPaused(request, true);
     if (notify_) notify_();
     return true;
 }
 
 bool OpsManager::ResumeTask(uint64_t task_id) {
+    if (auto copy = ParallelCopy(task_id)) return copy->ResumeTask(task_id);
     uint32_t request = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -685,17 +645,25 @@ bool OpsManager::ResumeTask(uint64_t task_id) {
         shell_activity_tick_ = now;
     }
     WakeTransferWaiter(transfer_control_mutex_, transfer_control_cv_);
-    if (request) ipc::ShellClient::Instance().SetFileOperationPaused(request, false);
+    if (request) OperationClient().SetFileOperationPaused(request, false);
     if (notify_) notify_();
     return true;
 }
 
 std::optional<ConflictItemInfo> OpsManager::PendingConflict() const {
-    std::lock_guard<std::mutex> lock(transfer_control_mutex_);
-    return pending_conflict_;
+    {
+        std::lock_guard lock(transfer_control_mutex_);
+        if (pending_conflict_) return pending_conflict_;
+    }
+    if (auto copy = ParallelCopy()) return copy->PendingConflict();
+    return std::nullopt;
 }
 
 void OpsManager::ResolveConflict(uint64_t token, ConflictChoice choice, bool apply_to_all, std::wstring name) {
+    if (!scheduler_owner_ && (token >> 63)) {
+        if (auto copy = ParallelCopy()) copy->ResolveConflict(token, choice, apply_to_all, std::move(name));
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(transfer_control_mutex_);
         if (!pending_conflict_ || pending_conflict_->token != token || resolved_conflict_token_ == token) return;
@@ -724,6 +692,10 @@ std::optional<NameConflict> OpsManager::TakeNameConflict() {
 }
 
 bool OpsManager::ResolveConflicts(uint64_t token, const std::vector<ConflictResolution>& rows) {
+    if (!scheduler_owner_ && (token >> 63)) {
+        auto copy = ParallelCopy();
+        return copy && copy->ResolveConflicts(token, rows);
+    }
     {
         std::lock_guard<std::mutex> lock(transfer_control_mutex_);
         if (!pending_conflict_ || pending_conflict_->token != token || pending_conflict_->link_confirmation ||
@@ -762,6 +734,7 @@ uint64_t OpsManager::ResumeIncompleteTransfer(uint64_t task_id) {
         if (found == incomplete_transfers_.end()) return 0;
         QueueItem resumed = std::move(*found);
         incomplete_transfers_.erase(found);
+        RetireRetryLocked(task_id);
         submitted = resumed.seq = next_seq_++;
         queue_.push_back(std::move(resumed));
     }
@@ -770,8 +743,17 @@ uint64_t OpsManager::ResumeIncompleteTransfer(uint64_t task_id) {
     return submitted;
 }
 
-OpStatus OpsManager::Status() const {
+OpStatus OpsManager::Status(uint64_t preferred_task_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (parallel_copy_ && parallel_item_ && parallel_item_->req.type == OpType::Copy &&
+        (!status_.active || preferred_task_id == parallel_item_->seq)) {
+        auto other = parallel_copy_->Status();
+        if (other.active && other.task_id == parallel_item_->seq) {
+            other.completed_ops = status_.completed_ops;
+            other.deletes_without_mutation = status_.deletes_without_mutation;
+            return other;
+        }
+    }
     return PresentOperationStatus(status_);
 }
 
@@ -801,7 +783,12 @@ OpsManager::TaskActivity OpsManager::CollectTasks(std::vector<OpStatus>* tasks) 
     if ((dequeued_task_status_ || current.task_id) && !IsFinishedTask(current)) {
         append(current, active_item_ && active_item_->seq == current.task_id ? &active_item_->req : nullptr);
     }
-    if (concurrent_folder_status_) append(*concurrent_folder_status_);
+    if (parallel_item_) {
+        const auto& item = *parallel_item_;
+        const auto other = parallel_copy_ && item.req.type == OpType::Copy ? parallel_copy_->Status() : OpStatus{};
+        if (other.task_id == item.seq) append(other, &item.req);
+        else append(QueuedTaskStatus(item.req, item.seq));
+    }
     for (const auto& item : queue_) {
         if (!item.open_path.empty() || !item.seq) continue;
         ++activity.count;
@@ -815,25 +802,79 @@ void OpsManager::ClearFinishedTasks() {
         std::lock_guard<std::mutex> lock(mutex_);
         finished_tasks_.clear();
         incomplete_transfers_.clear();
+        copy_failures_.clear();
     }
     if (notify_) notify_();
 }
 
+// Each worker has one scratch retry while an operation is running. Move a
+// concurrent failure and its exact prompt data together before reusing it.
+void OpsManager::SaveCopyRetryLocked(OpsManager& worker) {
+    const auto& status = worker.status_;
+    if (!running_ || !accepting_ || !worker.active_item_ || worker.active_item_->seq != status.task_id ||
+        status.active || status.phase != OpPhase::Failed || status.type != OpType::Copy) return;
+    auto& item = status.elevation_retry_available ? worker.elevation_retry_ : worker.lock_retry_;
+    if (!item || item->seq != status.task_id) return;
+    item->retry_generation = lock_retry_generation_.load();
+    copy_failures_.push_back({status, std::move(*item)});
+    item.reset();
+    if (copy_failures_.size() > kFinishedTaskLimit) copy_failures_.pop_front();
+}
+
+OpStatus OpsManager::PendingRetry() const {
+    std::lock_guard lock(mutex_);
+    if (!running_ || !accepting_ || status_.active || parallel_item_) return {};
+    if (!copy_failures_.empty()) return PresentOperationStatus(copy_failures_.front().status);
+    return PresentOperationStatus(status_);
+}
+
+OpsManager::RetryView OpsManager::FindRetryLocked(uint64_t task_id, bool elevated) const {
+    if (!task_id || !running_ || !accepting_) return {};
+    const auto& current = elevated ? elevation_retry_ : lock_retry_;
+    RetryView result{&status_, current ? &*current : nullptr};
+    for (const auto& failure : copy_failures_) {
+        if (failure.status.task_id != task_id) continue;
+        if (failure.status.elevation_retry_available != elevated) return {};
+        result = {&failure.status, &failure.retry};
+        break;
+    }
+    const auto& status = *result.status;
+    if (!result.item || result.item->seq != task_id || status.task_id != task_id ||
+        status.active || status.phase != OpPhase::Failed) return {};
+    if (elevated && (result.item->retry_generation != lock_retry_generation_.load() ||
+        !status.elevation_retry_available || status.lock_retry_available || !status.lock_owners.empty())) return {};
+    return result;
+}
+
+void OpsManager::RetireRetryLocked(uint64_t task_id) {
+    std::erase_if(copy_failures_, [&](const auto& failure) { return failure.status.task_id == task_id; });
+    if (lock_retry_ && lock_retry_->seq == task_id) lock_retry_.reset();
+    if (elevation_retry_ && elevation_retry_->seq == task_id) elevation_retry_.reset();
+    if (status_.task_id == task_id && !status_.active) {
+        status_.lock_retry_available = false;
+        RefreshElevationStatusLocked();
+    }
+}
+
+void OpsManager::CancelLockedRetry(uint64_t task_id) {
+    std::lock_guard lock(mutex_);
+    if (FindRetryLocked(task_id, false).item) RetireRetryLocked(task_id);
+}
+
 bool OpsManager::IsLockedFailureCurrent(uint64_t task_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return running_ && accepting_ && lock_retry_ && lock_retry_->seq == task_id &&
-        status_.task_id == task_id && !status_.active && status_.phase == OpPhase::Failed;
+    return FindRetryLocked(task_id, false).item != nullptr;
 }
 
 bool OpsManager::RetryLockedOperation(uint64_t task_id, bool end_owners) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!running_ || !accepting_ || !lock_retry_ || lock_retry_->seq != task_id ||
-            status_.task_id != task_id || status_.active || status_.phase != OpPhase::Failed) return false;
-        if (end_owners && lock_retry_->req.type == OpType::Rename) return false;
-        if (end_owners && (status_.lock_owners.empty() || std::any_of(status_.lock_owners.begin(),
-                status_.lock_owners.end(), [](const auto& owner) { return !owner.can_terminate; }))) return false;
-        QueueItem retry = *lock_retry_;
+        const auto failure = FindRetryLocked(task_id, false);
+        if (!failure.item || (end_owners && failure.item->req.type == OpType::Rename)) return false;
+        const auto& owners = failure.status->lock_owners;
+        if (end_owners && (owners.empty() || std::any_of(owners.begin(),
+                owners.end(), [](const auto& owner) { return !owner.can_terminate; }))) return false;
+        QueueItem retry = *failure.item;
         if (retry.req.is_undo && IsMutationOperation(retry.req.type)) {
             if (pending_mutation_undo_revision_ || retry.req.undo_revision != undo_revision_ ||
                 undo_.empty() || !undo_.back().supported) return false;
@@ -843,8 +884,8 @@ bool OpsManager::RetryLockedOperation(uint64_t task_id, bool end_owners) {
         retry.lock_retry = true;
         retry.retry_generation = lock_retry_generation_.load();
         retry.recovery_sequence = IsDeleteOperation(retry.req.type) ? task_id : 0;
-        if (end_owners) retry.close_first = status_.lock_owners;
-        lock_retry_.reset();
+        if (end_owners) retry.close_first = owners;
+        RetireRetryLocked(task_id);
         queue_.push_front(std::move(retry));
     }
     cv_.notify_one();
@@ -1078,6 +1119,7 @@ void OpsManager::SetStatus(const std::function<void(OpStatus&)>& fn) {
         RefreshElevationStatusLocked();
         RememberFinishedTaskLocked(!was_finished || previous_task != status_.task_id ||
             previous_completed != status_.completed_ops);
+        if (primary_copy_shared_) SaveCopyRetryLocked(*this);
     }
     if (notify_) notify_();
 }
@@ -1196,6 +1238,11 @@ void OpsManager::PushUndo(const OpRequest& req,
                           const std::vector<FileIdentity>* produced_identities,
                           const std::vector<FileObjectReference>* produced_references,
                           uint64_t task_id) {
+    if (scheduler_owner_) {
+        scheduler_owner_->PushUndo(req, actual_destinations, produced_identities, produced_references,
+            task_id ? task_id : Status().task_id);
+        return;
+    }
     CompletedOperation completed;
     completed.type = req.type;
     completed.cut_clipboard_sequence = req.cut_clipboard_sequence;
@@ -1641,7 +1688,7 @@ void OpsManager::StartOpenShellClient(const std::shared_ptr<OpenMailbox>& mailbo
 }
 
 void OpsManager::ReleaseShellClients(const std::shared_ptr<OpenMailbox>& mailbox) {
-    auto& client = ipc::ShellClient::Instance();
+    auto& client = OperationClient();
     client.Release(shell_owner_);
     shell_owner_.reset();
     if (mailbox) client.Release(mailbox->shell_owner);
@@ -1727,40 +1774,56 @@ void OpsManager::StartShellClient() {
                           std::vector<std::wstring> slow_clsids) {
         OnCtxItems(id, std::move(items), partial, std::move(slow_clsids));
     };
-    shell_owner_ = ipc::ShellClient::Instance().Acquire(std::move(cb));
+    shell_owner_ = OperationClient().Acquire(std::move(cb));
+    if (scheduler_owner_) return;
     if (!open_mailbox_) open_mailbox_ = std::make_shared<OpenMailbox>();
     StartOpenShellClient(open_mailbox_, notify_);
 }
 
 void OpsManager::WorkerThread() {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-
-
-
+    uint64_t seen = 0;
     for (;;) {
         QueueItem item;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            const auto ready = [this] {
-                return !running_ || (!concurrent_folder_status_ &&
-                    (!queue_.empty() || undo_validation_requested_.load()));
+            const auto ready = [&] {
+                if (!running_) return true;
+                if (parallel_item_) return !queue_.empty() && schedule_revision_ != seen;
+                return !queue_.empty() || undo_validation_requested_.load();
             };
-            if (record_undo_) cv_.wait_for(lock, std::chrono::seconds(1), ready);
+            if (record_undo_) {
+                if (!cv_.wait_for(lock, std::chrono::seconds(1), ready) && parallel_item_) continue;
+            }
             else cv_.wait(lock, ready);
             if (!running_) break;
-            if (concurrent_folder_status_) continue;
             if (queue_.empty()) {
                 lock.unlock();
                 RefreshRecycleUndoValidity();
                 continue;
             }
             {
-                item = std::move(queue_.front());
-                queue_.pop_front();
+                const bool shared = parallel_item_.has_value();
+                if (shared) seen = schedule_revision_;
+                const auto index = shared || queue_.size() > 1 ? SelectTask(lock, shared) : 0;
+                if (!running_ || index >= queue_.size()) continue;
+                item = std::move(queue_[index]);
+                queue_.erase(queue_.begin() + index);
+                // A short create may have exposed another eligible request
+                // while the other worker is still occupied.
+                ++schedule_revision_;
                 file_operation_in_flight_ = item.open_path.empty();
                 if (item.open_path.empty()) dequeued_task_status_ = QueuedTaskStatus(item.req, item.seq);
                 if (item.open_path.empty() && !IsDeleteOperation(item.req.type)) {
                     active_item_ = item;
+                    primary_copy_shared_ = shared && item.req.type == OpType::Copy;
+                    if (item.req.type == OpType::Copy && !stopping_.load()) {
+                        if (!scheduler_thread_.joinable()) {
+                            try { scheduler_thread_ = std::thread([this] { SchedulerThread(); }); }
+                            catch (const std::system_error&) {} // serialized execution remains available
+                        }
+                        scheduler_cv_.notify_one();
+                    }
                     if (item.recovery_sequence != 0) {
                         std::erase_if(pending_recovery_, [&](const RecoveryEntry& entry) {
                             return entry.sequence == item.recovery_sequence;
@@ -1781,9 +1844,11 @@ void OpsManager::WorkerThread() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             active_item_.reset();
+            primary_copy_shared_ = false;
             file_operation_in_flight_ = false;
             dequeued_task_status_.reset();
         }
+        scheduler_cv_.notify_one();
         if (!IsDeleteOperation(item.req.type)) PersistJournal();
     }
 
@@ -1953,9 +2018,6 @@ void OpsManager::MenuThread() {
         }
         auto& client = ipc::ShellClient::Instance();
         switch (job.kind) {
-        case MenuJob::Kind::CreateFolder:
-            job.create_folder();
-            break;
         case MenuJob::Kind::Query: {
             const uint32_t id = client.QueryContextMenu(
                 job.paths, job.owner_hwnd, job.background, job.extended,
@@ -2291,7 +2353,7 @@ void OpsManager::RunShellOp(const OpRequest& req, uint64_t task_id, const FileId
 }
 
 bool OpsManager::WaitShellDone(uint32_t id, ShellCompletion& result) {
-    auto& client = ipc::ShellClient::Instance();
+    auto& client = OperationClient();
     constexpr ULONGLONG kShellInactivityTimeoutMs = 10ull * 60ull * 1000ull;
     {
         std::unique_lock<std::mutex> lock(done_mutex_);

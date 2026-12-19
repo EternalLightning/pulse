@@ -192,6 +192,7 @@ std::wstring AppPrefs::ToJson() const {
     flag(L"show_status_performance", show_status_performance);
     flag(L"text_compare_enabled", text_compare_enabled);
     flag(L"show_pinned_tab_names", show_pinned_tab_names);
+    flag(L"vertical_tabs", vertical_tabs);
     flag(L"new_tab_home", new_tab_home);
     number(L"external_open_mode", static_cast<int>(external_open_mode));
     flag(L"list_smart_date", list_smart_date);
@@ -309,6 +310,7 @@ bool AppPrefs::FromJson(const std::wstring& json, int legacy_terminal_panel_widt
     show_status_performance = pulse::json::ExtractBool(doc, L"show_status_performance", false);
     text_compare_enabled = pulse::json::ExtractBool(doc, L"text_compare_enabled", true);
     show_pinned_tab_names = pulse::json::ExtractBool(doc, L"show_pinned_tab_names", true);
+    vertical_tabs = pulse::json::ExtractBool(doc, L"vertical_tabs", false);
     new_tab_home = pulse::json::ExtractBool(doc, L"new_tab_home", true);
     home_quick_access = {};
     if (const auto* home = doc.Find(L"home_quick_access"); home && home->kind == pulse::json::Kind::Object) {
@@ -327,7 +329,7 @@ bool AppPrefs::FromJson(const std::wstring& json, int legacy_terminal_panel_widt
     list_size_bar = pulse::json::ExtractBool(doc, L"list_size_bar", false);
     auto_folder_size = pulse::json::ExtractBool(doc, L"auto_folder_size", true);
     image_folder_view = pulse::json::ExtractInt(doc, L"image_folder_view", 1);
-    if (image_folder_view < 0 || image_folder_view > 2) image_folder_view = 1;
+    if (image_folder_view < 0 || image_folder_view > 3) image_folder_view = 1;
     folder_sort_mode = pulse::json::ExtractInt(doc, L"folder_sort_mode", 0);
     if (folder_sort_mode < 0 || folder_sort_mode > 2) folder_sort_mode = 0;
     search_pinyin = pulse::json::ExtractBool(doc, L"search_pinyin", false);

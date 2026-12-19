@@ -309,15 +309,28 @@ void TerminalSurface::Character(wchar_t character, bool alt) {
         if (!high_surrogate_) return;
         value = 0x10000u + ((high_surrogate_ - 0xD800u) << 10u) + (character - 0xDC00u);
     }
+    SendCodepoint(value, mods);
+}
+
+void TerminalSurface::SendCodepoint(uint32_t value, VTermModifier modifiers) {
     high_surrogate_ = 0;
     prompt_ready_ = false;
     awaiting_prompt_ = value == 3; // Ctrl+C may produce a new shell prompt.
     ResetScroll();
-    vterm_keyboard_unichar(terminal_, value, mods);
+    vterm_keyboard_unichar(terminal_, value, modifiers);
 }
 
 bool TerminalSurface::Key(UINT key, bool shift, bool alt, bool ctrl, uint64_t now, bool animate) {
     if (!terminal_) return false;
+    if (ctrl && !alt && key >= 'A' && key <= 'Z') {
+        // Ctrl+H is BS, distinct from the physical Backspace key (DEL).
+        if (key == 'M') SendKey(VTERM_KEY_ENTER);
+        else {
+            ResetCaret();
+            SendCodepoint(key - 'A' + 1, VTERM_MOD_NONE);
+        }
+        return true;
+    }
     if (shift && !alt && !ctrl && !alternate_screen_ && (key == VK_PRIOR || key == VK_NEXT)) {
         const float page = cell_height_ * static_cast<float>((std::max)(rows_ - 1, 1));
         scroll_.ScrollBy(offset_, key == VK_PRIOR ? page : -page, MaxScroll(), page, now, animate);

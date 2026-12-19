@@ -64,7 +64,7 @@ constexpr SettingDestination destinations[]={
     {I::AutoFolderSize,6,0},
     {I::ImageFolderView,6,0},
     {I::ListZebraRows,6,0},{I::ListSizeBar,6,0},{I::SettingsShowPerformance,6,0},
-    {I::SettingsNewTabHome,7,0},{I::SettingsExternalOpen,7,0},{I::PinnedNames,7,0},
+    {I::SettingsNewTabHome,7,0},{I::SettingsExternalOpen,7,0},{I::VerticalTabs,7,0},{I::PinnedNames,7,0},
     {I::CloseLastTabWindow,7,0},{I::SettingsMatchBackground,7,0},{I::SettingsLockWindowSize,7,0},
     {I::SettingsDefaultManager,8,0},{I::SettingsExplorerTakeover,8,0},
     {I::SettingsFileDialogBridge,8,0},{I::SettingsFileDialogTakeover,8,0},

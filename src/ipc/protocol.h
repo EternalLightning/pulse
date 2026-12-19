@@ -314,8 +314,8 @@ inline bool ReadContextInvokePayload(PayloadReader& reader, ContextInvokePayload
     return true;
 }
 
-inline std::wstring PipeNameFor(uint32_t ui_pid) {
-    return L"\\\\.\\pipe\\pulse_shell_" + std::to_wstring(ui_pid);
+inline std::wstring PipeNameFor(uint32_t ui_pid, bool transfer = false) {
+    return L"\\\\.\\pipe\\pulse_shell_" + std::to_wstring(ui_pid) + (transfer ? L"_transfer" : L"");
 }
 
 // ---------------------------------------------------------------------------

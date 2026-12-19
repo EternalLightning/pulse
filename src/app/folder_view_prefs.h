@@ -20,6 +20,7 @@ namespace pulse::app {
 struct FolderSortPrefs {
     model::SortColumn column = model::SortColumn::Name;
     model::SortDirection direction = model::SortDirection::Asc;
+    model::SecondarySort secondary;
     bool operator==(const FolderSortPrefs&) const = default;
 };
 
@@ -38,7 +39,8 @@ public:
     std::optional<ui::ViewMode> Find(const std::wstring& path) const;
     bool Set(const std::wstring& path, ui::ViewMode mode);
     std::optional<FolderSortPrefs> FindSort(const std::wstring& path) const;
-    bool SetSort(const std::wstring& path, model::SortColumn column, model::SortDirection direction);
+    bool SetSort(const std::wstring& path, model::SortColumn column, model::SortDirection direction,
+                 model::SecondarySort secondary = {});
     std::optional<FolderGroupPrefs> FindGroup(const std::wstring& path) const;
     bool SetGroup(const std::wstring& path, ui::GroupMode mode, model::SortDirection direction);
     std::optional<std::array<float, 4>> FindColumns(const std::wstring& path) const;

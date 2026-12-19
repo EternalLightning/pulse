@@ -48,6 +48,7 @@ public:
     void Character(wchar_t character, bool alt);
     void Paste(std::wstring_view text);
     void Select(float x, float y, const D2D1_RECT_F& bounds, bool extend);
+    void ClearSelection() { anchor_ = active_ = -1; }
     bool HasSelection() const;
     std::wstring SelectedText() const;
     std::wstring LinkAt(float x, float y, const D2D1_RECT_F& bounds) const;
@@ -62,6 +63,7 @@ private:
     static int SetProperty(VTermProp prop, VTermValue* value, void* user);
     static void Output(const char* bytes, size_t size, void* user);
     void SendKey(VTermKey key, VTermModifier modifiers = VTERM_MOD_NONE);
+    void SendCodepoint(uint32_t value, VTermModifier modifiers);
     void ResetScroll();
     void ApplyDirectory();
     VTermScreenCell Cell(int row, int column) const;

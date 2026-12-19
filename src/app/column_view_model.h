@@ -7,6 +7,7 @@
 #pragma once
 #include "../fs/fs_snapshot.h"
 #include "entry_sort.h"
+#include "folder_view_prefs.h"
 #include "../ui/smooth_scroll.h"
 #include <cstdint>
 #include <memory>
@@ -31,12 +32,15 @@ struct ColumnStripColumn {
     bool rows_show_protected = false;
     ui::SortColumn rows_sort_column = ui::SortColumn::Name;
     ui::SortDirection rows_sort_direction = ui::SortDirection::Asc;
+    model::SecondarySort rows_secondary_sort;
     FolderSortMode rows_folder_sort = FolderSortMode::FoldersFirst;
     std::shared_ptr<ColumnRowsProjection> pending_rows;
     std::wstring rows_highlight_name;
     std::wstring highlight_name;       // entry on the navigation path, if any
     int highlight_row = -1;
     uint64_t generation = 0;           // worker generation still awaited (0 = none)
+    FolderSortPrefs request_sort;      // fixed for this generation, independent of row projection
+    FolderSortMode request_folder_sort = FolderSortMode::FoldersFirst;
     uint64_t applied_generation = 0;
     uint64_t notify_watermark = 0; // Results issued before a newer notification patch.
     bool requested = false;

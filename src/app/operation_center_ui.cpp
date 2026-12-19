@@ -162,7 +162,7 @@ void InitializeOperationCenter(AppState& s) {
         if (found == tasks.end()) return;
         viewer->operationCenter->Hide(false);
         if (found->active) {
-            if (state->ops.Status().task_id == task) PinAndShowOperationWindow(*state);
+            PinAndShowOperationWindow(*state, task);
             return;
         }
         if (found->phase == ops::OpPhase::Queued) return;
@@ -200,8 +200,7 @@ void ToggleOperationCenter(AppState& s) {
     InitializeOperationCenter(s);
     if (!s.operationCenter) return;
     const float width = static_cast<float>(s.compositor.Width());
-    const auto layout = ui::MakeToolbarLayout(width, s.scale, s.renderer.TitleBarHeight(),
-        s.renderer.Margin(), 32*s.scale, s.renderer.EffectiveSidebarWidth(width));
+    const auto layout = s.renderer.NavigationBar(width);
     POINT points[]{{static_cast<LONG>(layout.operations.left), static_cast<LONG>(layout.operations.top)},
         {static_cast<LONG>(layout.operations.right), static_cast<LONG>(layout.operations.bottom)}};
     MapWindowPoints(s.hwnd, nullptr, points, 2);

@@ -36,7 +36,7 @@ bool TickAppSurfaceScroll(AppState& s, ui::WindowViewModel& vm, uint64_t now) {
     const float h = static_cast<float>(s.compositor.Height());
     const bool animate = s.renderer.MotionEnabled() && !s.shot_high_contrast;
     if (s.sidebarScrollMotion.Pending()) {
-        if (s.renderer.EffectiveSidebarWidth(w) <= 60 * s.scale || s.scrollbarSidebar) s.sidebarScrollMotion.Reset();
+        if (s.renderer.NavigationWidth(w) <= 60 * s.scale || s.scrollbarSidebar) s.sidebarScrollMotion.Reset();
         else s.sidebarScrollMotion.Tick(s.sidebarScroll, s.renderer.SidebarMaxScroll(vm, w, h), now, animate);
         vm.sidebar_scroll = s.sidebarScroll;
     }

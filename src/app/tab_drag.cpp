@@ -258,6 +258,8 @@ void SettleDrag(AppState& s, int pos) {
 
 bool UpdateTabDrag(AppState& s, int x, int y) {
     auto& drag = s.tabDrag;
+    const int axis = s.renderer.VerticalTabs() ? y : x;
+    const int origin = s.renderer.VerticalTabs() ? drag.press.y : drag.press.x;
     const auto count = s.window_tabs.items.size();
     if (!s.pane || drag.index < 0 || static_cast<size_t>(drag.index) >= count ||
         (drag.active && drag.order.size() != count)) {
@@ -267,17 +269,17 @@ bool UpdateTabDrag(AppState& s, int x, int y) {
     if (!drag.active) {
         if (std::abs(x - drag.press.x) < 2 && std::abs(y - drag.press.y) < GetSystemMetrics(SM_CYDRAG))
             return false;
-        if (!BeginDrag(s, x)) {
+        if (!BeginDrag(s, s.renderer.VerticalTabs() ? origin : axis)) {
             drag.pending = false;
             return false;
         }
     }
     const float width = drag.chip_width > 0 ? drag.chip_width : drag.slot_width * drag.run_length;
-    drag.left = std::clamp(drag.press_left + static_cast<float>(x - drag.press.x),
+    drag.left = std::clamp(drag.press_left + static_cast<float>(axis - origin),
         drag.flow_left, std::max(drag.flow_left, drag.flow_right - width));
-    const int dx = x - drag.last_x;
+    const int dx = axis - drag.last_x;
     if (std::abs(dx) >= 2) {
-        drag.last_x = x;
+        drag.last_x = axis;
         Reorder(s, dx < 0 ? -1 : 1);
     }
     return true;

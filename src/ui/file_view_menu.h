@@ -27,7 +27,8 @@ inline constexpr GroupMode kFileGroupModes[] = {
 };
 
 inline std::vector<FluentMenuItem> BuildFileSortChoices(SortColumn column, SortDirection direction,
-    int command_base, bool enabled = true, bool show_path = false, bool indexed_search = false) {
+    int command_base, bool enabled = true, bool show_path = false, bool indexed_search = false,
+    const model::SecondarySort& secondary = {}) {
     using I = l10n::StringId;
     constexpr I labels[] = {I::ColumnName, I::ColumnModified, I::ColumnType, I::ColumnSize, I::ColumnPath};
     std::vector<FluentMenuItem> items;
@@ -35,6 +36,13 @@ inline std::vector<FluentMenuItem> BuildFileSortChoices(SortColumn column, SortD
         const auto field = kFileSortColumns[i];
         items.push_back(FileOrderMenuItem(command_base + i, labels[i], enabled && column == field,
             enabled && !(indexed_search && (field == SortColumn::Type || field == SortColumn::Path))));
+        if (enabled && !secondary.Levels().empty()) {
+            const int rank = secondary.Priority(column, field);
+            if (rank) {
+                const auto dir = rank == 1 ? direction : secondary.Levels()[static_cast<size_t>(rank - 2)].direction;
+                items.back().shortcut = std::to_wstring(rank) + (dir == SortDirection::Asc ? L" ↑" : L" ↓");
+            }
+        }
     }
     items.back().separator_after = true;
     items.push_back(FileOrderMenuItem(command_base + 5, I::SortAscending, enabled && direction == SortDirection::Asc, enabled));
@@ -75,10 +83,21 @@ inline constexpr FileViewChoice kFileViewChoices[] = {
 
 inline constexpr int kGridViewDefault = static_cast<int>(ViewMode::MediumIcons);
 inline constexpr int kGridViewSizeCount = static_cast<int>(ViewMode::List);
+static_assert(std::size(kFileViewChoices) == static_cast<size_t>(ViewMode::PhotosSmall));
 
-inline std::vector<FluentMenuItem> BuildFileViewChoices(ViewMode current, int command_base) {
+// The picker uses fixed-size grids. Keep the saved photo preference intact.
+inline constexpr ViewMode PickerViewMode(ViewMode saved) noexcept {
+    constexpr ViewMode grid[] = {ViewMode::SmallIcons, ViewMode::MediumIcons,
+                                 ViewMode::LargeIcons, ViewMode::ExtraLargeIcons};
+    static_assert(std::size(kFileViewChoices) + std::size(grid) == model::kViewModeCount);
+    return IsPhotoView(saved) ? grid[PhotoSize(saved)] : saved;
+}
+
+inline std::vector<FluentMenuItem> BuildFileViewChoices(ViewMode current, int command_base,
+                                                        int photo_base = 0) {
     const int selected = ViewModeIndex(current);
     const bool grid_selected = selected < kGridViewSizeCount;
+    const bool photos = IsPhotoView(current);
     FluentMenuItem layout;
     layout.text = l10n::Pick(L"布局", L"Layout");
     layout.live_update = true;
@@ -92,17 +111,24 @@ inline std::vector<FluentMenuItem> BuildFileViewChoices(ViewMode current, int co
         layout.choices.push_back({command, i == kGridViewDefault
             ? std::wstring(l10n::Pick(L"网格", L"Grid")) : l10n::Get(choice.label), choice.glyph});
     }
+    if (photo_base) {
+        if (photos) layout.selected_choice = static_cast<int>(layout.choices.size());
+        layout.choices.push_back({photo_base + PhotoSize(photos ? current : ViewMode::Photos),
+            l10n::Get(l10n::StringId::ViewPhotos), L"\xE91B"});
+    }
     std::vector<FluentMenuItem> items;
     items.push_back(std::move(layout));
     FluentMenuItem size;
     size.text = l10n::Pick(L"大小", L"Size");
     size.choice_slider = true;
-    size.enabled = grid_selected;
-    size.selected_choice = kGridViewSizeCount - 1 - (grid_selected ? selected : kGridViewDefault);
+    size.enabled = grid_selected || photos;
+    size.selected_choice = photos ? PhotoSize(current) :
+        kGridViewSizeCount - 1 - (grid_selected ? selected : kGridViewDefault);
     size.live_update = true;
     for (int i = kGridViewSizeCount - 1; i >= 0; --i) {
         const auto& choice = kFileViewChoices[i];
-        size.choices.push_back({command_base + i, l10n::Get(choice.label), {},
+        const int command = photos ? photo_base + kGridViewSizeCount - 1 - i : command_base + i;
+        size.choices.push_back({command, l10n::Get(choice.label), {},
             choice.size_icon, choice.size_icon_filled});
     }
     items.push_back(std::move(size));

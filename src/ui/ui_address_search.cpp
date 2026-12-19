@@ -6,11 +6,13 @@
 #include "ui_renderer.h"
 #include "ui_renderer_internal.h"
 #include "address_search_layout.h"
+#include "toolbar_layout.h"
 
 namespace pulse::ui {
 
 void MainRenderer::DrawAddressSearchChrome(const WindowViewModel& vm, float w, const Theme& theme) {
-    const auto field = SearchBarRect(w);
+    const auto navigation = NavigationBar(w);
+    const auto field = navigation.expanded_search;
     const float progress = std::clamp(vm.address_search_animation, 0.0f, 1.0f);
     auto* dc = compositor_->Dc();
     D2D1_MATRIX_3X2_F transform;
@@ -23,7 +25,7 @@ void MainRenderer::DrawAddressSearchChrome(const WindowViewModel& vm, float w, c
     const auto end_content = [&] { dc->SetTransform(transform); dc->PopLayer(); };
     fluent::ControlState state{};
     state.hovered = IsHovered(vm, HitTestResult::AddressSearch);
-    const bool compact = w - EffectiveSidebarWidth(w) < 480 * scale_;
+    const bool compact = navigation.compact_search;
     if (!compact) painter_.DrawTextFieldFrame(field, state);
     const float collapsed_opacity = AddressSearchContentOpacity(1.0f - progress);
     const float expanded_opacity = AddressSearchContentOpacity(progress);

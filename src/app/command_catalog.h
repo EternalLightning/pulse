@@ -43,6 +43,11 @@ struct CommandContext {
     bool link_browsing_on = false;
     bool can_link_browsing = false;
     bool can_sync_directories = false;
+    bool can_compare_panes = false;
+    bool comparing_panes = false;
+    bool comparison_ready = false;
+    bool comparison_content = false;
+    bool differences_only = false;
     bool terminal_panel_open = false;
     bool details_panel_open = false;
 };

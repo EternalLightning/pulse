@@ -8,7 +8,9 @@ endfunction()
 
 # These definitions affect application code as well as the fixture entry point.
 function(pulse_use_instrumented_application target)
-    target_sources(${target} PRIVATE $<TARGET_PROPERTY:pulse_application_objects,SOURCES>)
+    # The generated PCH source and its outputs belong to the original target.
+    target_sources(${target} PRIVATE
+        "$<FILTER:$<TARGET_PROPERTY:pulse_application_objects,SOURCES>,EXCLUDE,cmake_pch[.]cxx$>")
     target_link_libraries(${target} PRIVATE pulse_application_config)
     target_compile_definitions(${target} PRIVATE ${ARGN})
 endfunction()

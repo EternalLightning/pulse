@@ -54,13 +54,24 @@ if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
 
 ## 日常增量构建与定向验证
 
-从 PowerShell 使用统一入口，仅构建本次受影响目标；脚本负责初始化 VS2022 x64、固定工具和构建锁：
+日常开发使用独立的 `build-dev`。首次配置时保留优化和调试符号，启用增量链接。脚本负责初始化 VS2022 x64、固定工具和构建锁。
 
 ```powershell
-& .\scripts\build.ps1 -BuildDir build-release -Targets pulse
+& .\scripts\build.ps1 -BuildDir build-dev -Targets pulse -Parallel 8 -Configure -CMakeArgs @(
+    '-DCMAKE_BUILD_TYPE=RelWithDebInfo',
+    '-DCMAKE_TRY_COMPILE_CONFIGURATION=Release',
+    '-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded'
+)
+
+# 后续复用同一目录和配置，只构建受影响的目标
+& .\scripts\build.ps1 -BuildDir build-dev -Targets pulse -Parallel 8
 # 若本次只涉及文档提取模块，可单独构建
-& .\scripts\build.ps1 -BuildDir build-release -Targets pulse_document
+& .\scripts\build.ps1 -BuildDir build-dev -Targets pulse_document -Parallel 8
 ```
+
+主程序的 `RelWithDebInfo` 构建预编译常用 Windows SDK 和标准库头文件。首次启用时会重编主程序对象，后续修改项目头文件时按实际包含关系更新。排查头文件是否缺少直接包含时，可在独立构建目录配置 `-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON`。
+
+如果脚本提示 `Recompacting damaged Ninja dependency log`，说明 Ninja 检测到依赖日志损坏。脚本在持有构建锁时用 `ninja -t recompact` 保留可读取的记录。缺少依赖记录或记录已过期的对象需要重新编译一次。无需清理整个目录。
 
 `pulse` 会构建索引、Shell、预览、文档提取和集成依赖；其中 `pulse_document` 的依赖关系由 CMake 的 `foreach(document_target ...)` 声明。生产交付前使用 `build_release.bat` 更新完整交付目标。
 

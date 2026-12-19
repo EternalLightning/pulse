@@ -63,7 +63,8 @@ void Post(HWND hwnd, std::unique_ptr<Result> result) {
 }
 fs::SnapshotPtr BuildArchiveSnapshot(const app::ArchiveListing& listing, const std::wstring& prefix,
                                     ui::SortColumn column, ui::SortDirection direction,
-                                    app::FolderSortMode folders, const std::atomic_bool& cancel) {
+                                    app::FolderSortMode folders, const model::SecondarySort& secondary,
+                                    const std::atomic_bool& cancel) {
     auto entries = std::make_shared<std::vector<fs::DirEntry>>();
     std::map<std::wstring, fs::DirEntry> children;
     for (const auto& item : listing.entries) {
@@ -84,7 +85,7 @@ fs::SnapshotPtr BuildArchiveSnapshot(const app::ArchiveListing& listing, const s
     }
     for (auto& [name, entry] : children) entries->push_back(std::move(entry));
     std::sort(entries->begin(), entries->end(), [&](const auto& a, const auto& b) {
-        return app::EntryLess(a, b, column, direction, folders);
+        return app::EntryLess(a, b, column, direction, folders, {}, false, secondary);
     });
     return entries;
 }
@@ -260,7 +261,7 @@ void LoadArchiveView(AppState& s, app::Tab& tab, bool refresh) {
     const HWND hwnd = s.hwnd;
     auto result = std::make_shared<Result>();
     if (!s.worker.EnqueueIo([result, file, prefix, view, password, generation, cancel,
-                            cached_listing, column, direction, folders] {
+                            cached_listing, column, direction, folders, secondary = tab.secondary_sort] {
         result->file = file; result->prefix = prefix; result->view = view;
         result->password = password; result->generation = generation;
         try {
@@ -290,7 +291,8 @@ void LoadArchiveView(AppState& s, app::Tab& tab, bool refresh) {
                 }
             }
             if (result->listing)
-                result->snapshot = BuildArchiveSnapshot(*result->listing, prefix, column, direction, folders, *cancel);
+                result->snapshot = BuildArchiveSnapshot(*result->listing, prefix, column, direction, folders,
+                                                        secondary, *cancel);
             else
                 result->snapshot = std::make_shared<std::vector<fs::DirEntry>>();
         } catch (...) {

@@ -8,6 +8,7 @@
 #include "../model/view_mode.h"
 #include <d2d1.h>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -70,15 +71,18 @@ struct FileGroupPositions {
     int ToVisibleRow(const std::vector<DateGroup>& source, int row) const noexcept;
 };
 
-// Pure, O(1) virtual geometry. Coordinates returned by ItemRect are in the
-// same pixel space as viewport; no per-item state is allocated.
+class PhotoLayout;
+
+// Coordinates returned by ItemRect are in the same pixel space as viewport.
+// Fixed grids are computed directly. Photos share a virtual row index.
 class ViewLayout {
 public:
     ViewLayout(ViewMode mode, D2D1_RECT_F viewport, size_t item_count,
                float scroll_x, float scroll_y, float scale,
                float row_height_dip = 0.0f,
                const std::vector<DateGroup>* date_groups = nullptr,
-               const FileGroupPositions* positions = nullptr, bool paint_groups = false);
+               const FileGroupPositions* positions = nullptr, bool paint_groups = false,
+               std::shared_ptr<const PhotoLayout> photos = {});
 
     ViewMode Mode() const noexcept { return mode_; }
     const ViewLayoutMetrics& Metrics() const noexcept { return metrics_; }
@@ -118,6 +122,7 @@ private:
     const std::vector<DateGroup>* date_groups_ = nullptr;
     const FileGroupPositions* positions_ = nullptr;
     bool paint_groups_ = false;
+    std::shared_ptr<const PhotoLayout> photos_;
 };
 
 } // namespace pulse::ui

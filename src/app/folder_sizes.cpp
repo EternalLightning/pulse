@@ -157,6 +157,27 @@ struct FolderSizes::Impl {
 #endif
     ~Impl() { if (index_cancel) CloseHandle(index_cancel); }
 
+    void TrimCache() {
+        const auto limit = std::max(kCacheLimit, wanted.size());
+        if (cache.size() <= limit) return;
+        // Every wanted key is in the cache. Walk both maps in order and select victims once.
+        std::vector<decltype(cache)::iterator> idle;
+        idle.reserve(cache.size() - wanted.size());
+        auto request = wanted.begin();
+        for (auto it = cache.begin(); it != cache.end(); ++it) {
+            if (request != wanted.end() && request->first == it->first) ++request;
+            else idle.push_back(it);
+        }
+        const auto excess = cache.size() - limit;
+        if (excess < idle.size()) {
+            std::nth_element(idle.begin(), idle.begin() + excess, idle.end(), [](auto a, auto b) {
+                if (a->second.used != b->second.used) return a->second.used < b->second.used;
+                return a->first < b->first;
+            });
+        }
+        for (size_t i = 0; i < excess; ++i) cache.erase(idle[i]);
+    }
+
     void Invalidate(const std::wstring& path) {
         const auto key = Key(path);
         std::lock_guard lock(mutex);
@@ -430,13 +451,7 @@ void FolderSizes::Sync(std::vector<FolderSizeRequest> visible, std::vector<std::
     for (auto& root : roots) root = Key(root);
     std::sort(roots.begin(), roots.end()); roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
     s.roots = std::move(roots);
-    while (s.cache.size() > kCacheLimit) {
-        auto oldest = s.cache.end();
-        for (auto it = s.cache.begin(); it != s.cache.end(); ++it)
-            if (!s.wanted.contains(it->first) && (oldest == s.cache.end() || it->second.used < oldest->second.used)) oldest = it;
-        if (oldest == s.cache.end()) break;
-        s.cache.erase(oldest);
-    }
+    s.TrimCache();
     if (!s.worker.joinable() && !s.wanted.empty()) {
         unsigned live = live_workers.load();
         while (live < kWorkerLimit && !live_workers.compare_exchange_weak(live, live + 1)) {}

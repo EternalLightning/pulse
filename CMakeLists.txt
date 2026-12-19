@@ -360,11 +360,29 @@ add_executable(pulse_network_access_test src/bench/network_access_test.cpp
     src/app/network_connect.cpp src/app/network_locations.cpp src/bench/localization_test.rc)
 target_link_libraries(pulse_network_access_test PRIVATE pulse_localization ole32 oleaut32 uuid user32)
 
-# Check the UI include boundary on pulse builds.
+# Check UI dependencies and implementation rules on pulse builds.
 if(Python3_Interpreter_FOUND)
-    add_custom_target(pulse_ui_dependency_check
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_ui_dependencies.py"
+    file(GLOB_RECURSE pulse_rule_sources CONFIGURE_DEPENDS
+        src/ui/*.cpp src/ui/*.h src/ui/*.hpp src/ui/*.inl
+        src/app/*.cpp src/app/*.h src/app/*.hpp src/app/*.inl)
+    set(pulse_rules_stamp "${CMAKE_CURRENT_BINARY_DIR}/pulse_ui_rules.stamp")
+    add_custom_command(OUTPUT "${pulse_rules_stamp}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_ui_rules.py"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${pulse_rules_stamp}"
+        DEPENDS tools/check_ui_rules.py tools/ui_rule_limits.json src/common/string_ids.h ${pulse_rule_sources}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
+    # UI includes may reach other modules. Track the file list as well as
+    # mtimes so a removed or renamed header also invalidates the check.
+    file(GLOB_RECURSE pulse_dependency_sources CONFIGURE_DEPENDS src/*)
+    set(pulse_dependency_list "${CMAKE_CURRENT_BINARY_DIR}/pulse_ui_dependencies.inputs")
+    file(CONFIGURE OUTPUT "${pulse_dependency_list}" CONTENT "@pulse_dependency_sources@" @ONLY)
+    set(pulse_dependency_stamp "${CMAKE_CURRENT_BINARY_DIR}/pulse_ui_dependencies.stamp")
+    add_custom_command(OUTPUT "${pulse_dependency_stamp}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_ui_dependencies.py"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${pulse_dependency_stamp}"
+        DEPENDS tools/check_ui_dependencies.py "${pulse_dependency_list}" ${pulse_dependency_sources}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
+    add_custom_target(pulse_ui_dependency_check DEPENDS "${pulse_rules_stamp}" "${pulse_dependency_stamp}")
 endif()
 
 # Focused architecture regressions; these fixtures never start installed agents.
@@ -451,6 +469,15 @@ if(PULSE_APP_SOURCES)
     add_library(pulse_application_config INTERFACE)
     add_library(pulse_application_objects OBJECT ${PULSE_APP_SOURCES})
     target_link_libraries(pulse_application_objects PUBLIC pulse_application_config)
+    # Only cache stable SDK/STL headers. Editing a Pulse header should still
+    # rebuild just the translation units that include it.
+    if(CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+        target_precompile_headers(pulse_application_objects PRIVATE
+            <windows.h> <wrl/client.h> <d2d1_1.h> <dwrite.h>
+            <algorithm> <array> <atomic> <chrono> <condition_variable>
+            <functional> <map> <memory> <mutex> <optional> <string>
+            <string_view> <thread> <unordered_map> <utility> <vector>)
+    endif()
     add_executable(pulse WIN32)
     target_link_libraries(pulse PRIVATE pulse_application_objects)
     target_link_libraries(pulse_application_config INTERFACE pulse_search_merge pulse_vterm imm32 crypt32)
@@ -586,6 +613,7 @@ target_link_libraries(pulse_gif_decoder_test PRIVATE ole32 windowscodecs uuid)
 
 set(pulse_ops_manager_sources
     src/ops/ops_manager.cpp
+    src/ops/operation_scheduler.cpp
     src/ops/create_link.cpp
     src/ops/link_migration.cpp
     src/ops/clipboard_content.cpp
@@ -1457,6 +1485,11 @@ target_link_libraries(pulse_cloud_features_test PRIVATE pulse_localization advap
 add_executable(pulse_feature_sync_application_test EXCLUDE_FROM_ALL
     src/bench/feature_sync_application_test.cpp)
 pulse_use_application_objects(pulse_feature_sync_application_test)
+
+add_executable(pulse_multi_sort_test EXCLUDE_FROM_ALL src/bench/multi_sort_test.cpp)
+pulse_use_application_objects(pulse_multi_sort_test)
+add_executable(pulse_photo_view_test EXCLUDE_FROM_ALL src/bench/photo_view_application_test.cpp)
+pulse_use_application_objects(pulse_photo_view_test)
 
 add_executable(pulse_item_reflow_animation_test EXCLUDE_FROM_ALL
     src/bench/item_reflow_animation_test.cpp)

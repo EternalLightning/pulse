@@ -280,6 +280,7 @@ std::wstring OpsManager::JournalJsonLocked(const std::wstring& path) const {
         out += L'}';
     };
     if (path == primary_path) {
+        if (parallel_item_) append(parallel_item_->req, parallel_item_->seq, true);
         if (active_item_ && active_item_->recovery_sequence == 0)
             append(active_item_->req, active_item_->seq, true, active_item_->elevated_retry);
         for (const auto& item : queue_)
@@ -314,6 +315,7 @@ std::wstring OpsManager::JournalJsonLocked(const std::wstring& path) const {
 
 void OpsManager::PersistJournal() {
     if (!journal_) return;
+    std::lock_guard write_lock(journal_write_mutex_);
     for (const auto& path : journal_->paths) {
         std::wstring text;
         {

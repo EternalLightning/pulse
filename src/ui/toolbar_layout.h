@@ -15,6 +15,9 @@ namespace pulse::ui {
 inline constexpr std::array<int, 10> kDefaultToolbarOrder{186, 101, 2, 3, 4, 6, 5750, 5, 7, 306};
 inline constexpr std::array<int, 9> kLegacyToolbarCommands{2, 3, 4, 6, 5, 7, 306, 101, 181};
 inline constexpr std::array kNavigationGlyphs{L"\xE72B", L"\xE72A", L"\xE898", L"\xE72C"};
+inline constexpr float kFilterLeadingDip = 34.0f;
+inline constexpr float kFilterClearInsetDip = 34.0f;
+inline constexpr float kFilterMinInputDip = 40.0f;
 
 inline auto LayoutNavigationButtons(float left, float top, float scale, float available) {
     std::array<D2D1_RECT_F, kNavigationGlyphs.size()> buttons{};
@@ -29,9 +32,40 @@ struct ToolbarCommandPlacement {
     int command = 0;
     D2D1_RECT_F bounds{};
 };
-struct ToolbarLayout {
+struct NavigationLayout {
     std::array<D2D1_RECT_F, 4> navigation{};
-    D2D1_RECT_F address{}, search{}, operations{}, create{}, extract{}, extract_all{}, archive_add{}, archive_delete{}, empty_recycle{};
+    D2D1_RECT_F address{}, search{}, expanded_search{}, operations{};
+    bool compact_search = false;
+};
+
+inline NavigationLayout MakeNavigationLayout(float width, float scale, float top, float margin, float left) {
+    NavigationLayout out;
+    const float available = width - left;
+    out.compact_search = available < 480 * scale;
+    const float field_top = top + 4 * scale;
+    const float field_bottom = top + 40 * scale;
+    const float operation_width = (available < 150 * scale ? 24 : 36) * scale;
+    const float gap = (available < 150 * scale ? 4 : 8) * scale;
+    out.operations = {width - margin - operation_width, field_top, width - margin, field_bottom};
+    const float search_width = out.compact_search ? 32 * scale :
+        std::clamp(available * 0.27f, 140 * scale, 360 * scale);
+    const float search_right = out.operations.left - gap;
+    out.search = {search_right - search_width, field_top, search_right, field_bottom};
+    out.expanded_search = out.search;
+    if (out.compact_search) out.expanded_search.left = left + margin;
+    out.address = {left + margin, field_top, out.search.left - gap, field_bottom};
+    out.navigation = LayoutNavigationButtons(left + margin, top + 6 * scale, scale, available);
+    // Leave the path editable even with two icon rails and window controls.
+    for (auto& button : out.navigation) {
+        const float next = button.right + 10 * scale;
+        if (next + 60 * scale <= out.address.right) out.address.left = next;
+        else button = {};
+    }
+    return out;
+}
+
+struct ToolbarLayout : NavigationLayout {
+    D2D1_RECT_F create{}, extract{}, extract_all{}, archive_add{}, archive_delete{}, empty_recycle{};
     D2D1_RECT_F sort{}, group{}, filter{}, overflow{};
     std::array<D2D1_RECT_F, 9> commands{};
     std::vector<ToolbarCommandPlacement> placed_commands;
@@ -44,24 +78,20 @@ inline ToolbarLayout MakeToolbarLayout(float width, float scale, float top, floa
                                       std::span<const int> command_order = kDefaultToolbarOrder) {
     ToolbarLayout out;
     const float available = width - left;
-    out.navigation = LayoutNavigationButtons(left + margin, top + 6 * scale, scale, available);
-    const float search_width = std::clamp(available*0.27f, 140*scale, 360*scale);
-    out.operations = {width-margin-36*scale,top+4*scale,width-margin,top+40*scale};
-    const float search_right = out.operations.left-8*scale;
-    out.search = {search_right-search_width,top+4*scale,search_right,top+40*scale};
-    out.address = {out.navigation.back().right+10*scale,top+4*scale,out.search.left-8*scale,top+40*scale};
-    if (available < 480*scale) {
-        out.search.left=out.search.right-32*scale;
-    }
-    out.address.right = out.search.left-8*scale;
+    static_cast<NavigationLayout&>(out) = MakeNavigationLayout(width, scale, top, margin, left);
     // Leave room for localized text ink after the icons, chevrons and insets.
     const float dropdown_width = available >= 700*scale ? 120*scale : 32*scale;
     const float filter_base = available >= 700*scale ? 88*scale : 32*scale;
-    const float action_gap = 8*scale;
+    const float progress = std::clamp(filter_expand, 0.0f, 1.0f);
+    // Make room for text and Clear before placing commands, even while the field is empty.
+    const float filter_min = (kFilterLeadingDip + kFilterMinInputDip + kFilterClearInsetDip) * scale;
+    const float reserved = filter_base + (filter_min - filter_base) * progress;
+    // With two icon rails the three gaps can tighten before the buttons have to shrink.
+    const float action_gap = std::clamp((available - 2*margin - 3*32*scale - reserved) / 3, 4*scale, 8*scale);
     out.overflow = {width-margin-32*scale,top+50*scale,width-margin,top+82*scale};
     const float filter_right = out.overflow.left-action_gap;
     const float dropdown_span = 2*(dropdown_width+action_gap);
-    const float left_limit = filter_right-filter_base-dropdown_span-action_gap;
+    const float left_limit = filter_right-reserved-dropdown_span-action_gap;
     float x = left + margin;
     for (const int command : command_order) {
         if (command <= 0 || std::any_of(out.placed_commands.begin(), out.placed_commands.end(),
@@ -85,9 +115,9 @@ inline ToolbarLayout MakeToolbarLayout(float width, float scale, float top, floa
     }
     const float filter_max = std::clamp(filter_right-x-dropdown_span-action_gap,
                                         filter_base,220*scale);
-    const float filter_width = filter_base + (filter_max-filter_base)*std::clamp(filter_expand,0.0f,1.0f);
+    const float filter_width = std::max(reserved, filter_base + (filter_max-filter_base)*progress);
     if (archive) {
-        const float archive_limit = left_limit - (filter_width - filter_base);
+        const float archive_limit = left_limit - (filter_width - reserved);
         float archive_x = x + ((!out.placed_commands.empty() || out.empty_recycle.right > out.empty_recycle.left)
             ? action_gap : 0.0f);
         const auto place_archive = [&](D2D1_RECT_F& button, float width_dip) {

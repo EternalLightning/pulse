@@ -4,6 +4,10 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../app/app_internal.h"
+#include "../app/app_pane_tools.h"
+#include "../app/command_catalog.h"
+#include "../fs/pane_comparison.h"
+#include "../ui/pane_comparison_badge.h"
 #include "../app/app_input.h"
 #include "../app/app_network_locations.h"
 #include "../app/network_locations.h"
@@ -280,6 +284,8 @@ int CheckFileDrag(pulse::AppState& s) {
 }
 }
 
+#include "pane_comparison_cases.h"
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--native-material-layers-only")
         return RunNativeMaterialLayerCases();
@@ -304,10 +310,11 @@ int main(int argc, char** argv) {
     using namespace pulse;
     const bool file_drag_only = argc == 2 && std::string_view(argv[1]) == "--file-drag-only";
     const bool network_sidebar_only = argc == 2 && std::string_view(argv[1]) == "--network-sidebar-only";
+    const bool compare_only = argc == 2 && std::string_view(argv[1]) == "--compare-only";
     if (FAILED(OleInitialize(nullptr))) return 2;
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
     const auto output = std::filesystem::absolute(L"docs/validation/upstream-features-20261028/screenshots");
-    if (!file_drag_only && !network_sidebar_only) {
+    if (!file_drag_only && !network_sidebar_only && !compare_only) {
         std::filesystem::create_directories(output);
         SetEnvironmentVariableW(L"PULSE_TEST_DATA_DIR", output.c_str());
         SetEnvironmentVariableW(L"PULSE_TEST_CLOUD_SYNC", L"仅在线文档.txt=0;本地可用文档.txt=0;始终保留的文档.txt=0");
@@ -330,10 +337,11 @@ int main(int argc, char** argv) {
     state.renderer.SetCompositor(&state.compositor);
     state.window_tabs.EnsureDefault();
     BindCurrentLayout(state);
-    if (file_drag_only || network_sidebar_only) {
+    if (file_drag_only || network_sidebar_only || compare_only) {
         SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
         state.compositor.RecreateTextFormats(state.scale);
-        const int result = network_sidebar_only ? CheckNetworkSidebar(state) : CheckFileDrag(state);
+        const int result = compare_only ? CheckPaneComparison(state) :
+            network_sidebar_only ? CheckNetworkSidebar(state) : CheckFileDrag(state);
         state.renderer.SetCompositor(nullptr);
         state.compositor.Shutdown();
         DestroyWindow(state.hwnd);

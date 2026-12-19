@@ -75,7 +75,7 @@ bool OpsManager::DispatchShellOperation(ipc::ShellOperationRequest request, Shel
     request.owner_hwnd = reinterpret_cast<uint64_t>(ui_hwnd_.load());
     request.elevation_authorized = shell_elevation_authorized_;
     shell_activity_tick_ = GetTickCount64();
-    auto& client = ipc::ShellClient::Instance();
+    auto& client = OperationClient();
     const auto id = client.RunFileOperation(request, ShellOwner(), [this](uint32_t value) {
         current_req_id_.store(value);
     });

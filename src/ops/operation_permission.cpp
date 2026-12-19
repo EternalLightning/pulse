@@ -56,24 +56,18 @@ void OpsManager::RefreshElevationStatusLocked() {
 
 bool OpsManager::IsElevationFailureCurrent(uint64_t task_id) const {
     std::lock_guard lock(mutex_);
-    return task_id && running_ && accepting_ && elevation_retry_ && elevation_retry_->seq == task_id &&
-        elevation_retry_->retry_generation == lock_retry_generation_.load() &&
-        status_.task_id == task_id && !status_.active && status_.phase == OpPhase::Failed &&
-        status_.elevation_retry_available && !status_.lock_retry_available && status_.lock_owners.empty();
+    return FindRetryLocked(task_id, true).item != nullptr;
 }
 
 bool OpsManager::RetryElevatedOperation(uint64_t task_id) {
     {
         std::lock_guard lock(mutex_);
-        if (!task_id || !running_ || !accepting_ || !elevation_retry_ || elevation_retry_->seq != task_id ||
-            elevation_retry_->retry_generation != lock_retry_generation_.load() ||
-            status_.task_id != task_id || status_.active || status_.phase != OpPhase::Failed ||
-            !status_.elevation_retry_available || status_.lock_retry_available || !status_.lock_owners.empty()) return false;
-        QueueItem retry = *elevation_retry_;
+        const auto failure = FindRetryLocked(task_id, true);
+        if (!failure.item) return false;
+        QueueItem retry = *failure.item;
         retry.elevated_retry = true;
         retry.lock_retry = false;
-        elevation_retry_.reset();
-        RefreshElevationStatusLocked();
+        RetireRetryLocked(task_id);
         queue_.push_front(std::move(retry));
     }
     cv_.notify_one();
@@ -84,9 +78,8 @@ void OpsManager::CancelElevationRetry(uint64_t task_id) {
     bool changed = false;
     {
         std::lock_guard lock(mutex_);
-        if (elevation_retry_ && elevation_retry_->seq == task_id && status_.task_id == task_id && !status_.active) {
-            elevation_retry_.reset();
-            RefreshElevationStatusLocked();
+        if (FindRetryLocked(task_id, true).item) {
+            RetireRetryLocked(task_id);
             changed = true;
         }
     }

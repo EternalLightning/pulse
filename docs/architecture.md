@@ -43,6 +43,8 @@ Pulse 是 Win32 文件管理器。主窗口负责会话、交互与显示，进�
 ## 新依赖放在哪里
 
 - `app` 把具体的导航、文件操作和搜索能力接进窗口。公共 UI 接收渲染数据或回调。`pulse_ui_dependency_check` 检查 `ui` 直接或间接包含 `app` 的情况。 [检查脚本](../tools/check_ui_dependencies.py)
+- 构建环境有 Python 时，同一目标还会运行 [UI 源码检查](../tools/check_ui_rules.py)。检查覆盖 `src/ui` 和 `src/app` 的生产代码，识别绘制函数中直接调用的常见阻塞 API、固定短周期定时器、私有缓动函数、重复控件、硬编码颜色和部分分辨率或程序名特判。
+- [已有代码计数](../tools/ui_rule_limits.json) 以 `dd410d9` 为基线，按文件和规则分别统计。新文件默认不允许命中。历史命中减少时应同步调低计数。文件超过 2,000 行会提示复查，已有大文件按基线行数向上取整到 250 行，提示不阻塞构建。规则按源码模式匹配，无法跟踪间接调用或识别同一文件内的一增一减。修改规则后运行 `python tools/test_check_ui_rules.py` 和 `python tools/check_ui_rules.py`，涉及 UI 行为的改动仍需实测。
 - 跨宿主只共享双方需要的协议或基础数据。调用界面只需要状态或结果时，包含对应的小头文件。一个类型跟随其语义归属，例如图像打开的可见文件顺序和排序描述放在 `model/image_open_context.h`。
 - CMake 用已有目标表达源码和链接关系。根 [CMakeLists.txt](../CMakeLists.txt) 负责主要目标与产物关系，文件对话框桥接和可选整应用夹具分别从 [PulseDialogBridge.cmake](../cmake/PulseDialogBridge.cmake) 和 [PulseApplicationFixtures.cmake](../cmake/PulseApplicationFixtures.cmake) 进入。
 

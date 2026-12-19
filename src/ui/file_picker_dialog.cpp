@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "file_picker_dialog.h"
+#include "header_sort.h"
 
 #include "animation_clock.h"
 #include "breadcrumb_layout.h"
@@ -343,6 +344,7 @@ private:
     void RestoreOrderAndFilter() {
         order_.sort_column = file_view_.sort_column;
         order_.sort_direction = file_view_.sort_direction;
+        order_.secondary_sort = file_view_.secondary_sort;
         order_.group_mode = file_view_.group_mode;
         order_.group_direction = file_view_.group_direction;
         filter_index_ = applied_filter_;
@@ -471,11 +473,14 @@ private:
         request->folder_sort = spec_.folder_sort;
         const auto destination = !reproject_view && request->directory != directory_
             ? path::FriendlyPathText(fs::NormalizePath(request->directory)) : directory_;
-        if (spec_.folder_view && (!loaded_ || destination != directory_))
+        if (spec_.folder_view && (!loaded_ || destination != directory_)) {
             request->folder_view = spec_.folder_view(destination);
+            request->folder_view->mode = PickerViewMode(request->folder_view->mode);
+        }
         const auto& view = request->folder_view;
         request->sort_column = view ? view->sort_column : order_.sort_column;
         request->sort_direction = view ? view->sort_direction : order_.sort_direction;
+        request->secondary_sort = view ? view->secondary_sort : order_.secondary_sort;
         if (!request->directory.empty()) request->grouping = view ?
             ResolveFileGrouping(view->mode, view->group_mode, view->sort_column,
                 view->sort_direction, view->group_direction) : ActiveGrouping();
@@ -596,11 +601,13 @@ private:
         scroll_.Reset();
         file_view_.sort_column = request->sort_column;
         file_view_.sort_direction = request->sort_direction;
+        file_view_.secondary_sort = request->secondary_sort;
         file_view_.group_mode = order_.group_mode;
         file_view_.group_direction = order_.group_direction;
         if (auto& view = request->folder_view; view) {
             order_.sort_column = view->sort_column;
             order_.sort_direction = view->sort_direction;
+            order_.secondary_sort = view->secondary_sort;
             file_view_.group_mode = order_.group_mode = view->group_mode;
             file_view_.group_direction = order_.group_direction = view->group_direction;
             if (file_view_.view_mode != view->mode) {
@@ -668,6 +675,7 @@ private:
             (!query_.empty() && request->catalog != tree_.Catalog()) ||
             request->sort_column != order_.sort_column ||
             request->sort_direction != order_.sort_direction ||
+            request->secondary_sort != order_.secondary_sort ||
             request->grouping != ActiveGrouping()) RefreshProjection();
         QueueSnapshot();
         Invalidate();
@@ -1415,7 +1423,8 @@ private:
         menu_.SetTheme(dark_, accent_);
         constexpr int base = 1;
         auto items = control == Sort
-            ? BuildFileSortChoices(order_.sort_column, order_.sort_direction, base)
+            ? BuildFileSortChoices(order_.sort_column, order_.sort_direction, base, true, false, false,
+                                   order_.secondary_sort)
             : BuildFileGroupingChoices(order_.group_mode, order_.group_direction, base, base + 5, base + 6);
         const auto& box = Bounds(control);
         POINT start{static_cast<LONG>(box.left), static_cast<LONG>(box.top)};
@@ -1425,8 +1434,10 @@ private:
         const int item = menu_.TrackDropdown({start.x, start.y, end.x, end.y}, std::move(items)) - base;
         if (done_ || item < 0 || item > 6) return;
         if (control == Sort) {
-            if (item < 4) order_.sort_column = kFileSortColumns[item];
-            else order_.sort_direction = item == 5 ? SortDirection::Asc : SortDirection::Desc;
+            if (item < 4) {
+                order_.sort_column = kFileSortColumns[item];
+                order_.secondary_sort = {};
+            } else order_.sort_direction = item == 5 ? SortDirection::Asc : SortDirection::Desc;
         } else {
             const auto previous = ActiveGrouping();
             if (item < 5) order_.group_mode = kFileGroupModes[item];
@@ -2435,7 +2446,7 @@ private:
         Invalidate();
     }
 
-    void MouseUp(float x, float y) {
+    void MouseUp(float x, float y, bool shift) {
         if (column_resize_.Active() || pressed_column_) {
             file_renderer_.ResizeColumn(column_resize_, x, FileColumnWidths());
             const auto column = pressed_column_;
@@ -2444,8 +2455,7 @@ private:
             if (column) {
                 const auto hit = HitHeader(x, y);
                 if (hit.region == HitTestResult::ColumnHeader && hit.column == *column) {
-                    order_.sort_direction = HeaderSortDirection(order_.sort_column, order_.sort_direction, *column);
-                    order_.sort_column = *column;
+                    ApplyHeaderSort(order_.sort_column, order_.sort_direction, order_.secondary_sort, *column, shift);
                     RefreshProjection();
                 }
             }
@@ -2821,13 +2831,17 @@ private:
             MouseDown(static_cast<float>(GET_X_LPARAM(lparam)), static_cast<float>(GET_Y_LPARAM(lparam)));
             return 0;
         case WM_LBUTTONUP:
-            MouseUp(static_cast<float>(GET_X_LPARAM(lparam)), static_cast<float>(GET_Y_LPARAM(lparam)));
+            MouseUp(static_cast<float>(GET_X_LPARAM(lparam)), static_cast<float>(GET_Y_LPARAM(lparam)),
+                    (wparam & MK_SHIFT) != 0);
             return 0;
         case WM_LBUTTONDBLCLK: {
             rename_click_due_ = 0;
             const float x = static_cast<float>(GET_X_LPARAM(lparam)), y = static_cast<float>(GET_Y_LPARAM(lparam));
             if (const auto hit = HitHeader(x, y); hit.region == HitTestResult::ColumnDivider) {
                 AutoFitColumn(hit.index);
+                return 0;
+            } else if (hit.region == HitTestResult::ColumnHeader) {
+                MouseDown(x, y);
                 return 0;
             }
             const int row = HitRow(x, y);

@@ -1326,7 +1326,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     }
 #endif
     pulse::crash::Initialize({pulse::crash::ProcessRole::Shell, false, {}});
-    const wchar_t* locale = __argc == 3 ? __wargv[2] : __argc == 5 ? __wargv[4] : L"system";
+    const bool transfer = __argc == 4 && wcscmp(__wargv[3], L"--transfer") == 0;
+    const wchar_t* locale = __argc == 3 || transfer ? __wargv[2] : __argc == 5 ? __wargv[4] : L"system";
     pulse::l10n::Initialize(nullptr, locale);
 #ifdef PULSE_OPERATION_ELEVATION_HOST
     if (__argc > 1 && wcscmp(__wargv[1], L"--file-operation-worker") == 0)
@@ -1361,7 +1362,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     if (FAILED(hr)) return 1;
 
     std::wstring pipe_name = g_context_worker
-        ? pulse::shell::ContextWorkerPipeName(ui_pid, worker_session) : PipeNameFor(ui_pid);
+        ? pulse::shell::ContextWorkerPipeName(ui_pid, worker_session) : PipeNameFor(ui_pid, transfer);
     pulse::CurrentUserSecurityAttributes pipe_security;
     if (!pipe_security) {
         HostLog(L"Cannot create pipe security descriptor");

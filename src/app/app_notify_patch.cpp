@@ -21,7 +21,8 @@ void BuildNotifyProjections(NotifyPatchRequest& request) {
     for (const auto& target : request.targets) {
         const auto existing = std::find_if(projections.begin(), projections.end(),
             [&](const auto& projection) { return projection.source == target.snapshot &&
-                projection.column == target.column && projection.direction == target.direction; });
+                projection.column == target.column && projection.direction == target.direction &&
+                projection.secondary == target.secondary; });
         if (existing != projections.end()) continue;
         auto source = std::find_if(facts.begin(), facts.end(),
             [&](const auto& fact) { return fact.first == target.snapshot; });
@@ -32,8 +33,8 @@ void BuildNotifyProjections(NotifyPatchRequest& request) {
             source = std::prev(facts.end());
         }
         auto projected = ProjectDirectorySnapshot(source->second, request.path,
-            target.column, target.direction, request.folders);
-        projections.push_back({target.snapshot, target.column, target.direction, std::move(projected)});
+            target.column, target.direction, request.folders, {}, false, target.secondary);
+        projections.push_back({target.snapshot, target.column, target.direction, std::move(projected), target.secondary});
     }
     request.projections = std::move(projections);
 }
@@ -57,12 +58,14 @@ bool PublishNotifyPatch(AppState& s, const app::NotifyPatchRequest& request, boo
             request.generation != tab->notify_patch_generation ||
             found->view_generation != tab->view_generation ||
             found->applied_generation != tab->applied_generation ||
-            found->column != tab->sort_column || found->direction != tab->sort_direction || tab->loading ||
+            found->column != tab->sort_column || found->direction != tab->sort_direction ||
+            found->secondary != tab->secondary_sort || tab->loading ||
             s.explicit_entry_refreshes.contains(tab)) stale = true;
         else {
             const auto projection = std::find_if(request.projections.begin(), request.projections.end(),
                 [&](const auto& item) { return item.source == tab->snapshot &&
-                    item.column == tab->sort_column && item.direction == tab->sort_direction; });
+                    item.column == tab->sort_column && item.direction == tab->sort_direction &&
+                    item.secondary == tab->secondary_sort; });
             if (projection == request.projections.end() || !projection->snapshot) stale = true;
             else tabs.emplace_back(tab, projection->snapshot);
         }
@@ -143,7 +146,7 @@ bool QueueNotifiesToVisible(AppState& s, const std::wstring& path,
         }
         tab->notify_patch_generation = request->generation;
         request->targets.push_back({tab, tab->snapshot, tab->view_generation, tab->applied_generation,
-                                   tab->sort_column, tab->sort_direction});
+                                   tab->sort_column, tab->sort_direction, tab->secondary_sort});
     });
     if (unavailable || request->targets.empty()) return false;
     state.pending.emplace(path, app::PendingNotifyPatch{request, {}});

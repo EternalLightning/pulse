@@ -96,6 +96,22 @@ try {
     } elseif ($EnsureConfiguration) {
         Write-Host "Reusing CMake configuration: $build"
     }
+    if ((Test-Path -LiteralPath (Join-Path $build '.ninja_deps') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $build 'build.ninja') -PathType Leaf)) {
+        # A duplicate path ID can survive Ninja's truncation and hide all
+        # subsequent writes. Recompact under the build lock before appending.
+        $savedPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $probe = & $tools.ninja -C $build -t deps build.ninja 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Ninja dependency check failed: $probe" }
+            if ("$probe" -match 'premature end of file; recovering') {
+                Write-Warning 'Recompacting damaged Ninja dependency log'
+                & $tools.ninja -C $build -t recompact
+                if ($LASTEXITCODE -ne 0) { throw 'Ninja log recompaction failed' }
+            }
+        } finally { $ErrorActionPreference = $savedPreference }
+    }
     & $tools.cmake --build $build --parallel $Parallel --target @Targets
     if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 } finally { if ($gate) { $gate.Dispose() } }

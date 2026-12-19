@@ -5,6 +5,7 @@
 
 #include "search_banner_layout.h"
 #include "listing_recovery.h"
+#include "pane_comparison_badge.h"
 #include "banner_reveal.h"
 #include "animation_clock.h"
 // ui_pane_list.cpp — Pane, list, empty states, columns, and icons.
@@ -22,6 +23,7 @@
 #include "details_column_labels.h"
 #include "home_layout.h"
 #include "pane_header_icons.h"
+#include "photo_layout.h"
 #include <bit>
 #include "toolbar_layout.h"
 #include "../common/resource_ids.h"
@@ -299,7 +301,7 @@ D2D1_RECT_F MainRenderer::PaneListRect(const PaneViewModel& vm, const D2D1_RECT_
 D2D1_RECT_F MainRenderer::FilterBoxRect(const D2D1_RECT_F& pane_bounds, float expand, bool recycle) const {
     const float width = pane_bounds.right;
     const float left = EffectiveSidebarWidth(width);
-    return MakeToolbarLayout(width, scale_, title_bar_height_, margin_,
+    return MakeToolbarLayout(width, scale_, ToolbarTop(), margin_,
         NewButtonWidthPx(width-left < 600*scale_), left, expand, false, EmptyRecycleButtonWidthPx(recycle), toolbar_order_).filter;
 }
 
@@ -354,9 +356,8 @@ D2D1_RECT_F MainRenderer::FilterClearRect(const D2D1_RECT_F& pane_bounds, float 
 
 D2D1_RECT_F MainRenderer::FilterEditRect(const D2D1_RECT_F& pane_bounds, float expand, bool has_text, bool recycle) const {
     D2D1_RECT_F rc = FilterBoxRect(pane_bounds, expand, recycle);
-    rc.left += 34.0f * scale_;
-    rc.right -= (has_text ? 34.0f : 10.0f) * scale_;
-    if (rc.right < rc.left + 24.0f * scale_) rc.right = rc.left + 24.0f * scale_;
+    rc.left = std::min(rc.right, rc.left + kFilterLeadingDip * scale_);
+    rc.right = std::max(rc.left, rc.right - (has_text ? kFilterClearInsetDip : 10.0f) * scale_);
     return rc;
 }
 
@@ -836,7 +837,7 @@ bool MainRenderer::PointInItemName(const PaneViewModel& vm, const D2D1_RECT_F& f
             actual.Width(ColumnKind::Name) - default_width;
         name.bottom = std::min(name.bottom, layout.ClippedItemRect(view_index).bottom);
     }
-    const bool icon_grid = vm.view_mode == ViewMode::ExtraLargeIcons ||
+    const bool icon_grid = IsPhotoView(vm.view_mode) || vm.view_mode == ViewMode::ExtraLargeIcons ||
                            vm.view_mode == ViewMode::LargeIcons ||
                            vm.view_mode == ViewMode::MediumIcons;
     float available = std::max(0.0f, name.right - name.left);
@@ -968,10 +969,55 @@ void MainRenderer::DrawPaneSlots(const WindowViewModel& vm, const D2D1_RECT_F& r
             const auto& slot = vm.pane_slots[static_cast<size_t>(i)];
             draw_pane(slot.pane, slot.rect, i, slot.focused, slot.target);
         }
+        const auto card = ComparisonCard(vm, scale_);
+        const bool comparing = card.right > card.left;
+        if (comparing) {
+            const bool contrast = IsHighContrast();
+            const bool hot = vm.hover_region == static_cast<int>(HitTestResult::Splitter) || vm.splitter_pressed;
+            const float radius = theme.radius_control * scale_;
+            const float mid = (card.left + card.right) * 0.5f;
+            const float header_y = std::min(card.bottom, card.top + PaneHeaderHeight());
+            const float rule_y = std::min(PaneListRect(vm.pane_slots[0].pane, vm.pane_slots[0].rect).top,
+                PaneListRect(vm.pane_slots[1].pane, vm.pane_slots[1].rect).top);
+            painter_.FillRoundedRect(card, radius, theme.surface_card);
+            if (contrast || hot)
+                painter_.StrokeRoundedRect(card, radius, contrast ? theme.text : theme.accent_ink, scale_);
+            const auto center = fluent::HorizontalAlignment::Center;
+            const auto title = card.right - card.left < 68 * scale_ ? L"↔" : l10n::Pick(L"比较", L"Compare");
+            painter_.DrawText(title, D2D1::RectF(card.left, card.top, card.right, header_y),
+                compositor_->HeaderFormat(), theme.text, center);
+            if (rule_y >= header_y + 24 * scale_) {
+                for (int side = 0; side < 2; ++side) {
+                    const auto half = D2D1::RectF(side ? mid : card.left, header_y, side ? card.right : mid, rule_y);
+                    painter_.DrawText(side ? L"→" : L"←", half, compositor_->HeaderFormat(), theme.text_secondary, center);
+                }
+            }
+            painter_.FillRoundedRect(D2D1::RectF(card.left, rule_y - scale_, card.right, rule_y),
+                0, contrast ? theme.text : theme.stroke_card);
+            for (const auto& mark : ComparisonMarks(*this, vm, card, scale_)) {
+                const auto& bounds = mark.bounds;
+                const bool different = fs::IsDifference(mark.value);
+                const auto color = contrast ? theme.text : different ? theme.accent_ink : theme.text_secondary;
+                const auto text = ComparisonLabel(mark.value, false);
+                const bool compact = typography::MeasureLine(compositor_,
+                    compositor_->SmallFormat(), text) + 3 * scale_ > bounds.right - bounds.left;
+                if (different && !contrast)
+                    painter_.FillRoundedRect(bounds, 4 * scale_, theme.fill_selected_inactive);
+                painter_.DrawText(compact ? ComparisonLabel(mark.value, true) : text,
+                    bounds, compositor_->SmallFormat(), color, center);
+            }
+        }
         for (int i = 0; i < static_cast<int>(vm.splitters.size()); ++i) {
             const auto& sp = vm.splitters[static_cast<size_t>(i)];
             fluent::SplitterSpec spec;
             spec.bounds = sp.hit_rect;
+            if (comparing) {
+                // The full centre line remains draggable. Keep its grip clear of merged labels.
+                if (!ShowsColumnHeader(vm.pane_slots.front().pane.view_mode) ||
+                    !ShowsColumnHeader(vm.pane_slots.back().pane.view_mode)) continue;
+                spec.bounds.top += PaneHeaderHeight();
+                spec.bounds.bottom = std::min(spec.bounds.bottom, spec.bounds.top + ColumnHeaderHeight());
+            }
             spec.vertical = sp.vertical;
             spec.state.hovered = vm.hover_region == static_cast<int>(HitTestResult::Splitter) &&
                                  vm.hover_control_index == i;
@@ -1004,7 +1050,7 @@ void MainRenderer::DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewM
         }
         return;
     }
-    if (pane.listing_failed || !pane.filter_text.empty()) {
+    if (pane.listing_failed || !pane.filter_text.empty() || pane.differences_only) {
         const bool failed = pane.listing_failed;
         const PaneEmptyLayout layout = failed ? MakeListingFailureLayout(bounds, scale_) :
             MakePaneEmptyLayout(bounds, scale_, true);
@@ -1041,6 +1087,7 @@ void MainRenderer::DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewM
             }
         }
         const std::wstring_view title = failed ? ListingFailureTitle(pane) :
+            pane.differences_only && pane.filter_text.empty() ? l10n::Get(l10n::StringId::PaneCompareEmpty) :
             l10n::Get(pane.filter_error.empty() ? l10n::StringId::NoMatches : l10n::StringId::ItemFilterInvalid);
         painter_.DrawText(title,
             layout.title, compositor_->HeaderFormat(), theme.text, fluent::HorizontalAlignment::Center);
@@ -1053,7 +1100,7 @@ void MainRenderer::DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewM
             painter_.DrawText(pane.filter_error, layout.message, compositor_->SmallFormat(),
                               theme.text_secondary, fluent::HorizontalAlignment::Center);
         }
-        if (layout.show_action) {
+        if (layout.show_action && (failed || !pane.filter_text.empty())) {
             const auto region = failed ? ListingPrimaryAction(pane) : HitTestResult::FilterClear;
             fluent::ButtonSpec action;
             action.bounds = layout.action;
@@ -1165,19 +1212,22 @@ MainRenderer::DetailsColumnLayout MainRenderer::DrawFileColumnHeader(
     }
     float cx = columns.left;
     auto drawCol = [&](const std::wstring& label, SortColumn col, float cw, bool right = false) {
-        const bool active = !pane.curated_order && pane.sort_column == col;
+        const int priority = pane.curated_order ? 0 : pane.secondary_sort.Priority(pane.sort_column, col);
+        const bool active = priority != 0;
+        const bool numbered = active && !pane.secondary_sort.Levels().empty();
         MakeBrush(dc, active ? theme.accent_ink : theme.text, brText_);
         IDWriteTextFormat* fmt = compositor_->HeaderFormat();
         const float textInset = 8.0f * scale_;
         const float contentLeft = cx + textInset;
         const float availableW = std::max(0.0f, cw - textInset * 2.0f);
-        const float iconW = active ? 12.0f * scale_ : 0.0f;
-        const float iconGap = active ? 3.0f * scale_ : 0.0f;
-        const float labelAvailable = std::max(0.0f, availableW - iconW - iconGap);
+        const float iconW = active ? std::min(availableW, 12.0f * scale_) : 0.0f;
+        const float rankW = numbered && availableW >= iconW + 11.0f * scale_ ? 11.0f * scale_ : 0.0f;
+        const float iconGap = active ? std::min(availableW - iconW - rankW, 3.0f * scale_) : 0.0f;
+        const float labelAvailable = std::max(0.0f, availableW - iconW - iconGap - rankW);
         const float measuredLabelW = ColumnTextWidth(compositor_, fmt, label);
         const float labelW = std::min(labelAvailable,
                                       measuredLabelW + 4.0f * scale_);
-        const float groupW = labelW + iconGap + iconW;
+        const float groupW = labelW + iconGap + iconW + rankW;
         const float groupLeft = right
             ? contentLeft + availableW - groupW : contentLeft;
         fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -1188,12 +1238,17 @@ MainRenderer::DetailsColumnLayout MainRenderer::DrawFileColumnHeader(
             DrawTextRect(dc, fmt, brText_.get(), label, groupLeft, y,
                          labelW, column_header_height_);
         }
-        if (active) {
+        if (active && iconW > 0.0f) {
+            const auto direction = priority == 1 ? pane.sort_direction :
+                pane.secondary_sort.Levels()[static_cast<size_t>(priority - 2)].direction;
+            if (rankW > 0.0f)
+                DrawTextRect(dc, compositor_->SmallFormat(), brText_.get(), std::to_wstring(priority),
+                    groupLeft + labelW + iconGap + iconW, y, rankW, column_header_height_);
             DrawIconText(groupLeft + labelW + iconGap, y, iconW,
                          column_header_height_,
-                         pane.sort_direction == SortDirection::Asc
+                         direction == SortDirection::Asc
                              ? kIconChevronUp : kIconChevronDown,
-                         pane.sort_direction == SortDirection::Asc ? L"^" : L"v",
+                         direction == SortDirection::Asc ? L"^" : L"v",
                          theme.accent_ink, 0.75f);
         }
         fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -1756,13 +1811,6 @@ D2D1_RECT_F MainRenderer::FileRowsRect(D2D1_RECT_F bounds, ViewMode mode) const 
     return bounds;
 }
 
-ViewLayout MainRenderer::MakeFileLayout(const PaneViewModel& vm, const D2D1_RECT_F& rows,
-                                       float scroll_x, float scroll_y, bool paint_groups) const {
-    return ViewLayout(vm.view_mode, rows, paint_groups ? vm.GroupedEntryCount() : vm.EntryCount(),
-        scroll_x, scroll_y, scale_, ListRowHeightDip(vm, rows), vm.date_groups.get(),
-        vm.file_group_positions.get(), paint_groups);
-}
-
 void MainRenderer::DrawEmbeddedFileView(const PaneViewModel& vm, const D2D1_RECT_F& bounds,
                                         const Theme& theme, bool focused, float scrollbar_hover,
                                         int hover_divider, bool resizing,
@@ -1936,7 +1984,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
                 return rc.right > viewport.left && rc.left < viewport.right &&
                     rc.bottom > viewport.top && rc.top < viewport.bottom;
             };
-            const bool icon_rows = vm.view_mode == ViewMode::ExtraLargeIcons ||
+            const bool icon_rows = IsPhotoView(vm.view_mode) || vm.view_mode == ViewMode::ExtraLargeIcons ||
                 vm.view_mode == ViewMode::LargeIcons || vm.view_mode == ViewMode::MediumIcons;
             const bool wrap_rows = icon_rows && visible(bounds) &&
                 visible(reflow.BackgroundVisual(key, bounds, 0).bounds);
@@ -1957,6 +2005,17 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         }
     }
     list_profile.Mark(profile::PaintPhase::ListSlots);
+    // Decoding a photo changes both the size and position of its neighbours.
+    // A translation from the old grid would paint the new images over one another.
+    if (animate_items && IsPhotoView(vm.view_mode) && !revision_changed &&
+        reflow.Matches(motion_context, viewport, scroll, preserve_scroll)) {
+        const auto& previous = reflow.Slots();
+        if (!std::equal(previous.begin(), previous.end(), motion_slots.begin(), motion_slots.end(),
+                [](const ItemReflowSlot& a, const ItemReflowSlot& b) {
+                    return a.source == b.source && a.bounds.left == b.bounds.left && a.bounds.top == b.bounds.top &&
+                        a.bounds.right == b.bounds.right && a.bounds.bottom == b.bounds.bottom;
+                })) reflow.Reset();
+    }
     reflow.Begin(std::move(motion_slots), motion_context, viewport, settings_switch_now_, animate_items, scroll,
         visibleCount, preserve_scroll);
     reflow.SetRevision(vm.snapshot.get(), vm.filter_map.get(), visibleCount, revision);
@@ -1967,7 +2026,7 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
     surface_animating_ |= reflow.Pending();
     list_profile.Mark(profile::PaintPhase::ListMotion);
     const bool detailsView = vm.view_mode == ViewMode::Details;
-    const bool iconGrid = vm.view_mode == ViewMode::ExtraLargeIcons ||
+    const bool iconGrid = IsPhotoView(vm.view_mode) || vm.view_mode == ViewMode::ExtraLargeIcons ||
                           vm.view_mode == ViewMode::LargeIcons ||
                           vm.view_mode == ViewMode::MediumIcons;
     D2D1_COLOR_F zebraColor = theme.text;
@@ -2113,7 +2172,8 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
             const auto icon = layout.IconRect(i);
             long pixels = std::lround(std::min(std::round(icon.right - icon.left),
                 std::round(icon.bottom - icon.top)));
-            if (vm.view_mode == ViewMode::ExtraLargeIcons || vm.view_mode == ViewMode::LargeIcons)
+            if (IsPhotoView(vm.view_mode)) pixels = static_cast<long>(PhotoPixels(vm.view_mode, scale_));
+            else if (vm.view_mode == ViewMode::ExtraLargeIcons || vm.view_mode == ViewMode::LargeIcons)
                 pixels = std::max(256l, pixels);
             else if (vm.view_mode == ViewMode::MediumIcons) pixels = std::max(128l, pixels);
             thumbnail_cache_.RetainThumbnail(e.path, e.attrs,
@@ -2224,7 +2284,8 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
         iconRect.bottom = iconRect.top + snappedIconH;
         const float renderedIconSize = std::min(snappedIconW, snappedIconH);
         long requestedPixels = std::lround(renderedIconSize);
-        if (vm.view_mode == ViewMode::ExtraLargeIcons || vm.view_mode == ViewMode::LargeIcons)
+        if (IsPhotoView(vm.view_mode)) requestedPixels = static_cast<long>(PhotoPixels(vm.view_mode, scale_));
+        else if (vm.view_mode == ViewMode::ExtraLargeIcons || vm.view_mode == ViewMode::LargeIcons)
             requestedPixels = std::max(256l, requestedPixels);
         else if (vm.view_mode == ViewMode::MediumIcons)
             requestedPixels = std::max(128l, requestedPixels);
@@ -2250,7 +2311,11 @@ void MainRenderer::DrawListItems(const PaneViewModel& vm, float x, float y, floa
                     static_cast<uint32_t>(std::clamp(requestedPixels, 32l, 512l)),
                     vm.view_generation, e.modified_value, e.size_value)
                     == PreviewDrawResult::Bitmap;
-            if (!drewThumbnail)
+            if (!drewThumbnail && IsPhotoView(vm.view_mode)) {
+                const float size = std::min(80 * scale_, renderedIconSize);
+                DrawEntryIcon(e, iconRect.left + (snappedIconW - size) * 0.5f,
+                    iconRect.top + (snappedIconH - size) * 0.5f, size, row_theme, shell_icon_pending);
+            } else if (!drewThumbnail)
                 DrawEntryIcon(e, iconRect.left, iconRect.top, renderedIconSize, row_theme, shell_icon_pending);
             if (ghosted) dc->PopLayer();
         }, shell_icon);
@@ -2742,13 +2807,22 @@ std::pair<int, int> MainRenderer::VisibleRangeInPane(
     return MakePaneLayout(vm, full_bounds).VisibleRange();
 }
 
+static std::wstring SortIdentity(const PaneViewModel& vm) {
+    auto key = std::to_wstring(static_cast<int>(vm.sort_column)) + L":" +
+        std::to_wstring(static_cast<int>(vm.sort_direction));
+    for (const auto& level : vm.secondary_sort.Levels()) {
+        key += L"," + std::to_wstring(static_cast<int>(level.column));
+        key += level.direction == SortDirection::Desc ? L'd' : L'a';
+    }
+    return key;
+}
+
 std::wstring MainRenderer::ItemReflowContext(const PaneViewModel& vm) {
     if (vm.embedded_picker)
         return vm.path + L"\n" + std::to_wstring(static_cast<int>(vm.view_mode));
     return (vm.is_query_search ? std::wstring(L"pulse:search") : vm.path) + L"\n" +
         std::to_wstring(static_cast<int>(vm.view_mode)) + L":" +
-        std::to_wstring(static_cast<int>(vm.sort_column)) + L":" +
-        std::to_wstring(static_cast<int>(vm.sort_direction)) + L":" +
+        SortIdentity(vm) + L":" +
         std::to_wstring(static_cast<int>(vm.group_mode)) + L":" +
         std::to_wstring(static_cast<int>(vm.group_direction));
 }
@@ -2765,8 +2839,7 @@ const ItemReflowSurface* MainRenderer::ItemReflowFor(const PaneViewModel& vm, D2
 }
 
 std::wstring MainRenderer::ViewModeTransitionIdentity(const PaneViewModel& vm) const {
-    return vm.path + L"\n" + std::to_wstring(static_cast<int>(vm.sort_column)) + L":" +
-        std::to_wstring(static_cast<int>(vm.sort_direction)) + L":" +
+    return vm.path + L"\n" + SortIdentity(vm) + L":" +
         std::to_wstring(static_cast<int>(vm.group_mode)) + L":" +
         std::to_wstring(static_cast<int>(vm.group_direction)) + L":" +
         std::to_wstring(reinterpret_cast<uintptr_t>(vm.snapshot.get())) + L":" +
@@ -2831,6 +2904,7 @@ void MainRenderer::RetainViewModeFrame(const PaneViewModel& vm, const ViewModeTr
         const auto& entry = MakeVisibleEntry(vm, static_cast<size_t>(source));
         long pixels = std::lround(extent);
         pixels = std::max(pixels, vm.view_mode == ViewMode::MediumIcons ? 128l : 256l);
+        if (IsPhotoView(vm.view_mode)) pixels = static_cast<long>(PhotoPixels(vm.view_mode, scale_));
         thumbnail_cache_.RetainThumbnail(entry.path, entry.attrs, static_cast<uint32_t>(std::clamp(pixels, 32l, 512l)),
             entry.modified_value, entry.size_value);
     });

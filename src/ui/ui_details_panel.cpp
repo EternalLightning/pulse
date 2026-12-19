@@ -30,7 +30,7 @@ D2D1_RECT_F MainRenderer::DetailsPanelRect(float w, float h) const {
     const float reserved = DetailsPanelWidth(w);
     if (reserved <= 0.0f) return D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     const float pw = DetailsPanelTargetWidth(w) - margin_;
-    const float top = title_bar_height_ + toolbar_height_ + margin_;
+    const float top = title_bar_height_ + ToolbarHeight() + margin_;
     const float bottom = h - status_height_ - margin_;
     return D2D1::RectF(w - reserved, top, w - reserved + pw, bottom);
 }

@@ -25,6 +25,7 @@ struct ListingRequest {
     std::wstring query, query_error, filename_query;
     SortColumn sort_column = SortColumn::Name;
     SortDirection sort_direction = SortDirection::Asc;
+    model::SecondarySort secondary_sort;
     FileGrouping grouping;
     model::FolderSortMode folder_sort = model::FolderSortMode::FoldersFirst;
     std::optional<PickerFolderView> folder_view;

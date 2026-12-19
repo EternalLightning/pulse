@@ -69,6 +69,7 @@ int RunSettingsCategories() {
         {6,&ui::SettingsLayout::performance_row,H::SettingsToggle,4,I::SettingsShowPerformance},
         {7,&ui::SettingsLayout::new_tab_row,H::SettingsToggle,20,I::SettingsNewTabHome},
         {7,&ui::SettingsLayout::external_open_choice,H::SettingsDropdown,2,I::SettingsExternalOpen},
+        {7,&ui::SettingsLayout::vertical_tabs_row,H::SettingsToggle,49,I::VerticalTabs},
         {7,&ui::SettingsLayout::pinned_names_row,H::SettingsToggle,6,I::PinnedNames},
         {7,&ui::SettingsLayout::last_tab_row,H::SettingsToggle,32,I::CloseLastTabWindow},
         {7,&ui::SettingsLayout::window_size_lock_row,H::SettingsToggle,34,I::SettingsLockWindowSize},

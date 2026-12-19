@@ -42,6 +42,7 @@
 #include <unordered_set>
 
 namespace pulse { struct ContentSizeSummary; struct ContentSelectionRestore; }
+namespace pulse::fs { struct PaneDifferences; }
 namespace pulse::ui {
 struct PaneViewModel;
 struct RowPresentationCache;
@@ -105,18 +106,22 @@ struct Tab {
     uint64_t view_generation = 1;
     ui::SortColumn sort_column = ui::SortColumn::Name;
     ui::SortDirection sort_direction = ui::SortDirection::Asc;
+    model::SecondarySort secondary_sort;
     ui::GroupMode group_mode = ui::GroupMode::Auto;
     mutable FileGroupState file_groups;
     ui::SortDirection group_direction = ui::SortDirection::Desc;
     bool downloads_auto_sort = false;
     ui::SortColumn sort_before_downloads = ui::SortColumn::Name;
     ui::SortDirection direction_before_downloads = ui::SortDirection::Asc;
+    model::SecondarySort secondary_before_downloads;
     // Stored widths: Date, Type, Size, Cloud; search prepends Name.
     std::array<float, 4> details_column_dividers{};
     model::DetailsColumnPrefs details_columns;
     std::array<float, 5> search_column_dividers{};
     std::array<float, 5>& PathColumnDividers() { return FlatView() ? flat_column_dividers : search_column_dividers; }
     std::wstring filter_text;
+    std::shared_ptr<const fs::PaneDifferences> comparison;
+    bool differences_only = false;
     bool show_hidden_files = false;
     // Column (Miller) view toggle and user-dragged widths in DIP
     // (slot 0 = child column, slot k = k-th ancestor; see ColumnStripWidthDip).
@@ -164,6 +169,7 @@ struct Tab {
     uint64_t notify_patch_generation = 0;
     fs::SnapshotPtr snapshot;
     std::wstring snapshot_path;
+    bool snapshot_provisional = false; // Visible cached listing awaiting a live enumeration.
     size_t directory_count = 0;
     size_t file_count = 0;
     std::wstring pending_selected_name;
@@ -266,7 +272,7 @@ struct Tab {
     // also a protected operating system file and needs its own option, the way
     // File Explorer gates desktop.ini and friends behind a second checkbox.
     bool AllowsAttributes(DWORD attrs) const;
-    bool ShowsEveryEntry() const { return show_hidden_files && show_protected_os_files; }
+    bool ShowsEveryEntry() const { return show_hidden_files && show_protected_os_files && !differences_only; }
     void SetShowHiddenFiles(bool show);
     void SetShowProtectedOsFiles(bool show);
     int CountBound() const;

@@ -52,6 +52,7 @@ constexpr CommandDescriptor kCommands[] = {
     {CmdViewBase + 5, ui::kFileViewChoices[5].label, ui::kFileViewChoices[5].glyph, {}, A::View},
     {CmdViewBase + 6, ui::kFileViewChoices[6].label, ui::kFileViewChoices[6].glyph, {}, A::View},
     {CmdViewBase + 7, ui::kFileViewChoices[7].label, ui::kFileViewChoices[7].glyph, {}, A::View},
+    {CmdPhotoViewBase + 2, S::ViewPhotos, L"\xE91B", {}, A::View},
     {CmdDetailsPanel, S::DetailsPane, L"\xE8A0", {}, A::View},
     {CmdTerminalPanel, S::TerminalPanel, ui::command_icons::kEmbeddedTerminalGlyph, {VK_F4, true, true}, A::View},
     {CmdOperationCenter, S::OperationCenter, ui::command_icons::kOperationCenterGlyph, {}, A::Always},

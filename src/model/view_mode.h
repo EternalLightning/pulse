@@ -19,7 +19,21 @@ enum class ViewMode : unsigned char {
     Details,
     Tiles,
     Content,
+    PhotosSmall,
+    PhotosMedium,
+    Photos,
+    PhotosExtraLarge,
 };
+
+inline constexpr int kViewModeCount = static_cast<int>(ViewMode::PhotosExtraLarge) + 1;
+
+inline constexpr bool IsPhotoView(ViewMode mode) noexcept {
+    return mode >= ViewMode::PhotosSmall && mode <= ViewMode::PhotosExtraLarge;
+}
+
+inline constexpr int PhotoSize(ViewMode mode) noexcept {
+    return static_cast<int>(mode) - static_cast<int>(ViewMode::PhotosSmall);
+}
 
 inline const wchar_t* ViewModeName(ViewMode mode) noexcept {
     switch (mode) {
@@ -31,23 +45,27 @@ inline const wchar_t* ViewModeName(ViewMode mode) noexcept {
     case ViewMode::Details: return L"details";
     case ViewMode::Tiles: return L"tiles";
     case ViewMode::Content: return L"content";
+    case ViewMode::PhotosSmall: return L"photos-small";
+    case ViewMode::PhotosMedium: return L"photos-medium";
+    case ViewMode::Photos: return L"photos";
+    case ViewMode::PhotosExtraLarge: return L"photos-extra-large";
     }
     return L"details";
 }
 
 inline int ViewModeIndex(ViewMode mode) noexcept {
     const int value = static_cast<int>(mode);
-    return value >= 0 && value < 8 ? value : 5;
+    return value >= 0 && value < kViewModeCount ? value : 5;
 }
 
 inline ViewMode ViewModeFromIndex(int index) noexcept {
-    return index >= 0 && index < 8 ? static_cast<ViewMode>(index) : ViewMode::Details;
+    return index >= 0 && index < kViewModeCount ? static_cast<ViewMode>(index) : ViewMode::Details;
 }
 
 inline ViewMode ParseViewMode(const std::wstring& value) noexcept {
     std::wstring lower = value;
     for (auto& c : lower) c = static_cast<wchar_t>(std::towlower(c));
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kViewModeCount; ++i) {
         const ViewMode mode = ViewModeFromIndex(i);
         if (lower == ViewModeName(mode)) return mode;
     }

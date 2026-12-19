@@ -458,9 +458,9 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
         l.auto_folder_size_row=toggle_row(I::AutoFolderSizeDesc);
         section(I::SettingsSecListLook);
         const float image_caption = SettingsCaptionHeight(l10n::Get(I::ImageFolderViewDesc),
-            right - left - (narrow ? 70.0f : 397.0f) * scale, scale, painter);
+            right - left - (narrow ? 70.0f : 442.0f) * scale, scale, painter);
         l.image_view_card = row(std::max(narrow ? 98.0f : 64.0f, image_caption / scale + (narrow ? 91.0f : 45.0f)));
-        segments(l.image_view_card, l.image_view_row, 3, 315);
+        segments(l.image_view_card, l.image_view_row, 4, 360);
         l.density_card=row(narrow ? 98.0f : 64.0f); segments(l.density_card,l.density_row,3,282);
         const I list_descriptions[] = {I::ListSmartDateDesc, I::ListZebraRowsDesc, I::ListSizeBarDesc};
         for(size_t i=0;i<std::size(l.list_style_row);++i) l.list_style_row[i]=toggle_row(list_descriptions[i]);
@@ -471,6 +471,7 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
         l.external_open_card=row(narrow ? 98.0f : 64.0f);
         l.external_open_choice=choice(l.external_open_card,224);
         section(I::SettingsSecTabs);
+        l.vertical_tabs_row=toggle_row(I::VerticalTabsDesc);
         l.pinned_names_row=toggle_row(I::PinnedNamesDesc);
         l.last_tab_row=toggle_row(I::CloseLastTabWindowDesc);
         l.wallpaper_fit_card=row(narrow ? 98.0f : 64.0f);

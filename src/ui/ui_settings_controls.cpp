@@ -78,6 +78,7 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
         for (int i = 0; i < 3; ++i) toggle(l.list_style_row[i], 17 + i);
         toggle(l.hidden_files_row, 5);
         toggle(l.protected_files_row, 16);
+        toggle(l.vertical_tabs_row, 49);
         toggle(l.pinned_names_row, 6);
         toggle(l.blank_click_row, 7);
         toggle(l.change_tracking_row, 8);

@@ -71,7 +71,8 @@ enum MenuCmd : int {
     CmdTags,
     CmdUngroupFolder = 66,
     CmdTagBase = 70,        // +0..6  Ctrl+Shift+1..7
-    CmdViewBase = 80,       // + ViewModeIndex (8 stable view choices)
+    CmdViewBase = 80,       // + ViewModeIndex for the original eight views
+    CmdPhotoViewBase = 5960, // + PhotoSize (four levels)
     CmdTabColorBase = 90,   // +0..7  tab-group color swatches
     CmdTabGroupNewTab = 98,
     CmdTabGroupUngroup,
@@ -136,6 +137,11 @@ enum MenuCmd : int {
     CmdSyncRightToLeft = 5702,
     CmdSyncNewerBothWays = 5703,
     CmdDirectorySync = 5704,
+    CmdCompareMetadata = 5920,
+    CmdCompareContent = 5921,
+    CmdCompareDifferencesOnly = 5922,
+    CmdCompareSelect = 5923,
+    CmdCompareClear = 5924,
     CmdIndexBase = 1000,
     CmdDisplayAlias = 5750,
     CmdTerminalPanel = 5800,
@@ -248,6 +254,7 @@ struct BackgroundViewOptions {
     ui::ViewMode view_mode = ui::ViewMode::Details;
     ui::SortColumn sort_column = ui::SortColumn::Name;
     ui::SortDirection sort_direction = ui::SortDirection::Asc;
+    model::SecondarySort secondary_sort;
     ui::GroupMode group_mode = ui::GroupMode::Auto;
     ui::SortDirection group_direction = ui::SortDirection::Desc;
     std::optional<FileGroupsMenuState> file_groups;

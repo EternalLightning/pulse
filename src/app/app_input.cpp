@@ -1608,7 +1608,7 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                     std::abs(my - s->tagDragStartPt.y) >= 2 && // TabBar starts on a 2px delta
                     s->tagDragTag >= 0 &&
                     s->tagDragTag < static_cast<int>(s->places.tags.size()) &&
-                    s->renderer.EffectiveSidebarWidth(static_cast<float>(s->compositor.Width()))
+                    s->renderer.NavigationWidth(static_cast<float>(s->compositor.Width()))
                         > 60.0f * s->scale) {
                     // Capture the tag flow geometry once so the gesture can map
                     // cursor deltas 1:1 and evaluate sibling-center crossings.
@@ -2387,7 +2387,7 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
         } else if (hit.region == ui::HitTestResult::ColumnHeader) {
-            if (hit.column) SortBy(*s, *hit.column);
+            if (hit.column) SortBy(*s, *hit.column, (wParam & MK_SHIFT) != 0);
         } else if (hit.region == ui::HitTestResult::SidebarHeaderAction) {
             if (hit.sidebar_action == ui::SidebarAddAction::AddNetwork) {
                 ShowConnectServer(*s);
@@ -2526,7 +2526,7 @@ LRESULT HandleLButtonDblClk(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPA
             hit.region == ui::HitTestResult::NavBack || hit.region == ui::HitTestResult::NavForward ||
             hit.region == ui::HitTestResult::NavUp || hit.region == ui::HitTestResult::NavRefresh ||
             hit.region == ui::HitTestResult::NewButton || hit.region == ui::HitTestResult::FileGroupHeader ||
-            hit.region == ui::HitTestResult::TabClose) {
+            hit.region == ui::HitTestResult::TabClose || hit.region == ui::HitTestResult::ColumnHeader) {
             return HandleLButtonDown(s, hwnd, WM_LBUTTONDOWN, wParam, lParam);
         }
         if (ColumnStripSwallowDoubleClick(*s)) {
@@ -3020,13 +3020,13 @@ LRESULT HandleRButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             s->context_menu.Close();
             return 0;
         }
-        if (my >= s->renderer.TitleBarHeight() + 44 * s->scale &&
+        if (my >= s->renderer.ToolbarTop() + 44 * s->scale &&
             my < s->renderer.TitleBarHeight() + s->renderer.ToolbarHeight() &&
             mx >= s->renderer.EffectiveSidebarWidth(rect.right)) {
             s->context_menu.Close();
             const float width = rect.right;
             const float left = s->renderer.EffectiveSidebarWidth(width);
-            const auto layout = ui::MakeToolbarLayout(width, s->scale, s->renderer.TitleBarHeight(),
+            const auto layout = ui::MakeToolbarLayout(width, s->scale, s->renderer.ToolbarTop(),
                 s->renderer.Margin(), s->renderer.NewButtonWidthPx(width-left < 600*s->scale),
                 left, vm.pane.filter_expand, vm.archive_view, s->renderer.EmptyRecycleButtonWidthPx(vm.pane.is_recycle), vm.toolbar_order);
             int command = 0;
@@ -3176,8 +3176,7 @@ LRESULT HandleMouseWheel(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         ui::WindowViewModel wheelVm = BuildVm(*s, false);
         D2D1_RECT_F wheelRect = D2D1::RectF(0, 0, (float)s->compositor.Width(), (float)s->compositor.Height());
         ui::HitTestResult wheelHit = s->renderer.HitTest(wheelVm, wheelRect, (float)pt.x, (float)pt.y);
-        if (pt.x >= 0 && pt.x < wheelRect.right - 138.0f * s->scale &&
-            pt.y >= 0 && pt.y < s->renderer.TitleBarHeight()) {
+        if (s->renderer.ContainsTabStripPoint(wheelRect.right, static_cast<float>(pt.x), static_cast<float>(pt.y))) {
             const float steps = (msg == WM_MOUSEHWHEEL ? 1.0f : -1.0f) *
                 static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / WHEEL_DELTA;
             if (s->renderer.ScrollTabStrip(wheelVm, wheelRect.right, steps)) {
@@ -3210,7 +3209,7 @@ LRESULT HandleMouseWheel(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
         if (pt.x >= sidebarRc.left && pt.x < sidebarRc.right &&
             pt.y >= sidebarRc.top && pt.y < sidebarRc.bottom &&
-            s->renderer.EffectiveSidebarWidth(wheelRect.right) > 60.0f * s->scale) {
+            sidebarRc.right - sidebarRc.left > 60.0f * s->scale) {
             const float max_scroll = s->renderer.SidebarMaxScroll(
                 wheelVm, wheelRect.right, wheelRect.bottom);
             const float steps = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) /
@@ -3439,7 +3438,7 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             CancelScrollAnimation(*s);
         } else if (wParam == VK_DOWN || wParam == VK_UP || wParam == VK_LEFT || wParam == VK_RIGHT ||
                    wParam == VK_NEXT || wParam == VK_PRIOR) {
-            const bool animate = wParam == VK_DOWN || wParam == VK_UP;
+            const bool animate = wParam == VK_DOWN || wParam == VK_UP || IsPhotoView(vm.pane.view_mode);
             if (!animate) CancelScrollAnimation(*s);
             if (vm.pane.EntryCount()) {
                 const int view = std::max(0, vm.pane.ViewIndex(tab->selected_index));
@@ -3452,14 +3451,16 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             CancelScrollAnimation(*s);
             if (vm.pane.EntryCount() > 0) {
                 tab->MoveFocus(vm.pane.SourceIndex(0), shift);
-                tab->scroll_y = 0;
+                if (IsPhotoView(vm.pane.view_mode)) EnsureRowVisible(*s, *tab, tab->selected_index, true);
+                else tab->scroll_y = 0;
             }
         } else if (wParam == VK_END) {
             CancelScrollAnimation(*s);
             if (vm.pane.EntryCount() > 0) {
                 tab->MoveFocus(vm.pane.SourceIndex(static_cast<int>(vm.pane.EntryCount()) - 1), shift);
-                EnsureRowVisible(*s, *tab, tab->selected_index);
-                s->scrollTargetY = tab->scroll_y;
+                const bool photos = IsPhotoView(vm.pane.view_mode);
+                EnsureRowVisible(*s, *tab, tab->selected_index, photos);
+                if (!photos || !s->scrollAnimating) s->scrollTargetY = tab->scroll_y;
                 MaybePrefetchSearchPage(*s);
             }
         } else if (msg == WM_KEYDOWN && wParam >= L'A' && wParam <= L'Z' &&

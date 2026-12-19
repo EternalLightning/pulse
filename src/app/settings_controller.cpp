@@ -369,7 +369,7 @@ void SettingsController::RowHeight(int index) {
 }
 
 void SettingsController::ImageFolderView(int index) {
-    static constexpr int values[] = {0, 1, 2};
+    static constexpr int values[] = {0, 1, 2, 3};
     if (prefs_ && SelectValue(index, values, prefs_->image_folder_view))
         SaveAndApply(SettingsEffect::None);
 }
@@ -537,6 +537,12 @@ void SettingsController::ToggleUi(int index) {
     } else if (index == 16) {
         prefs_->show_protected_os_files = !prefs_->show_protected_os_files;
         SaveAndApply(SettingsEffect::FileVisibility);
+    } else if (index == 49) {
+        prefs_->vertical_tabs = !prefs_->vertical_tabs;
+        if (!prefs_->Save()) {
+            prefs_->vertical_tabs = !prefs_->vertical_tabs;
+            error_ = l10n::Get(l10n::StringId::SettingsSystemApplySaveError);
+        } else error_.clear();
     } else if (index == 6) {
         prefs_->show_pinned_tab_names = !prefs_->show_pinned_tab_names;
         SaveAndApply(SettingsEffect::None);

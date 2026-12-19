@@ -38,6 +38,10 @@ struct TerminalScrollbackTest {
     }
 
     static bool PromptSeen(const TerminalSurface& surface) { return !surface.last_prompt_.empty(); }
+    static std::string ReadInput(TerminalSurface& surface) {
+        char bytes[64]{};
+        return {bytes, vterm_output_read(surface.terminal_, bytes, sizeof(bytes))};
+    }
     static bool HasChildProcess(const TerminalSurface& surface) { return surface.process_.HasChildProcesses(); }
 
     static bool RetainsViewportAtCapacity() {
@@ -191,13 +195,60 @@ bool WaitFor(Predicate predicate, uint64_t timeout) {
     return false;
 }
 
+bool TerminalControlKeys(AppState& state, ui::TerminalSurface& surface) {
+    using Screen = ui::TerminalScrollbackTest;
+    const auto ctrl = [&](UINT key, bool translated, bool shift = false) {
+        BYTE saved[256]{}, keys[256]{};
+        if (!GetKeyboardState(saved)) return false;
+        keys[VK_CONTROL] = 0x80;
+        if (shift) keys[VK_SHIFT] = 0x80;
+        if (!SetKeyboardState(keys)) return false;
+        LRESULT result = 0;
+        bool handled = HandleEmbeddedTerminalMessage(state, WM_KEYDOWN, key, 1, result);
+        if (translated) handled &= HandleEmbeddedTerminalMessage(state, WM_CHAR, key - 'A' + 1, 1, result);
+        return SetKeyboardState(saved) && handled;
+    };
+    if (!Check(Screen::LoadOutput(surface), "prepare keyboard input buffer")) return false;
+    bool pass = Check(ctrl('C', false) && Screen::ReadInput(surface) == "\x03",
+        "Ctrl+C sends an interrupt on keydown without waiting for WM_CHAR");
+    pass &= Check(ctrl('C', true) && ctrl('D', true) && ctrl('H', true) && ctrl('Z', true) &&
+        Screen::ReadInput(surface) == "\x03\x04\x08\x1a", "translated Ctrl letters reach the terminal exactly once");
+    pass &= Check(ctrl('C', true, true) && Screen::ReadInput(surface).empty(),
+        "Ctrl+Shift+C without a selection never interrupts the shell");
+    state.terminalFocused = false;
+    pass &= Check(!ctrl('C', false) && Screen::ReadInput(surface).empty(),
+        "an unfocused terminal leaves Ctrl+C to the file manager");
+    state.terminalFocused = true;
+    surface.Start(state.hwnd, L"C:\\", true, ops::TerminalShell::WindowsPowerShell, {});
+    if (!Check(WaitFor([&] { return Screen::PromptSeen(surface); }, 12000), "start isolated PowerShell")) return false;
+    const auto bounds = state.renderer.TerminalBodyRect(1200, 850);
+    const auto contains = [&](std::wstring_view text) {
+        surface.Select(bounds.left, bounds.top, bounds, false);
+        surface.Select(bounds.right, bounds.bottom, bounds, true);
+        const auto output = surface.SelectedText();
+        surface.ClearSelection();
+        return output.find(text) != std::wstring::npos;
+    };
+    surface.Paste(L"echo ('CTRL_'+'READY'); Start-Sleep -Seconds 30");
+    surface.Character(L'\r', false);
+    if (!Check(WaitFor([&] { return contains(L"CTRL_READY"); }, 5000), "run a foreground command")) return false;
+    pass &= Check(ctrl('C', false) && WaitFor([&] { return !surface.HasForegroundTask(); }, 5000),
+        "Ctrl+C interrupts the running command and returns to the prompt");
+    surface.Paste(L"echo ('CTRL_'+'RESUMED')");
+    surface.Character(L'\r', false);
+    pass &= Check(WaitFor([&] { return contains(L"CTRL_RESUMED"); }, 5000),
+        "the same shell accepts commands after interruption");
+    return pass;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     using namespace pulse;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const bool splitter_only = argc == 2 && std::string_view(argv[1]) == "--splitter-width";
-    const bool scrollback_pass = splitter_only || Check(ui::TerminalScrollbackTest::RetainsViewportAtCapacity(),
+    const bool keys_only = argc == 2 && std::string_view(argv[1]) == "--control-keys";
+    const bool scrollback_pass = splitter_only || keys_only || Check(ui::TerminalScrollbackTest::RetainsViewportAtCapacity(),
         "incoming output retains a scrolled viewport at capacity and follows the tail at offset zero");
     if (FAILED(OleInitialize(nullptr))) return 2;
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
@@ -231,6 +282,15 @@ int main(int argc, char** argv) {
     SyncEmbeddedTerminal(*state);
     state->renderer.SnapTerminalPanel();
     state->terminalFocused = true;
+    if (keys_only) {
+        const bool pass = TerminalControlKeys(*state, *layout.terminal);
+        StopEmbeddedTerminal(layout);
+        state->core.windows.Remove(state->hwnd);
+        DestroyWindow(state->hwnd);
+        state.reset();
+        OleUninitialize();
+        return pass ? 0 : 1;
+    }
 
     {
         auto other_window = std::make_unique<AppState>(state->core);
@@ -255,8 +315,11 @@ int main(int argc, char** argv) {
             legacy.terminal_panel_width == restored_width, "older settings retain the saved session width");
 
         const auto initial = state->renderer.DetailsPanelRect(1200, 850);
-        HandleLButtonDown(state.get(), state->hwnd, WM_LBUTTONDOWN, MK_LBUTTON,
-            MAKELPARAM(static_cast<int>(initial.left) + 1, 240));
+        const LPARAM press = MAKELPARAM(static_cast<int>(initial.left) + 1, 240);
+        LRESULT input_result = 0;
+        splitter_pass &= Check(!HandleEmbeddedTerminalMessage(*state, WM_LBUTTONDOWN, MK_LBUTTON, press, input_result) &&
+            state->terminalFocused, "pressing the shared splitter preserves terminal keyboard focus");
+        HandleLButtonDown(state.get(), state->hwnd, WM_LBUTTONDOWN, MK_LBUTTON, press);
         const auto x = static_cast<int>(1200.0f - state->renderer.Margin() - 630.0f);
         const LPARAM drag = MAKELPARAM(x, 240);
         HandleMouseMove(state.get(), state->hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x - 20, 240));
@@ -267,7 +330,6 @@ int main(int argc, char** argv) {
             state->core.terminal_panel_resize_width == 630 && state->appPrefs.Save() &&
             reloaded.Load(restored_width) && reloaded.terminal_panel_width == app::AppPrefs::kDefaultTerminalPanelWidth,
             "reversing a drag updates the shared preview without persisting its width");
-        LRESULT input_result = 0;
         const bool terminal_handled_release = HandleEmbeddedTerminalMessage(*state, WM_LBUTTONUP, 0, drag, input_result);
         if (!terminal_handled_release) HandleLButtonUp(state.get(), state->hwnd, WM_LBUTTONUP, 0, drag);
         const auto resized = state->renderer.DetailsPanelRect(1200, 850);
@@ -296,14 +358,46 @@ int main(int argc, char** argv) {
         splitter_pass &= Check(other_window->renderer.DetailsPanelRect(1200, 850).left == resized.left,
             "opening a terminal in another window applies the shared width");
 
+        auto& renderer = other_window->renderer;
+        renderer.SetSidebarWidthDip(300);
+        ui::WindowViewModel vm;
+        vm.terminal = other_tab.terminal.get();
+        for (const float scale : {1.0f, 1.25f, 1.5f}) {
+            renderer.SetScale(scale);
+            const auto resize = [&](float dip, float expected) {
+                const float w = dip * scale, h = 850 * scale;
+                renderer.TickDetailsPanelAnimation(GetTickCount64(), w, true);
+                const auto panel = renderer.DetailsPanelRect(w, h);
+                const auto list = renderer.ContentRect(w, h);
+                if (!expected) return panel.right == panel.left;
+                return std::abs(panel.right - panel.left - expected * scale) < 0.5f &&
+                    list.right - list.left >= ui::kListMinWidthDip * scale - 0.5f &&
+                    renderer.HitTest(vm, D2D1::RectF(0, 0, w, h), panel.left, 240 * scale).region ==
+                        ui::HitTestResult::DetailsResize;
+            };
+            splitter_pass &= Check(resize(1200, 630) && resize(930, 630) && resize(780, 608) &&
+                resize(740, 0) && resize(930, 630) && resize(1200, 630) &&
+                renderer.EffectiveSidebarWidth(1200 * scale) == 300 * scale &&
+                state->appPrefs.terminal_panel_width == 630,
+                "window resize preserves preferred width, list space and splitter hit at each DPI");
+        }
+
         HandleLButtonDown(state.get(), state->hwnd, WM_LBUTTONDOWN, MK_LBUTTON,
             MAKELPARAM(static_cast<int>(resized.left) + 1, 240));
         HandleMouseMove(state.get(), state->hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x + 15, 240));
+        if (!state->terminalPanelResizing || state->core.terminal_panel_resize_width != 615) {
+            std::printf("splitter left=%.1f current=%.1f drag=%d preview=%d client=%d scale=%.2f\n",
+                resized.left, state->renderer.DetailsPanelRect(1200, 850).left, state->terminalPanelResizing,
+                state->core.terminal_panel_resize_width.value_or(-1), static_cast<int>(state->compositor.Width()), state->scale);
+        }
+        splitter_pass &= Check(state->terminalPanelResizing && state->core.terminal_panel_resize_width == 615,
+            "a second drag starts at the restored splitter and updates its preview");
         HandleCaptureChanged(state.get(), state->hwnd, WM_CAPTURECHANGED, 0, reinterpret_cast<LPARAM>(other));
         if (GetCapture() == state->hwnd) ReleaseCapture();
         splitter_pass &= Check(!state->detailsPanelResizing && !state->core.terminal_panel_resize_width &&
-            state->appPrefs.terminal_panel_width == 615 && state->appPrefs.SaveDeadline() && state->appPrefs.Save(),
+            state->appPrefs.terminal_panel_width == 615 && state->appPrefs.SaveDeadline(),
             "losing mouse capture commits the last displayed width");
+        splitter_pass &= Check(state->appPrefs.Save(), "flush the committed width to isolated preferences");
 
         state->appPrefs.persist = false;
         storage::OverrideDefaultRootForTesting(L"");

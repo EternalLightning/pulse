@@ -74,6 +74,7 @@ struct PickerFolderView {
     model::SortDirection group_direction = model::SortDirection::Desc;
     std::array<float, 4> column_dividers{};
     model::DetailsColumnPrefs columns;
+    model::SecondarySort secondary_sort;
 };
 
 struct FilePickerSpec {

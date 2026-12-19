@@ -11,6 +11,7 @@
 #include "../ops/archive.h"
 // app_navigation.cpp — extracted from app_main.cpp.
 #include "app_internal.h"
+#include "../ui/header_sort.h"
 #include "device_navigation.h"
 #include "../fs/shell_namespace.h"
 #include "../index/live_filename_search.h"
@@ -829,6 +830,8 @@ void LoadVirtualView(AppState& s, app::Tab& tab, const std::wstring& path, PathL
 
     std::wstring kind, rest;
     app::ParsePulsePath(path, &kind, &rest);
+    if (kind == L"search" || kind == L"saved-search" || kind == L"starred" ||
+        kind == L"recent" || kind == L"changes" || kind == L"networks") tab.secondary_sort = {};
     if (kind == L"networks") {
         RequestNetworkLocations(s);
         FillNetworkLocationsView(s, tab);
@@ -861,7 +864,7 @@ void LoadVirtualView(AppState& s, app::Tab& tab, const std::wstring& path, PathL
             tab.SetSnapshot(nullptr);
             tab.pending_generation = AdmitListingRequest(s, tab, s.worker.LoadPaths(
                 path, tag.paths, tab.sort_column, tab.sort_direction, false, {},
-                app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode)));
+                app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode), tab.secondary_sort));
             return;
         }
     } else if (kind == L"search") {
@@ -940,13 +943,14 @@ void LoadVirtualView(AppState& s, app::Tab& tab, const std::wstring& path, PathL
             const auto sort = s.appPrefs.folder_views.FindSort(path).value_or(app::FolderSortPrefs{});
             tab.sort_column = sort.column;
             tab.sort_direction = sort.direction;
+            tab.secondary_sort = sort.secondary;
         }
         tab.SetSnapshot(nullptr);
         tab.SetBannerTitle(app::BannerType::Other, l10n::Get(l10n::StringId::RecycleBin));
         tab.banner_message = RecycleOccupancyText(s.recycle_info);
         tab.pending_generation = AdmitListingRequest(s, tab, s.worker.Refresh(
             path, tab.sort_column, tab.sort_direction,
-            app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode)));
+            app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode), {}, 0, tab.secondary_sort));
         return;
     } else if (kind == L"settings") {
         tab.virtual_title = l10n::Get(l10n::StringId::Settings);
@@ -969,7 +973,7 @@ static std::pair<uint64_t, fs::SnapshotPtr> SharedListingRequest(AppState& s,
         const auto* other = pane.ActiveTab();
         if (shared.first || !other || other == &tab || other->FlatView() || other->current_path != path ||
             !other->pending_generation || other->sort_column != tab.sort_column ||
-            other->sort_direction != tab.sort_direction) return;
+            other->sort_direction != tab.sort_direction || other->secondary_sort != tab.secondary_sort) return;
         shared = {other->pending_generation, other->snapshot};
     });
     if (!shared.first) shared.first = SharedColumnStripGeneration(s, path, &tab);
@@ -1004,7 +1008,8 @@ static void RefreshFlatListing(AppState& s, app::Tab& tab, bool force = false) {
     tab.flat_refresh_pending = false;
     tab.loading = !tab.snapshot && !tab.listing_failed;
     tab.pending_generation = AdmitListingRequest(s, tab, s.worker.Refresh(tab.current_path,
-        tab.sort_column, tab.sort_direction, app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode), {}, tab.network_identity));
+        tab.sort_column, tab.sort_direction, app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode),
+        {}, tab.network_identity, tab.secondary_sort));
 }
 
 static void RefreshLaunchedFileListing(AppState& s, app::Tab& tab) {
@@ -1088,12 +1093,15 @@ void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, Path
     if (downloads && !tab.downloads_auto_sort) {
         tab.sort_before_downloads = tab.sort_column;
         tab.direction_before_downloads = tab.sort_direction;
+        tab.secondary_before_downloads = tab.secondary_sort;
+        tab.secondary_sort = {};
         tab.sort_column = ui::SortColumn::Mtime;
         tab.sort_direction = ui::SortDirection::Desc;
         tab.downloads_auto_sort = true;
     } else if (!downloads && tab.downloads_auto_sort) {
         tab.sort_column = tab.sort_before_downloads;
         tab.sort_direction = tab.direction_before_downloads;
+        tab.secondary_sort = tab.secondary_before_downloads;
         tab.downloads_auto_sort = false;
     }
     tab.current_path = normalized;
@@ -1164,7 +1172,8 @@ void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, Path
         tab.applied_generation = 0;
         tab.loading = true;
         tab.pending_generation = AdmitListingRequest(s, tab, s.worker.Refresh(normalized,
-            tab.sort_column, tab.sort_direction, app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode)));
+            tab.sort_column, tab.sort_direction, app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode),
+            {}, 0, tab.secondary_sort));
         SyncVisibleWatches(s);
         return;
     }
@@ -1176,7 +1185,8 @@ void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, Path
         tab.applied_generation = 0;
         tab.loading = true;
         tab.pending_generation = AdmitListingRequest(s, tab, s.worker.Refresh(normalized,
-            tab.sort_column, tab.sort_direction, app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode)));
+            tab.sort_column, tab.sort_direction, app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode),
+            {}, 0, tab.secondary_sort));
         SyncVisibleWatches(s);
         return;
     }
@@ -1207,6 +1217,7 @@ void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, Path
         const auto sort = s.appPrefs.folder_views.FindSort(normalized).value_or(app::DefaultFolderSort(downloads));
         tab.sort_column = sort.column;
         tab.sort_direction = sort.direction;
+        tab.secondary_sort = sort.secondary;
         const auto group = s.appPrefs.folder_views.FindGroup(normalized).value_or(app::FolderGroupPrefs{});
         if (tab.group_mode != group.mode ||
             (group.mode == ui::GroupMode::Auto && sort.column != ui::SortColumn::Mtime))
@@ -1259,6 +1270,7 @@ void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, Path
     }
     if (shared_snapshot) {
         tab.SetSnapshot(shared_snapshot);
+        tab.snapshot_provisional = true;
         tab.loading = false;
         if (tab.EntryCount() != 0) tab.SelectOnly(0);
     } else if (tab.snapshot) {
@@ -1267,7 +1279,7 @@ void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, Path
     tab.pending_generation = shared_generation != 0
         ? shared_generation
         : AdmitListingRequest(s, tab, s.worker.Refresh(normalized, tab.sort_column, tab.sort_direction,
-                           app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode), snap));
+                           app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode), snap, 0, tab.secondary_sort));
     if (reason == PathLoadReason::Navigate || reason == PathLoadReason::NetworkRetry)
         MarkNetworkForegroundListing(s, tab, reason == PathLoadReason::Navigate);
 
@@ -1299,7 +1311,7 @@ void ResumeTransferredTab(AppState& s, app::Tab& tab) {
         const auto [shared, snapshot] = SharedListingRequest(s, tab, tab.current_path);
         tab.pending_generation = shared ? shared : AdmitListingRequest(s, tab,
             s.worker.Refresh(tab.current_path, tab.sort_column, tab.sort_direction,
-                app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode), tab.snapshot));
+                app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode), tab.snapshot, 0, tab.secondary_sort));
         SyncVisibleWatches(s);
         if (fs::IsUncPath(tab.current_path)) RequestUncProbe(s, tab.current_path);
         return;
@@ -1379,7 +1391,7 @@ static void ApplyImageFolderView(AppState& s, app::Tab& tab, const app::WorkResu
     if (res.final) tab.pending_image_view = false;
     if (s.appPrefs.folder_views.Find(tab.current_path)) return;
     const auto choice = res.image_folder ? s.appPrefs.image_folder_view : 0;
-    const auto mode = choice == 2 ? ui::ViewMode::ExtraLargeIcons :
+    const auto mode = choice == 3 ? ui::ViewMode::Photos : choice == 2 ? ui::ViewMode::ExtraLargeIcons :
         choice == 1 ? ui::ViewMode::LargeIcons : ui::ViewMode::Details;
     if (mode == tab.view_mode) return;
     tab.view_mode = mode;
@@ -1395,12 +1407,13 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
             auto* tab = pane.ActiveTab();
             if (!tab || tab->current_path != res.path || tab->pending_generation != res.generation ||
                 res.generation < tab->applied_generation || res.sort_column != tab->sort_column ||
-                res.sort_direction != tab->sort_direction ||
+                res.sort_direction != tab->sort_direction || res.secondary_sort != tab->secondary_sort ||
                 res.folder_sort != app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode) || !res.snapshot) return;
             std::vector<std::wstring> names;
             std::wstring focus;
             ApplyImageFolderView(s, *tab, res);
             tab->SetSnapshot(tab->PrepareEntrySnapshot(res.snapshot, names, focus));
+            tab->snapshot_provisional = true;
             tab->loading = false;
             tab->applied_generation = res.generation;
             if (fs::IsUncPath(res.path)) {
@@ -1420,7 +1433,8 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
         ForEachPane(s, [&](app::Pane& pane) {
             app::Tab* tab = pane.ActiveTab();
             if (!tab || tab->FlatView() != res.flat || tab->current_path != res.path ||
-                res.sort_column != tab->sort_column || res.sort_direction != tab->sort_direction) return;
+                res.sort_column != tab->sort_column || res.sort_direction != tab->sort_direction ||
+                res.secondary_sort != tab->secondary_sort) return;
             if (res.flat && tab->pending_generation != res.generation) return;
             if (tab->pending_generation != 0 &&
                 tab->pending_generation != res.generation) return;
@@ -1454,7 +1468,8 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
     ForEachPane(s, [&](app::Pane& pane) {
         app::Tab* tab = pane.ActiveTab();
         if (!tab || tab->FlatView() != res.flat || tab->current_path != res.path ||
-                res.sort_column != tab->sort_column || res.sort_direction != tab->sort_direction) return;
+                res.sort_column != tab->sort_column || res.sort_direction != tab->sort_direction ||
+                res.secondary_sort != tab->secondary_sort) return;
         if (res.flat && tab->pending_generation != res.generation) return;
         if (tab->pending_generation != 0 && tab->pending_generation != res.generation) return;
         if (tab->applied_generation != 0 && res.generation < tab->applied_generation) return;
@@ -1500,7 +1515,9 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
                 }
             }
             ApplyImageFolderView(s, *tab, res);
-            tab->SetSnapshot(tab->PrepareEntrySnapshot(res.snapshot, pendingNames, pendingFocus));
+            auto listing = tab->PrepareEntrySnapshot(res.snapshot, pendingNames, pendingFocus);
+            const bool unchanged = listing && listing == tab->snapshot && !res.projection_only && !tab->snapshot_provisional;
+            if (!unchanged) tab->SetSnapshot(std::move(listing));
             if (!retry_renames.empty()) tab->held_renames = retry_renames;
             if (!res.projection_only && tab->git_root != res.git_root) {
                 tab->git_root = res.git_root;
@@ -1511,6 +1528,7 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
             tab->pending_generation = 0;
             tab->applied_generation = res.generation;
             if (!res.projection_only) {
+                tab->snapshot_provisional = false;
                 tab->ClearListingFailure();
                 tab->net_readonly = app::IsDeviceTab(tab) &&
                     !app::DeviceRegistry::Instance().FolderWritable(res.path);
@@ -1544,7 +1562,9 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
                     if (s.renameIndex >= 0) HideRenameOverlay(s, false);
                 }
             }
-            if (!startedRename) {
+            // A poll that retained the rows also retains the live selection,
+            // including a deliberate empty selection or edits made during the poll.
+            if (!startedRename && (!unchanged || ensurePendingVisible || !renameTarget.empty())) {
                 if (focusedTab && !s.pendingRenameName.empty()) {
                     if (!pendingNames.empty()) tab->RemapSelection(pendingNames, pendingFocus);
                     else tab->ClearSelection();
@@ -1720,15 +1740,18 @@ void RefreshPath(AppState& s, const std::wstring& path, RefreshReason reason) {
         for (app::Tab* other : tabs) {
             if (other == tab || other->pending_generation == 0) continue;
             if (other->sort_column == tab->sort_column &&
-                other->sort_direction == tab->sort_direction) {
+                other->sort_direction == tab->sort_direction && other->secondary_sort == tab->secondary_sort) {
                 tab->pending_generation = other->pending_generation;
                 break;
             }
         }
         if (tab->pending_generation == 0) {
+            const bool validate = reason == RefreshReason::Background && !s.explicit_entry_refreshes.contains(tab) &&
+                !tab->snapshot_provisional && !tab->listing_failed && tab->snapshot_path == normalized;
             tab->pending_generation = AdmitListingRequest(s, *tab, s.worker.Refresh(
                 normalized, tab->sort_column, tab->sort_direction,
-                app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode)));
+                app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode), {}, 0, tab->secondary_sort,
+                validate ? tab->snapshot : nullptr));
         }
         if (const auto found = s.explicit_entry_refreshes.find(tab); found != s.explicit_entry_refreshes.end())
             found->second.generation = tab->pending_generation;
@@ -2177,10 +2200,20 @@ void MarkTargetPane(AppState& s) {
     for (auto& p : Panes(s)) p->target = (p.get() == s.pane);
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
-void SortBy(AppState& s, ui::SortColumn col) {
+void SortBy(AppState& s, ui::SortColumn col, bool extend) {
     const app::Tab* tab = ActiveTab(s);
     if (!tab) return;
-    SetSort(s, col, ui::HeaderSortDirection(tab->sort_column, tab->sort_direction, col));
+    if (extend) {
+        std::wstring kind;
+        app::ParsePulsePath(tab->current_path, &kind, nullptr);
+        extend = !tab->content_results && !tab->search_content_active &&
+            kind != L"search" && kind != L"saved-search" && kind != L"changes" && kind != L"networks";
+    }
+    auto primary = tab->sort_column;
+    auto direction = tab->sort_direction;
+    auto secondary = tab->secondary_sort;
+    ui::ApplyHeaderSort(primary, direction, secondary, col, extend);
+    SetSort(s, primary, direction, secondary);
 }
 void RememberFolderColumns(AppState& s, const app::Tab& tab) {
     const bool widths = s.appPrefs.folder_views.SetColumns(tab.current_path, tab.details_column_dividers);
@@ -2212,7 +2245,7 @@ void SetGroup(AppState& s, ui::GroupMode mode, ui::SortDirection direction) {
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
 
-void SetSort(AppState& s, ui::SortColumn col, ui::SortDirection direction) {
+void SetSort(AppState& s, ui::SortColumn col, ui::SortDirection direction, model::SecondarySort secondary) {
     app::Tab* tab = ActiveTab(s);
     if (!tab) return;
     std::wstring kind;
@@ -2222,13 +2255,15 @@ void SetSort(AppState& s, ui::SortColumn col, ui::SortDirection direction) {
     }
     const bool was_relevance = tab->search_relevance;
     tab->search_relevance = false;
-    if (!tab->FlatView() && s.appPrefs.folder_views.SetSort(tab->current_path, col, direction))
+    if (!tab->FlatView() && s.appPrefs.folder_views.SetSort(tab->current_path, col, direction, secondary))
         s.appPrefs.ScheduleSave(GetTickCount64());
-    if (!was_relevance && tab->sort_column == col && tab->sort_direction == direction) return;
+    if (!was_relevance && tab->sort_column == col && tab->sort_direction == direction &&
+        tab->secondary_sort == secondary) return;
     if (tab->group_mode == ui::GroupMode::Auto && col != ui::SortColumn::Mtime)
         tab->file_groups.Reset();
     tab->sort_column = col;
     tab->sort_direction = direction;
+    tab->secondary_sort = secondary;
     if(tab->content_results) {
         if(tab->selected_index>=0 && static_cast<size_t>(tab->selected_index)<tab->EntryCount())
             tab->search_preserve_selection=tab->EntryAt(static_cast<size_t>(tab->selected_index)).full_path;
@@ -2249,7 +2284,8 @@ void SetSort(AppState& s, ui::SortColumn col, ui::SortDirection direction) {
         const auto shared_generation = SharedListingRequest(s, *tab, tab->current_path).first;
         const auto generation = shared_generation ? shared_generation : s.worker.Project(
             tab->current_path, tab->snapshot, col, direction,
-            app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode), tab->FlatView() ? tab->network_identity : 0);
+            app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode), tab->FlatView() ? tab->network_identity : 0,
+            secondary);
         CancelUnsharedListing(s, *tab);
         tab->pending_generation = AdmitListingRequest(s, *tab, generation);
         if (const auto refresh = s.explicit_entry_refreshes.find(tab); refresh != s.explicit_entry_refreshes.end())

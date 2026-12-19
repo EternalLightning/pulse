@@ -27,7 +27,7 @@ void app::SetFilePickerFolderViews(ui::FilePickerSpec& spec, const AppPrefs& pre
         return ui::PickerFolderView{
             views.Find(path).value_or(ui::ViewMode::Details), sort.column, sort.direction,
             group.mode, group.direction, views.FindColumns(path).value_or(std::array<float, 4>{}),
-            views.FindColumnLayout(path).value_or(model::DetailsColumnPrefs{})};
+            views.FindColumnLayout(path).value_or(model::DetailsColumnPrefs{}), sort.secondary};
     };
 }
 

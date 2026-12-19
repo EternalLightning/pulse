@@ -399,7 +399,7 @@ std::vector<ui::FluentMenuItem> BuildBreadcrumbMenu(bool filesystem, bool drive,
 
 std::vector<ui::FluentMenuItem> BuildSortMenu(const BackgroundViewOptions& options) {
     auto items = ui::BuildFileSortChoices(options.sort_column, options.sort_direction, CmdSortName,
-                                          options.can_sort, options.show_path, options.indexed_search);
+                                          options.can_sort, options.show_path, options.indexed_search, options.secondary_sort);
     if (options.flat_view.value_or(false)) {
         for (auto& item : items) {
             if (item.command == CmdSortPath) item.text = l10n::Get(l10n::StringId::AdvSearchLocation);
@@ -487,6 +487,28 @@ std::vector<ui::FluentMenuItem> BuildSplitMenu(int current_preset, const Command
     if (context.side_by_side) {
         items.back().separator_after = true;
         items.push_back(BuildCommandMenuItem(CmdLinkedBrowsing, context));
+        using S = l10n::StringId;
+        auto compare = Item(CmdNone, l10n::Get(S::PaneCompare).c_str(), L"", nullptr,
+            context.can_compare_panes || context.comparing_panes || context.comparison_ready);
+        auto add = [&](int cmd, S label, bool enabled, bool checked = false) {
+            auto item = Item(cmd, l10n::Get(label).c_str(), L"", nullptr, enabled);
+            item.checked = checked;
+            compare.children.push_back(std::move(item));
+        };
+        const bool active = context.comparing_panes || context.comparison_ready;
+        add(CmdCompareMetadata, S::PaneCompareMetadata, context.can_compare_panes,
+            active && !context.comparison_content);
+        add(CmdCompareContent, S::PaneCompareContent, context.can_compare_panes,
+            active && context.comparison_content);
+        if (active) {
+            compare.children.back().separator_after = true;
+            if (context.comparison_ready) {
+                add(CmdCompareDifferencesOnly, S::PaneCompareOnly, true, context.differences_only);
+                add(CmdCompareSelect, S::PaneCompareSelect, true);
+            }
+            add(CmdCompareClear, context.comparing_panes ? S::PaneCompareCancel : S::PaneCompareClear, true);
+        }
+        items.push_back(std::move(compare));
         auto sync = BuildCommandMenuItem(CmdDirectorySync, context);
         sync.children = BuildDirectorySyncMenu(context);
         items.push_back(std::move(sync));
@@ -511,7 +533,7 @@ std::vector<ui::FluentMenuItem> BuildGroupingMenu(ui::GroupMode mode,
 std::vector<ui::FluentMenuItem> BuildViewMenu(ui::ViewMode current_mode,
                                             std::optional<bool> flat_view,
                                             std::optional<bool> terminal_panel) {
-    auto items = ui::BuildFileViewChoices(current_mode, CmdViewBase);
+    auto items = ui::BuildFileViewChoices(current_mode, CmdViewBase, CmdPhotoViewBase);
     if (flat_view || terminal_panel) items.back().separator_after = true;
     if (flat_view) {
         auto item = Item(CmdFlatView, l10n::Get(l10n::StringId::FlatView).c_str(), L"");

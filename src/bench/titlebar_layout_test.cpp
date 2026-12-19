@@ -6,14 +6,22 @@
 #include "../ui/ui_renderer.h"
 #include "../ui/ui_compositor.h"
 #include "../ui/text_hit_ranges.h"
+#include "../ui/toolbar_layout.h"
+#include "../ui/address_search_layout.h"
 #include "surface_scroll_cases.h"
 #include "../common/localization.h"
+#include "../app/app_internal.h"
+#include "../app/tab_shortcuts.h"
+#include "../app/tab_drag.h"
+#include "../common/user_storage.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <vector>
+
+LRESULT CALLBACK WndProcImpl(HWND, UINT, WPARAM, LPARAM);
 
 namespace {
 int failures = 0;
@@ -155,6 +163,292 @@ void GeometryCases(pulse::ui::MainRenderer& renderer) {
     Check(!renderer.ScrollTabStrip(wheel_vm, wheel_width, 0.0f),
         "a zero wheel delta cannot move the strip");
 }
+
+void RailInputCases(pulse::AppState& s, const std::filesystem::path& output) {
+    using namespace pulse;
+    using Hit = ui::HitTestResult;
+    s.appPrefs.vertical_tabs = true;
+    for (int i = 0; i < 24; ++i) s.window_tabs.NewTab(app::MakeHomePath());
+    s.window_tabs.SwitchTab(0);
+    BindCurrentLayout(s);
+    auto* tab = ActiveTab(s);
+    s.hwndFilterEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 1, 1,
+        s.hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(s.hwndFilterEdit != nullptr, "create native filter EDIT");
+    for (float scale : {1.0f, 1.25f}) {
+        s.scale = scale;
+        s.renderer.SetScale(scale);
+        s.compositor.RecreateTextFormats(scale);
+        s.renderer.InvalidateTypography();
+        for (float dip : {320.0f, 624.0f}) {
+            const auto rect = D2D1::RectF(0, 0, dip * scale, 720 * scale);
+            SetWindowPos(s.hwnd, nullptr, 0, 0, static_cast<int>(rect.right), static_cast<int>(rect.bottom),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            s.compositor.Resize(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
+            auto vm = BuildVm(s, false);
+            const auto hit = [&](D2D1_RECT_F rc) {
+                return s.renderer.HitTest(vm, rect, (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2).region;
+            };
+            const auto strip = s.renderer.ComputeTabStrip(vm, rect.right);
+            Check(strip.scroll_left.top == strip.viewport.bottom && hit(strip.scroll_left) == Hit::None &&
+                hit(strip.scroll_right) == Hit::TabScrollRight, "rail starts with only forward paging enabled");
+            const auto wheel = [&](D2D1_RECT_F button, int delta, int keys) {
+                POINT point{static_cast<LONG>((button.left + button.right) / 2),
+                            static_cast<LONG>((button.top + button.bottom) / 2)};
+                ClientToScreen(s.hwnd, &point);
+                HandleMouseWheel(&s, s.hwnd, WM_MOUSEWHEEL, MAKEWPARAM(keys, delta), MAKELPARAM(point.x, point.y));
+                s.renderer.TickSurfaceScroll(ui::AnimationTimeMs() + 2000);
+                return s.renderer.ComputeTabStrip(vm, rect.right).scroll_offset;
+            };
+            const auto mode = tab->EffectiveViewMode();
+            Check(wheel(strip.scroll_left, -WHEEL_DELTA, MK_CONTROL) > 0 && !s.viewWheelTab &&
+                mode == tab->EffectiveViewMode(), "Ctrl+wheel over disabled paging moves tabs and leaves file view alone");
+            Check(hit(strip.scroll_left) == Hit::TabScrollLeft && wheel(strip.scroll_left, WHEEL_DELTA, 0) == 0 &&
+                !s.renderer.SurfaceScrollAnimating(), "wheel over enabled paging returns the tab rail to the start");
+
+            const float left = s.renderer.EffectiveSidebarWidth(rect.right);
+            const auto layout = [&](float expand) {
+                return ui::MakeToolbarLayout(rect.right, scale, s.renderer.ToolbarTop(), s.renderer.Margin(),
+                    s.renderer.NewButtonWidthPx(true), left, expand, false, 0, vm.toolbar_order);
+            };
+            const auto closed = layout(0);
+            Check(hit(closed.filter) == Hit::FilterBox && hit(closed.overflow) == Hit::ToolbarMore,
+                "collapsed filter and More both accept clicks");
+            s.pane->filter_expand = 1;
+            s.filterEditing = true;
+            const auto bar = layout(1);
+            Check(bar.has_overflow && bar.placed_commands.size() < closed.placed_commands.size() &&
+                bar.sort.left >= left && bar.group.right <= bar.filter.left,
+                "opening the filter moves commands into More and keeps both dropdowns in the toolbar");
+            for (bool filled : {false, true}) {
+                tab->filter_text = filled ? L"*.txt" : L"";
+                SetWindowTextW(s.hwndFilterEdit, tab->filter_text.c_str());
+                vm = BuildVm(s, false);
+                LayoutFilterEditor(s);
+                RECT edit{};
+                GetWindowRect(s.hwndFilterEdit, &edit);
+                MapWindowPoints(nullptr, s.hwnd, reinterpret_cast<POINT*>(&edit), 2);
+                const auto clear = s.renderer.FilterClearRect(rect, 1);
+                Check(edit.right - edit.left >= 40 * scale && edit.left >= bar.filter.left + 33 * scale &&
+                    edit.right <= bar.filter.right && (!filled || edit.right < clear.left) &&
+                    hit(clear) == (filled ? Hit::FilterClear : Hit::FilterBox) && hit(bar.overflow) == Hit::ToolbarMore,
+                    "native filter EDIT leaves the clear target and More accessible before and after input");
+            }
+            s.filterEditing = false;
+            vm = BuildVm(s, false);
+            s.compositor.Dc()->BeginDraw();
+            s.renderer.Render(vm, rect, ui::MakeTheme(scale > 1, ui::HexColor(0x0078D4)));
+            const auto file = L"filter-" + std::to_wstring(static_cast<int>(dip)) + L"-" +
+                std::to_wstring(static_cast<int>(scale * 100)) + L".png";
+            Check(SUCCEEDED(s.compositor.Dc()->EndDraw()) && s.compositor.SaveSnapshot((output / file).c_str()),
+                "save expanded filter and rail paging controls");
+            tab->filter_text.clear();
+            s.pane->filter_expand = 0;
+        }
+    }
+    if (s.hwndFilterEdit) DestroyWindow(s.hwndFilterEdit);
+    s.hwndFilterEdit = nullptr;
+}
+
+void VerticalTabs() {
+    using namespace pulse;
+    using Hit = ui::HitTestResult;
+    const auto output = std::filesystem::absolute(L"bench_data/vertical-tabs");
+    std::filesystem::create_directories(output);
+    storage::OverrideDefaultRootForTesting((output / L"profile").wstring());
+    auto owned = std::make_unique<AppState>();
+    auto& s = *owned;
+    s.isolatedTest = s.shot.active = true;
+    s.appPrefs.persist = s.places.persist = s.ctxMenuPrefs.persist = s.searchHistory.persist = false;
+    s.hwnd = CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"Vertical tabs", WS_POPUP,
+        -30000, -30000, 1100, 720, nullptr, nullptr, nullptr, nullptr);
+    if (!s.hwnd || !s.compositor.Init(s.hwnd)) {
+        Check(false, "vertical tab compositor initialized");
+        if (s.hwnd) DestroyWindow(s.hwnd);
+        return;
+    }
+    s.scale = 1.0f;
+    s.compositor.RecreateTextFormats(s.scale);
+    s.renderer.SetCompositor(&s.compositor);
+    s.renderer.SetScale(s.scale);
+    if (!s.compositor.TextFormat() || !s.compositor.TabFormat() || !s.compositor.IconFormat()) {
+        Check(false, "initialize text formats before rendering the settings page");
+        s.renderer.SetCompositor(nullptr);
+        DestroyWindow(s.hwnd);
+        s.hwnd = nullptr;
+        return;
+    }
+    s.settings.BindUi(s.appPrefs, s.ctxMenuPrefs, s.index, s.networkIndex, {});
+    Check(!s.appPrefs.vertical_tabs, "horizontal by default");
+    s.settings.ToggleUi(49);
+    app::AppPrefs restored;
+    Check(restored.FromJson(s.appPrefs.ToJson()) && restored.vertical_tabs,
+        "vertical preference round trips through the settings controller");
+    for (int i = 0; i < 4; ++i) s.window_tabs.NewTab(app::MakeHomePath());
+    s.window_tabs.SwitchTab(0);
+    BindCurrentLayout(s);
+    const auto initial = BuildVm(s, false);
+    const float width = static_cast<float>(s.compositor.Width());
+    D2D1_RECT_F first{};
+    Check(s.renderer.VerticalTabs() && s.renderer.TabItemRect(initial, width, 0, &first),
+        "production model configures vertical geometry");
+    const auto* moved = s.window_tabs.items.front().get();
+    const LONG y = static_cast<LONG>((first.top + first.bottom) * 0.5f);
+    s.tabDrag = {.pending = true, .index = 0, .press = {30, y}};
+    UpdateTabDrag(s, 30, y + 5);
+    UpdateTabDrag(s, 30, y + 38);
+    CommitTabDrag(s);
+    CancelTabDrag(s);
+    Check(s.window_tabs.items[1].get() == moved && s.window_tabs.active == 1,
+        "vertical drag reorders by Y and preserves active identity");
+    const auto target = app::TabShortcutTarget(s.window_tabs, false);
+    Check(target && *target == 2, "keyboard traversal follows reordered tabs");
+    if (target) SwitchTab(s, *target);
+    D2D1_RECT_F third{};
+    auto vm = BuildVm(s, false);
+    const auto bounds = D2D1::RectF(0, 0, width, static_cast<float>(s.compositor.Height()));
+    const bool found = s.renderer.TabItemRect(vm, width, 2, &third);
+    const auto hit = s.renderer.HitTest(vm, bounds, third.right - 12, third.top + 16);
+    Check(found && hit.region == Hit::TabClose && hit.index == 2, "close targets the visible row");
+    if (hit.region == Hit::TabClose) CloseLayoutTab(s, hit.index);
+    Check(s.window_tabs.items.size() == 3, "vertical close removes only the requested tab");
+    s.window_tabs.NewTab(app::MakeSettingsPath(app::SettingsController::PageName(7)));
+    s.settings.SelectPage(7);
+    BindCurrentLayout(s);
+    vm = BuildVm(s, false);
+    D2D1_RECT_F survivor{}, added{};
+    Check(s.renderer.TabItemRect(vm, width, 2, &survivor) &&
+        s.renderer.TabItemRect(vm, width, 3, &added) && survivor.bottom <= added.top,
+        "opening a tab immediately after closing another keeps their rows distinct");
+    const auto controls = s.renderer.SettingsControls(vm, bounds);
+    const auto toggle = std::find_if(controls.begin(), controls.end(), [](const auto& control) {
+        return control.region == Hit::SettingsToggle && control.index == 49;
+    });
+    Check(toggle != controls.end() && vm.vertical_tabs && vm.settings_page == 7,
+        "vertical toggle appears in keyboard navigation on Tabs and windows");
+    if (toggle != controls.end()) {
+        const auto rc = toggle->control_bounds;
+        const auto pointer = s.renderer.HitTest(vm, bounds, (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
+        Check(pointer.region == Hit::SettingsToggle && pointer.index == toggle->index,
+            "vertical toggle pointer and keyboard target agree");
+    }
+    s.compositor.Dc()->BeginDraw();
+    s.renderer.Render(vm, bounds, ui::MakeTheme(false, ui::HexColor(0x0078D4)));
+    Check(SUCCEEDED(s.compositor.Dc()->EndDraw()), "render production vertical setting");
+    Check(s.compositor.SaveSnapshot((output / L"settings.png").c_str()), "save production vertical setting");
+    s.settings.ToggleUi(49);
+    vm = BuildVm(s, false);
+    Check(!s.renderer.VerticalTabs() && s.renderer.TabItemRect(vm, width, 0, &first) &&
+        first.bottom <= s.renderer.TitleBarHeight(), "turning off restores horizontal geometry");
+
+    s.renderer.ReleaseHiddenWindowResources();
+    SetWindowLongPtrW(s.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&s));
+    s.hwndAddressEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 1, 1,
+        s.hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(s.hwndAddressEdit != nullptr, "create native caption EDIT");
+    for (const float scale : {1.0f, 1.25f}) {
+        s.scale = scale;
+        s.compositor.RecreateTextFormats(scale);
+        s.renderer.SetScale(scale);
+        s.renderer.InvalidateTypography();
+        for (const float dip : {320.0f, 480.0f, 960.0f, 1100.0f}) {
+            const auto rect = D2D1::RectF(0, 0, dip * scale, 720 * scale);
+            SetWindowPos(s.hwnd, nullptr, 0, 0, static_cast<int>(rect.right), static_cast<int>(rect.bottom),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            s.compositor.Resize(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
+            const bool rail = dip < 1000;
+            for (const bool dark : {false, true}) {
+                l10n::SetLanguage(dark ? L"en-US" : L"zh-CN");
+                auto view = MakeView(24, true, true);
+                view.dark = dark;
+                s.renderer.SetVerticalTabs(view, rect.bottom);
+                const auto normal_sidebar = s.renderer.SidebarRect(rect.right, rect.bottom);
+                const auto normal_content = s.renderer.ContentRect(rect.right, rect.bottom);
+                view.vertical_tabs = true;
+                view.tabs.back().active = false;
+                view.tabs[3].active = true;
+                s.renderer.SetVerticalTabs(view, rect.bottom);
+                const auto strip = s.renderer.ComputeTabStrip(view, rect.right);
+                const auto sidebar = s.renderer.SidebarRect(rect.right, rect.bottom);
+                const auto content = s.renderer.ContentRect(rect.right, rect.bottom);
+                const auto tray = s.renderer.StagingTrayRect(view, rect.right, rect.bottom);
+                Check(strip.scroll_max > 0 && strip.viewport.right <= sidebar.left &&
+                    sidebar.top == normal_sidebar.top && sidebar.bottom == normal_sidebar.bottom &&
+                    tray.left >= sidebar.left && tray.right > tray.left && tray.right <= sidebar.right &&
+                    strip.scroll_right.bottom <= rect.bottom - 28 * scale &&
+                    CaptionHits(s.renderer, view, rect, scale),
+                    "tab column leaves the navigation list, staging tray and caption controls intact");
+                auto center = [&](D2D1_RECT_F rc) {
+                    return s.renderer.HitTest(view, rect, (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
+                };
+                Check(center(s.renderer.SidebarHomeRect(rect.right)).region == Hit::HomeButton &&
+                    center(s.renderer.SidebarSettingsRect(rect.right, rect.bottom)).region == Hit::SettingsButton,
+                    "Home and Settings remain in their own column");
+                const auto nav = s.renderer.NavigationBar(rect.right);
+                Check(content.top == normal_content.top - 44 * scale &&
+                    nav.address.left >= sidebar.left && nav.address.right > nav.address.left &&
+                    nav.operations.right <= rect.right - 138 * scale &&
+                    nav.address.bottom <= s.renderer.TitleBarHeight() &&
+                    center(nav.search).region == Hit::AddressSearch &&
+                    center(nav.operations).region == Hit::OperationCenter,
+                    "caption navigation frees one full row above the file pane");
+                const auto commands = ui::MakeToolbarLayout(rect.right, scale, s.renderer.ToolbarTop(),
+                    s.renderer.Margin(), 32 * scale, sidebar.right);
+                Check(commands.overflow.top >= s.renderer.TitleBarHeight() &&
+                    commands.overflow.bottom < content.top && center(commands.overflow).region == Hit::ToolbarMore,
+                    "command row moved with drawing, menu anchor and pointer hit");
+                s.hitTestVm = view;
+                s.hitTestVmWidth = s.compositor.Width();
+                s.hitTestVmHeight = s.compositor.Height();
+                s.hitTestVmValid = true;
+                auto frame_hit = [&](float x, float y) {
+                    POINT point{static_cast<LONG>(x), static_cast<LONG>(y)};
+                    ClientToScreen(s.hwnd, &point);
+                    return WndProcImpl(s.hwnd, WM_NCHITTEST, 0, MAKELPARAM(point.x, point.y));
+                };
+                Check(frame_hit(sidebar.left + 6 * scale, 24 * scale) == HTCAPTION &&
+                    frame_hit(nav.address.left + 4 * scale, 24 * scale) == HTCLIENT &&
+                    frame_hit(nav.search.left + 4 * scale, 24 * scale) == HTCLIENT,
+                    "window drags from the caption gap and keeps both fields interactive");
+                s.addressPathAnimation = s.addressSearchAnimation = 1.0f;
+                for (const bool search : {false, true}) {
+                    view.address_editing = true;
+                    view.address_searching = s.addressSearching = search;
+                    const auto field = search ? ui::LayoutAddressSearch(nav.expanded_search, scale).input : nav.address;
+                    LayoutAddressEditor(s);
+                    RECT edit{};
+                    GetWindowRect(s.hwndAddressEdit, &edit);
+                    MapWindowPoints(nullptr, s.hwnd, reinterpret_cast<POINT*>(&edit), 2);
+                    Check(edit.left >= field.left - 1 && edit.right <= field.right + 1 &&
+                        edit.top >= field.top - 1 && edit.bottom <= field.bottom + 1 &&
+                        edit.right > edit.left && center(field).region == (search ? Hit::AddressSearchInput : Hit::AddressBar),
+                        "native path and search EDIT stay inside caption fields");
+                }
+                s.addressSearching = view.address_searching = view.address_editing = false;
+                D2D1_RECT_F chip{}, row{};
+                Check(s.renderer.TabGroupChipRect(view, rect.right, 0, &chip) && center(chip).region == Hit::TabGroup &&
+                    s.renderer.TabItemRect(view, rect.right, 3, &row) && center(row).index == 3 &&
+                    center(strip.new_button).region == Hit::TabNew && center(strip.scroll_right).region == Hit::TabScrollRight,
+                    "group, active row, new tab and overflow use their drawn rectangles");
+                Check(s.renderer.HitTest(view, rect, row.right - 8 * scale, row.top + 12 * scale).region ==
+                    (rail ? Hit::Tab : Hit::TabClose), "icon rail has no invisible close target");
+                s.compositor.Dc()->BeginDraw();
+                s.renderer.Render(view, rect, ui::MakeTheme(dark, ui::HexColor(0x0078D4)));
+                Check(SUCCEEDED(s.compositor.Dc()->EndDraw()), "render vertical tab fixture");
+                const auto name = std::to_wstring(static_cast<int>(dip)) + L"-" +
+                    std::to_wstring(static_cast<int>(scale * 100)) + (dark ? L"-dark.png" : L"-light.png");
+                Check(s.compositor.SaveSnapshot((output / name).c_str()), "save vertical tab fixture");
+            }
+        }
+    }
+    SetWindowLongPtrW(s.hwnd, GWLP_USERDATA, 0);
+    if (s.hwndAddressEdit) DestroyWindow(s.hwndAddressEdit);
+    s.hwndAddressEdit = nullptr;
+    RailInputCases(s, output);
+    s.renderer.SetCompositor(nullptr);
+    DestroyWindow(s.hwnd);
+    s.hwnd = nullptr;
+}
 }
 
 int main(int argc, char** argv) {
@@ -192,6 +486,11 @@ int main(int argc, char** argv) {
     }
     OleInitialize(nullptr);
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
+    if (argc == 2 && std::strcmp(argv[1], "--vertical-tabs") == 0) {
+        VerticalTabs();
+        OleUninitialize();
+        return failures ? 1 : 0;
+    }
     ui::MainRenderer renderer;
     if (argc == 2 && std::strcmp(argv[1], "--details-panel") == 0) {
         renderer.SetDetailsPanelVisible(true);

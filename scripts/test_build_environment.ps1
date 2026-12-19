@@ -38,13 +38,21 @@ function Build-Probe([string]$Label, [string[]]$Extra = @(), [int]$Expected = 0,
     Check ($exit -eq $Expected) "$Label returns expected exit code $Expected"
     return Get-Content -LiteralPath $log -Raw
 }
-$null = Build-Probe 'probe-first' @('-Configure','-Clean')
+$null = Build-Probe 'probe-first' @('-Configure','-Clean','-CMakeArgs','-DCMAKE_TRY_COMPILE_CONFIGURATION=Release')
 $output = & (Join-Path $build 'env_probe.exe')
 Check ($output -eq '1') 'first executable contains the initial header value'
 $log = Build-Probe 'probe-no-change'
 Check ($log -match 'no work to do' -and $log -notmatch 'recovering|premature end') 'unchanged project needs no compilation and has no damaged-cache warning'
+# Replay the path records after the 16-byte Ninja deps v4 header. The
+# duplicate ID used to invalidate all dependencies written after it.
+$deps = Join-Path $build '.ninja_deps'
+$bytes = [IO.File]::ReadAllBytes($deps)
+Check ([BitConverter]::ToInt32($bytes, 12) -eq 4) 'probe uses the expected Ninja dependency format'
+$stream = [IO.File]::Open($deps, 'Append', 'Write', 'None')
+try { $stream.Write($bytes, 16, $bytes.Length - 16) } finally { $stream.Dispose() }
 [IO.File]::WriteAllText((Join-Path $source $header), "#define PROBE_VALUE 2`n", $utf8)
 $log = Build-Probe 'probe-header-change'
+Check ($log -match 'Recompacting damaged Ninja') 'a repeated dependency ID triggers repair before compiling'
 $output = & (Join-Path $build 'env_probe.exe')
 Check ($output -eq '2') 'changing a non-ASCII header recompiles the actual executable'
 Check ($log -match 'Building CXX object') 'header change schedules a real object compilation'

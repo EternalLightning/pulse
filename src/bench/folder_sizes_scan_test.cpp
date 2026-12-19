@@ -7,11 +7,13 @@
 #include "../fs/fs_enum.h"
 #include "../common/json_utils.h"
 #include "../common/utf8_file.h"
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <condition_variable>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -30,12 +32,11 @@ bool MakeJunction(const std::wstring& link, const std::wstring& target) {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
     using namespace pulse::app;
     namespace fs = std::filesystem;
     const auto root = fs::current_path() / L"bench_data" /
         (L"folder-size-scan-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-    fs::create_directories(root / L"nested" / L"child"); fs::create_directory(root / L"empty");
     auto write = [](const fs::path& path, size_t bytes) {
         std::ofstream file(fs::path(pulse::fs::NormalizePath(path.wstring())), std::ios::binary | std::ios::trunc);
         file << std::string(bytes, 'x'); return file.good();
@@ -44,6 +45,32 @@ int main() {
     auto check = [&](bool ok, const char* label) {
         std::cout << (ok ? "[PASS] " : "[FAIL] ") << label << std::endl; failures += !ok;
     };
+    {
+        using Clock = std::chrono::steady_clock;
+        FolderSizes sizes;
+        sizes.SetIndexEnabled(false);
+        std::vector<FolderSizeRequest> requests;
+        for (int i = 10000; i < 20000; ++i)
+            requests.push_back({(root / std::to_wstring(i)).wstring()});
+        const auto start = Clock::now();
+        sizes.Sync(requests, {}, false);
+        const auto built = Clock::now();
+        sizes.Sync({}, {}, false);
+        const auto cleared = Clock::now();
+        std::cout << "[INFO] 10000 folder requests, automatic scans and index disabled, sync "
+                  << std::chrono::duration<double, std::milli>(built - start).count() << " ms, clear "
+                  << std::chrono::duration<double, std::milli>(cleared - built).count() << " ms\n";
+        // Invalidation marks only cached paths. With all requests released this starts no scans.
+        sizes.Invalidate(root.wstring());
+        bool correct = true;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            const bool retained = sizes.Get(requests[i].path).state == FolderSizeState::Calculating;
+            correct &= retained == (i >= requests.size() - 4096);
+        }
+        check(correct, "releasing a large scope retains the newest 4096 folders in cache key order for ties");
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--cache-only") return failures ? 1 : 0;
+    fs::create_directories(root / L"nested" / L"child"); fs::create_directory(root / L"empty");
     auto wait = [](auto ready) {
         const auto deadline = GetTickCount64() + 10000;
         while (!ready() && GetTickCount64() < deadline) Sleep(10);

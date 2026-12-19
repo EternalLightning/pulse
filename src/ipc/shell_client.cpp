@@ -37,6 +37,11 @@ ShellClient& ShellClient::Instance() {
     return inst;
 }
 
+ShellClient& ShellClient::TransferInstance() {
+    static ShellClient client(true);
+    return client;
+}
+
 ShellClient::CallbackOwner::~CallbackOwner() {
     client->ReleaseOwner(*this);
 }
@@ -188,6 +193,7 @@ bool ShellClient::SpawnChild() {
     child_chinese_ = language == l10n::Language::ZhCN;
     cmd += L' ';
     cmd += l10n::LanguageId(language);
+    if (transfer_) cmd += L" --transfer";
 
     STARTUPINFOW si{ sizeof(si) };
     si.dwFlags = STARTF_FORCEOFFFEEDBACK; // background helper: no AppStarting cursor
@@ -217,7 +223,7 @@ bool ShellClient::EnsureConnected() {
         RetireConnection();
     }
 
-    std::wstring name = PipeNameFor(GetCurrentProcessId());
+    std::wstring name = PipeNameFor(GetCurrentProcessId(), transfer_);
     if (!child_started_ && !SpawnChild()) return false;
     HANDLE h = INVALID_HANDLE_VALUE;
     // WaitNamedPipe returns ERROR_FILE_NOT_FOUND before the child creates its

@@ -26,9 +26,14 @@ constexpr FolderSortMode FolderSortModeFromInt(int value) noexcept {
 
 bool EntryLess(const fs::DirEntry& a, const fs::DirEntry& b,
                SortColumn col, SortDirection dir, std::wstring_view parent = {});
+struct EntrySortSize {
+    uint64_t bytes;
+    bool known;
+};
 // Capture the preference once per sort; comparators must not read mutable state.
 bool EntryLess(const fs::DirEntry& a, const fs::DirEntry& b,
                SortColumn col, SortDirection dir, FolderSortMode folders,
-               std::wstring_view parent = {}, bool flat = false);
+               std::wstring_view parent = {}, bool flat = false, const SecondarySort& secondary = {},
+               const EntrySortSize* left_size = nullptr, const EntrySortSize* right_size = nullptr);
 
 } // namespace pulse::model

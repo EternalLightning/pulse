@@ -44,6 +44,8 @@ struct WorkItem {
     fs::SnapshotPtr source_snapshot;
     std::shared_ptr<DirectoryWork> directory_work;
     bool flat = false;
+    model::SecondarySort secondary_sort;
+    fs::SnapshotPtr refresh_baseline; // Already displayed, unlike a cache-first result.
 };
 
 struct WorkResult {
@@ -69,6 +71,7 @@ struct WorkResult {
     uint64_t cache_unix = 0;
     bool image_folder = false;
     bool flat = false;
+    model::SecondarySort secondary_sort;
 };
 
 using ResultCallback = std::function<void(WorkResult)>;
@@ -87,19 +90,20 @@ public:
     // Returns the assigned generation, or 0 when the pool cannot accept work.
     uint64_t Refresh(const std::wstring& path, ui::SortColumn col, ui::SortDirection dir,
                      FolderSortMode folders = FolderSortMode::FoldersFirst,
-                     fs::SnapshotPtr cached = {}, uint64_t flat_view_id = 0);
+                     fs::SnapshotPtr cached = {}, uint64_t flat_view_id = 0, model::SecondarySort secondary = {},
+                     fs::SnapshotPtr refresh_baseline = {});
 
     // Follow an active directory enumeration for the new sort (borrowing an
     // identical live projection), or reorder supplied facts without enumeration.
     uint64_t Project(const std::wstring& path, fs::SnapshotPtr facts, ui::SortColumn col,
                      ui::SortDirection dir, FolderSortMode folders = FolderSortMode::FoldersFirst,
-                     uint64_t flat_view_id = 0);
+                     uint64_t flat_view_id = 0, model::SecondarySort secondary = {});
 
     uint64_t LoadPaths(const std::wstring& view_path, std::vector<std::wstring> paths,
                        ui::SortColumn col, ui::SortDirection dir,
                        bool preserve_order = false,
                        std::vector<uint64_t> display_times = {},
-                       FolderSortMode folders = FolderSortMode::FoldersFirst);
+                       FolderSortMode folders = FolderSortMode::FoldersFirst, model::SecondarySort secondary = {});
 
     // Tasks must own their inputs; they cannot retain the pool or UI objects.
     enum class IoLane { Provider, Local };

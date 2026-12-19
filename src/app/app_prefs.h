@@ -43,6 +43,7 @@ struct AppPrefs {
     bool show_status_performance = false;
     bool text_compare_enabled = true;
     bool show_pinned_tab_names = true;
+    bool vertical_tabs = false;
     bool new_tab_home = true;
     model::HomeQuickAccessPrefs home_quick_access;
     ExternalOpenMode external_open_mode = ExternalOpenMode::ReuseOpenedLocation;
@@ -51,7 +52,7 @@ struct AppPrefs {
     bool list_zebra_rows = true;
     bool list_size_bar = false;
     bool auto_folder_size = true;
-    int image_folder_view = 1; // Details, large icons, extra large icons
+    int image_folder_view = 1; // Details, large icons, extra large icons, photos
     // 0 folders first, 1 follow the sort direction, 2 mixed with files
     int folder_sort_mode = 0;
     FolderViewPrefs folder_views;

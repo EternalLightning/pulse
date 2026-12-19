@@ -33,7 +33,7 @@ ui::ConfirmDialogSpec BuildPermissionOperationConfirmationSpec(const ops::OpStat
 void PumpPermissionOperationPrompt(AppState& state) {
     if (state.exit_requested || state.permissionOperationPromptActive ||
         state.lockedOperationPromptActive || !IsWindow(state.hwnd)) return;
-    const auto status = state.ops.Status();
+    const auto status = state.ops.PendingRetry();
     if (status.active || status.phase != ops::OpPhase::Failed ||
         !status.elevation_retry_available || status.lock_retry_available || !status.lock_owners.empty() ||
         !status.task_id || status.task_id == state.permissionOperationPromptedTaskId ||

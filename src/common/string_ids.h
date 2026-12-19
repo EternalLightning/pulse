@@ -248,6 +248,7 @@
 #define IDS_VIEW_DETAILS                1240
 #define IDS_VIEW_TILES                  1241
 #define IDS_VIEW_CONTENT                1242
+#define IDS_VIEW_PHOTOS                 5960
 #define IDS_DETAILS_PANE                1243
 #define IDS_SHOW_ALL_RESULTS            1244
 #define IDS_HISTORY_PATH                1245
@@ -443,6 +444,8 @@
 #define IDS_SETTINGS_SHOW_HIDDEN_DESC 1445
 #define IDS_PINNED_NAMES 1452
 #define IDS_PINNED_NAMES_DESC 1453
+#define IDS_VERTICAL_TABS 6020
+#define IDS_VERTICAL_TABS_DESC 6021
 #define IDS_TAB_RENAME 1454
 #define IDS_TAB_NAME_HINT 1455
 #define IDS_TAB_NAME_SAVE 1456
@@ -1210,6 +1213,29 @@
 #define IDS_SHELL_CONTROL_PANEL                                        3258
 #define IDS_SHELL_APPLICATIONS                                         3259
 
+#define IDS_PANE_COMPARE                                                      5920
+#define IDS_PANE_COMPARE_METADATA                                             5921
+#define IDS_PANE_COMPARE_CONTENT                                              5922
+#define IDS_PANE_COMPARE_ONLY                                                 5923
+#define IDS_PANE_COMPARE_SELECT                                               5924
+#define IDS_PANE_COMPARE_CLEAR                                                5925
+#define IDS_PANE_COMPARE_CANCEL                                               5926
+#define IDS_PANE_COMPARE_RUNNING                                              5927
+#define IDS_PANE_COMPARE_SUMMARY                                              5928
+#define IDS_PANE_COMPARE_FAILED                                               5929
+#define IDS_PANE_COMPARE_EMPTY                                                5930
+#define IDS_PANE_ONLY_LEFT                                                    5931
+#define IDS_PANE_ONLY_RIGHT                                                   5932
+#define IDS_PANE_NEWER                                                        5933
+#define IDS_PANE_OLDER                                                        5934
+#define IDS_PANE_SIZE_DIFF                                                    5935
+#define IDS_PANE_TYPE_DIFF                                                    5936
+#define IDS_PANE_DATA_DIFF                                                    5937
+#define IDS_PANE_UNCHECKED                                                    5938
+#define IDS_PANE_NAME_CLASH                                                   5939
+#define IDS_PANE_BOTH_FOLDERS                                                 5940
+#define IDS_PANE_EQUAL                                                        5941
+#define IDS_PANE_MATCH                                                        5942
 #define IDS_LINKED_BROWSING                                               5700
 #define IDS_LINKED_FOLDER_MISSING_FORMAT                                  5701
 #define IDS_DIRECTORY_SYNC                                                5702
@@ -1279,7 +1305,7 @@
 #define IDS_DELETE_REASON_REMOVABLE 5820
 #define IDS_PREVIEW_PROPERTY_BITRATE 5821
 #define IDS_PREVIEW_PROPERTY_SAMPLE_RATE 5822
-#define IDS_LOCALIZATION_LAST 5822
+#define IDS_LOCALIZATION_LAST 6021
 
 #endif
 

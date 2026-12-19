@@ -22,6 +22,7 @@ struct ColumnRowsProjection {
     bool show_protected;
     ui::SortColumn sort_column;
     ui::SortDirection sort_direction;
+    model::SecondarySort secondary_sort;
     FolderSortMode folder_sort;
     std::shared_ptr<const std::vector<int>> rows;
     int highlight_row = -1;
@@ -73,16 +74,22 @@ std::wstring SelectedFolder(const app::Tab& tab) {
     return {};
 }
 
+app::FolderSortPrefs ListingSort(const app::Tab& tab) {
+    return {tab.sort_column, tab.sort_direction, tab.secondary_sort};
+}
+
 void RequestColumn(AppState& s, const app::Tab& tab, app::ColumnStripColumn& col) {
     col.requested = true;
     col.error = false;
+    col.request_sort = ListingSort(tab);
+    col.request_folder_sort = app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode);
     // A pane already loading this folder owns the refresh. Do not consume the
     // store's dirty marker: its completion still needs to see a watch retry.
     uint64_t shared = 0;
     ForEachPane(s, [&](app::Pane& pane) {
         const app::Tab* other = pane.ActiveTab();
         if (shared == 0 && other && other->pending_generation != 0 &&
-            other->sort_column == tab.sort_column && other->sort_direction == tab.sort_direction &&
+            ListingSort(*other) == col.request_sort &&
             SamePath(other->current_path, col.path)) {
             shared = other->pending_generation;
         }
@@ -100,8 +107,8 @@ void RequestColumn(AppState& s, const app::Tab& tab, app::ColumnStripColumn& col
         return;
     }
     if (!col.snapshot) col.snapshot = s.store.Peek(col.path);
-    col.generation = s.worker.Refresh(col.path, tab.sort_column, tab.sort_direction,
-                                     app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode));
+    col.generation = s.worker.Refresh(col.path, col.request_sort.column, col.request_sort.direction,
+                                     col.request_folder_sort, {}, 0, col.request_sort.secondary);
     if (!col.generation) {
         col.applied_generation = (std::max)(col.applied_generation, s.worker.ResultWatermark());
         col.error = true;
@@ -125,7 +132,8 @@ void RebuildRows(AppState& s, app::ColumnStripColumn& col, const app::Tab& tab,
         col.highlight_row = -1;
     }
     const bool reuse_rows = col.rows && col.rows_sort_column == tab.sort_column &&
-        col.rows_sort_direction == tab.sort_direction && col.rows_folder_sort == folders;
+        col.rows_sort_direction == tab.sort_direction && col.rows_secondary_sort == tab.secondary_sort &&
+        col.rows_folder_sort == folders;
     if (reuse_rows && col.rows_highlight_name == col.highlight_name) {
         col.pending_rows.reset();
         return;
@@ -152,6 +160,7 @@ void RebuildRows(AppState& s, app::ColumnStripColumn& col, const app::Tab& tab,
         col.rows_show_protected = result->show_protected;
         col.rows_sort_column = result->sort_column;
         col.rows_sort_direction = result->sort_direction;
+        col.rows_secondary_sort = result->secondary_sort;
         col.rows_folder_sort = result->folder_sort;
         col.rows_highlight_name = std::move(result->highlight);
         col.highlight_row = result->highlight_row;
@@ -160,7 +169,7 @@ void RebuildRows(AppState& s, app::ColumnStripColumn& col, const app::Tab& tab,
     if (pending && pending->snapshot == col.snapshot && pending->highlight == col.highlight_name &&
         pending->show_hidden == tab.show_hidden_files && pending->show_protected == tab.show_protected_os_files &&
         pending->sort_column == tab.sort_column && pending->sort_direction == tab.sort_direction &&
-        pending->folder_sort == folders) {
+        pending->secondary_sort == tab.secondary_sort && pending->folder_sort == folders) {
         if (pending->ready.load(std::memory_order_acquire)) publish();
         return;
     }
@@ -172,11 +181,12 @@ void RebuildRows(AppState& s, app::ColumnStripColumn& col, const app::Tab& tab,
     job.show_protected = tab.show_protected_os_files;
     job.sort_column = tab.sort_column;
     job.sort_direction = tab.sort_direction;
+    job.secondary_sort = tab.secondary_sort;
     job.folder_sort = folders;
     const std::weak_ptr<app::ColumnRowsProjection> target = col.pending_rows;
     auto work = [target, snapshot = job.snapshot, path = col.path, highlight = job.highlight,
                     visibility = model::FileVisibility{job.show_hidden, job.show_protected},
-                    column = job.sort_column, direction = job.sort_direction, folders,
+                    column = job.sort_column, direction = job.sort_direction, folders, secondary = job.secondary_sort,
                     rows = reuse_rows ? col.rows : nullptr]() mutable {
         if (target.expired()) return false;
         int highlight_row = -1;
@@ -195,7 +205,7 @@ void RebuildRows(AppState& s, app::ColumnStripColumn& col, const app::Tab& tab,
                 const auto less = [&](int a, int b) {
                     if ((++comparisons & 8191) == 0 && target.expired()) throw Cancelled{};
                     return app::EntryLess(entries[static_cast<size_t>(a)], entries[static_cast<size_t>(b)],
-                        column, direction, folders, path);
+                        column, direction, folders, path, false, secondary);
                 };
                 if (!std::is_sorted(filtered->begin(), filtered->end(), less))
                     std::sort(filtered->begin(), filtered->end(), less);
@@ -521,16 +531,20 @@ uint64_t SharedColumnStripGeneration(AppState& s, const std::wstring& path,
                                     const app::Tab* excluding, uint64_t generation) {
     uint64_t shared = 0;
     const auto consider = [&](const app::ColumnStripColumn& col) {
-        if (col.requested && col.generation && SamePath(col.path, path) &&
-            (!generation || col.generation == generation))
-            shared = (std::max)(shared, col.generation);
+        if (!col.requested || !col.generation || !SamePath(col.path, path)) return;
+        // Cancellation checks ownership even if the column has since been re-sorted.
+        if (generation) {
+            if (col.generation != generation) return;
+        } else if (excluding && (col.request_sort != ListingSort(*excluding) ||
+                   col.request_folder_sort != app::FolderSortModeFromInt(s.appPrefs.folder_sort_mode))) {
+            return;
+        }
+        shared = (std::max)(shared, col.generation);
     };
     ForEachPane(s, [&](app::Pane& pane) {
         const auto* tab = pane.ActiveTab();
         if (!tab || tab == excluding || !Eligible(*tab) ||
             tab->column_strip.for_path != tab->current_path) return;
-        if (!generation && excluding && (tab->sort_column != excluding->sort_column ||
-            tab->sort_direction != excluding->sort_direction)) return;
         for (const auto& col : tab->column_strip.ancestors) consider(col);
         consider(tab->column_strip.child);
     });

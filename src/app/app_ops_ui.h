@@ -18,7 +18,7 @@ void RestoreSelected(AppState& s);
 void EmptyRecycleBin(AppState& s);
 void CollectToTray(AppState& s, bool move_intent);
 void ShowBatchRename(AppState& s);
-void PinAndShowOperationWindow(AppState& s);
+void PinAndShowOperationWindow(AppState& s, uint64_t task_id = 0);
 void EnsureOperationWindow(AppState& s);
 void InitializeOperationCenter(AppState& s);
 void ToggleOperationCenter(AppState& s);

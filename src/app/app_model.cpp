@@ -5,6 +5,7 @@
 
 // app_model.cpp
 #include "app_model.h"
+#include "../fs/pane_comparison.h"
 #include "cloud_root_catalog.h"
 #include "network_sidebar.h"
 #include "search_query.h"
@@ -48,9 +49,10 @@ struct PaneProjection {
         model::DisplayAliasSnapshot aliases;
         ui::FileGrouping grouping;
         unsigned day;
+        std::shared_ptr<const fs::PaneDifferences> differences;
 
         bool SameVisibility(const Key& other) const {
-            return snapshot == other.snapshot && path == other.path &&
+            return snapshot == other.snapshot && path == other.path && differences == other.differences &&
                 show_hidden == other.show_hidden && show_protected == other.show_protected;
         }
 
@@ -254,6 +256,11 @@ fs::SnapshotPtr Tab::PrepareEntrySnapshot(fs::SnapshotPtr fresh,
 }
 
 void Tab::SetSnapshot(fs::SnapshotPtr value) {
+    if (!value) snapshot_provisional = false;
+    if (value != snapshot) {
+        comparison.reset();
+        differences_only = false;
+    }
     snapshot = std::move(value);
     selection_size_cache.revision = UINT64_MAX;
     view_cache_snapshot.reset();
@@ -292,6 +299,7 @@ bool Tab::WaitingForFileGroupProjection() const {
 bool Tab::EntryVisible(int index) const {
     if(index < 0 || static_cast<size_t>(index) >= EntryCount()) return false;
     if(content_results) return true;
+    if (differences_only && (!comparison || !comparison->Include(static_cast<size_t>(index)))) return false;
     if (file_groups.HasCollapsedGroups() && EffectiveViewMode() == ui::ViewMode::Details) {
         if (WaitingForFileGroupProjection()) return false;
         const auto& rows = view_projection->rows;
@@ -952,19 +960,34 @@ void LayoutSplitTree(const SplitContainer& node, const D2D1_RECT_F& bounds, floa
         return;
     }
     const float g = std::max(0.0f, gap);
+    // Keep the ordinary splitter at the centre of the comparison card. Inset
+    // its parent for both layout and drag, leaving the minimum pane width intact.
+    auto parent = bounds;
+    if (node.orientation == SplitOrientation::Vertical && node.first && node.second &&
+        node.first->pane && node.second->pane &&
+        node.first->pane->view.comparison && node.second->pane->view.comparison) {
+        const float scale = g / 8.0f;
+        const float width = bounds.right - bounds.left;
+        const float full = (l10n::effective_language() == l10n::Language::ZhCN ? 132.0f : 180.0f) * scale;
+        const float strip = std::min({full, width * 0.23f,
+            std::max(48.0f * scale, width - 360.0f * scale)});
+        const float inset = std::max(0.0f, std::round((strip - g) * 0.5f));
+        parent.left += inset;
+        parent.right -= inset;
+    }
     const float span = (node.orientation == SplitOrientation::Vertical)
-        ? std::max(0.0f, bounds.right - bounds.left - g)
+        ? std::max(0.0f, parent.right - parent.left - g)
         : std::max(0.0f, bounds.bottom - bounds.top - g);
-    const float ratio = ClampSplitRatio(node.ratio, bounds, node.orientation, gap);
+    const float ratio = ClampSplitRatio(node.ratio, parent, node.orientation, gap);
     D2D1_RECT_F a = bounds;
     D2D1_RECT_F b = bounds;
     D2D1_RECT_F hit = bounds;
     if (node.orientation == SplitOrientation::Vertical) {
         const float mid = bounds.left + span * ratio;
         a.right = mid;
-        b.left = mid + g;
+        b.left = parent.left + span * ratio + (bounds.right - parent.right) + g;
         const float hitHalf = std::max(g, 8.0f) * 0.5f;
-        const float center = mid + g * 0.5f;
+        const float center = (a.right + b.left) * 0.5f;
         hit.left = center - hitHalf;
         hit.right = center + hitHalf;
     } else {
@@ -980,7 +1003,7 @@ void LayoutSplitTree(const SplitContainer& node, const D2D1_RECT_F& bounds, floa
         SplitterLayout slot;
         slot.node = const_cast<SplitContainer*>(&node);
         slot.hit_rect = hit;
-        slot.parent_bounds = bounds;
+        slot.parent_bounds = parent;
         slot.orientation = node.orientation;
         splitters->push_back(slot);
     }
@@ -1733,6 +1756,7 @@ static void CollectSnapshotMatches(const fs::SnapshotPtr& snapshot, const std::w
                                    model::FileVisibility visibility, const model::CompiledItemFilter& filter,
                                    const model::DisplayAliasSnapshot& aliases,
                                    const model::ItemFilterTagLookup& lookup, std::vector<int>& out,
+                                   const fs::PaneDifferences* differences,
                                    const std::function<bool()>& cancelled = {}) {
     out.clear();
     if (!filter.Valid()) return;
@@ -1743,6 +1767,7 @@ static void CollectSnapshotMatches(const fs::SnapshotPtr& snapshot, const std::w
     out.reserve(snapshot->size());
     for (size_t i = 0; i < snapshot->size(); ++i) {
         if ((i & 1023) == 0 && cancelled && cancelled()) return;
+        if (differences && !differences->Include(i)) continue;
         const auto& e = (*snapshot)[i];
         if (!bypass_visibility && (!visibility.Includes(e.attrs) || !visibility.Includes(e.ancestor_visibility))) continue;
         if (!has_conditions) {
@@ -1770,7 +1795,8 @@ void CollectFilterMatches(const Tab& tab, const PlacesCatalog* places, std::vect
     };
     CollectSnapshotMatches(tab.snapshot, tab.current_path, {tab.show_hidden_files, tab.show_protected_os_files},
         model::CompileCatalogItemFilter(tab.filter_text, places),
-        places ? places->display_aliases : model::DisplayAliasSnapshot{}, lookup, out);
+        places ? places->display_aliases : model::DisplayAliasSnapshot{}, lookup, out,
+        tab.differences_only ? tab.comparison.get() : nullptr);
     if (tab.file_groups.HasCollapsedGroups())
         std::erase_if(out, [&](int index) { return !tab.EntryVisible(index); });
 }
@@ -1782,7 +1808,8 @@ static PaneProjection::Key MakePaneProjectionKey(const Tab& tab, const PlacesCat
     if (grouping.mode == ui::GroupMode::DateModified) GetLocalTime(&today);
     const unsigned day = today.wYear * 10000u + today.wMonth * 100u + today.wDay;
     return {tab.snapshot, tab.current_path, tab.filter_text, tab.show_hidden_files, tab.show_protected_os_files,
-            places, places ? places->TagRevision() : 0, places ? places->display_aliases : nullptr, grouping, day};
+            places, places ? places->TagRevision() : 0, places ? places->display_aliases : nullptr, grouping, day,
+            tab.differences_only ? tab.comparison : nullptr};
 }
 
 bool PaneProjectionReady(const Tab& tab) {
@@ -1837,7 +1864,7 @@ void SyncPaneProjection(const Tab& tab, const PlacesCatalog* places,
                 };
                 auto matches = std::make_shared<ui::PaneViewModel::FilterMap>();
                 CollectSnapshotMatches(key.snapshot, key.path, {key.show_hidden, key.show_protected},
-                    filter, key.aliases, lookup, *matches, [&target] { return target.expired(); });
+                    filter, key.aliases, lookup, *matches, key.differences.get(), [&target] { return target.expired(); });
                 rows.filtered = std::move(matches);
             }
             if (target.expired()) return false;
@@ -1880,6 +1907,8 @@ void FillPaneViewModel(ui::PaneViewModel& out, const Pane& pane, const PlacesCat
     out.navigation_revision = tab->navigation_revision;
     out.header_text = PaneHeaderText(*tab);
     out.filter_text = tab->filter_text;
+    out.comparison = tab->comparison;
+    out.differences_only = tab->differences_only;
     out.filter_error.clear();
     if (!tab->filter_text.empty()) {
         const auto compiled = model::CompileItemFilter(tab->filter_text);
@@ -1972,6 +2001,7 @@ void FillPaneViewModel(ui::PaneViewModel& out, const Pane& pane, const PlacesCat
     out.view_generation = tab->view_generation;
     out.sort_column = tab->sort_column;
     out.sort_direction = tab->sort_direction;
+    out.secondary_sort = tab->secondary_sort;
     out.group_mode = tab->group_mode;
     out.group_direction = tab->group_direction;
     out.details_column_dividers = tab->details_column_dividers;
@@ -2021,7 +2051,7 @@ void FillPaneViewModel(ui::PaneViewModel& out, const Pane& pane, const PlacesCat
         // With no previous projection, rows can be shown until grouping or
         // filtering completes only if all entries pass the visibility policy.
         out.projection_identity_rows = tab->ShowsEveryEntry() ||
-            tab->directory_count + tab->file_count == tab->snapshot->size();
+            (!tab->differences_only && tab->directory_count + tab->file_count == tab->snapshot->size());
         if (!out.projection_identity_rows) {
             static const auto kNoRows = std::make_shared<const ui::PaneViewModel::FilterMap>();
             out.filter_map = kNoRows;

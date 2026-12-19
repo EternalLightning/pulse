@@ -53,10 +53,12 @@
 #include <vector>
 
 namespace pulse::model { class PlacesCatalog; }
+namespace pulse::fs { struct PaneDifferences; }
 
 namespace pulse::ui {
 
 class TerminalSurface;
+struct NavigationLayout;
 enum class PaneHeaderIcon;
 
 inline constexpr unsigned kSettingsContextExpandedMask = 0x3f00u;
@@ -196,6 +198,8 @@ struct PaneViewModel {
     bool network_discovery_disabled = false;
     std::wstring header_text;
     std::unordered_map<int, ChangeBadge> change_badges;
+    std::shared_ptr<const fs::PaneDifferences> comparison;
+    bool differences_only = false;
     std::unordered_map<int, FolderSizeLabel> folder_size_labels;
     std::unordered_set<int> folder_size_actions;
     ChangeBadge title_change_badge;
@@ -285,6 +289,7 @@ struct PaneViewModel {
     uint64_t view_generation = 1;
     SortColumn sort_column = SortColumn::Name;
     SortDirection sort_direction = SortDirection::Asc;
+    model::SecondarySort secondary_sort;
     GroupMode group_mode = GroupMode::Auto;
     SortDirection group_direction = SortDirection::Desc;
     // Individual column widths in DIPs; zero selects the responsive default.
@@ -738,6 +743,7 @@ struct WindowViewModel {
     bool settings_show_hidden_files = false;
     bool settings_show_protected_os_files = false;
     bool show_pinned_tab_names = true;
+    bool vertical_tabs = false;
     bool settings_list_smart_date = true;
     bool settings_list_zebra_rows = true;
     bool settings_list_size_bar = false;
@@ -1041,7 +1047,11 @@ public:
     void InvalidateTypography();
     void SetIconNotifyWindow(HWND hwnd);
     void SetToolbarOrder(const std::vector<int>& order) { toolbar_order_ = order; }
-    float ToolbarHeight() const { return toolbar_height_; }
+    // In vertical mode the navigation row shares the caption, leaving just
+    // the command row below it. ToolbarTop is the origin for two-row layouts.
+    float ToolbarHeight() const { return VerticalTabs() ? toolbar_height_ * 0.5f : toolbar_height_; }
+    float ToolbarTop() const { return title_bar_height_ + ToolbarHeight() - toolbar_height_; }
+    NavigationLayout NavigationBar(float window_width) const;
     void InvalidateShellIcon(const std::wstring& path) { icon_cache_.Invalidate(path); }
     void NotifyPreviewActivate(bool active) { preview_handler_.NotifyAppActivate(active); }
     void ReleaseHiddenWindowResources();
@@ -1049,7 +1059,11 @@ public:
 
     // Layout metrics (DIPs).
     float TitleBarHeight() const { return title_bar_height_; }
+    // EffectiveSidebarWidth is the content origin, including the optional tab column.
     float EffectiveSidebarWidth(float window_width) const;
+    float VerticalTabsWidth(float window_width) const;
+    float NavigationWidth(float window_width) const;
+    D2D1_RECT_F SidebarHomeRect(float window_width) const;
     void SetSidebarWidthDip(float width) {
         sidebar_width_dip_ = std::clamp(width, kSidebarMinWidthDip, kPanelWidthMaxDip);
         sidebar_width_ = sidebar_width_dip_ * scale_;
@@ -1361,6 +1375,21 @@ public:
                            std::vector<SidebarGroupBand>& out) const;
     // Reuse the current geometry for all neighbors in one drag decision.
     struct TabStripMetrics {
+        // Item spans, drag positions and motion run along X or, for sidebar tabs, Y.
+        bool vertical = false;
+        D2D1_RECT_F SpanRect(float start, float end) const {
+            return vertical ? D2D1::RectF(y, start, y + h, end)
+                            : D2D1::RectF(start, y, end, y + h);
+        }
+        D2D1_RECT_F ChipRect(float start, float width, float inset) const {
+            auto rc = SpanRect(start, start + width);
+            rc.top += inset;
+            rc.bottom -= inset;
+            return rc;
+        }
+        float ViewportLength() const {
+            return vertical ? viewport.bottom - viewport.top : viewport.right - viewport.left;
+        }
         float x0 = 0.0f;
         float y = 0.0f;
         float w = 0.0f;
@@ -1384,6 +1413,10 @@ public:
         const TabCloseAnimation::Item* Tab(int index) const;
         const TabCloseAnimation::Item* ChipById(int group_id) const;
     };
+    void SetVerticalTabs(const WindowViewModel& vm, float window_h);
+    bool VerticalTabs() const { return vertical_tabs_height_ > 0; }
+    D2D1_RECT_F VerticalTabsRect(float window_w) const;
+    bool ContainsTabStripPoint(float window_w, float x, float y) const;
     TabStripMetrics ComputeTabStrip(const WindowViewModel& vm, float window_w) const;
     // Rest-slot rect of a title-bar tab (display index, no drag float).
     bool TabItemRect(const WindowViewModel& vm, float window_w, int index, D2D1_RECT_F* out) const;
@@ -1615,6 +1648,7 @@ private:
     std::unordered_map<int, ComPtr<ID2D1SvgDocument>> fluent_svgs_;
     std::unordered_set<int> fluent_svg_failed_;
     mutable TabStripScrollState tab_strip_scroll_;
+    float vertical_tabs_height_ = 0;
     mutable TabCloseAnimation tab_close_;
     TabIndicatorAnimation tab_indicator_;
     float tab_indicator_scale_ = 0.0f;
@@ -1645,6 +1679,8 @@ private:
     };
     std::array<ListHoverLayout, 8> list_hover_layouts_;
     std::array<ViewModeTransition, 8> view_mode_transitions_;
+    struct PhotoViewCache;
+    mutable std::array<std::shared_ptr<PhotoViewCache>, 8> photo_views_;
     std::wstring ViewModeTransitionIdentity(const PaneViewModel& vm) const;
     uint64_t ViewModeFrameSignature(const PaneViewModel& vm, const Theme& theme, bool focused,
                                     int hover_region, int hover_control_index, bool navigating = false) const;
@@ -1658,6 +1694,9 @@ private:
     BinaryTransition terminal_mode_motion_;
     BinaryTransition archive_toolbar_motion_;
     std::array<BinaryTransition, 5> details_section_motion_;
+    bool UsesTerminalWidth() const {
+        return terminal_visible_ || (!details_visible_ && terminal_mode_motion_.target > 0);
+    }
     float RightPanelPreferredWidth() const;
     float details_motion_window_width_ = 0;
     ComPtr<ID2D1CommandList> details_exit_commands_;

@@ -15,7 +15,7 @@ void MainRenderer::TickDetailsPanelAnimation(uint64_t now, float window_width, b
     // sampled position so a quick reopen reverses without jumping.
     const bool same_width = details_motion_window_width_ == 0 || details_motion_window_width_ == window_width;
     if (!open && details_open_motion_.target > 0) preview_handler_.Hide();
-    const bool next_terminal = terminal_visible_ || (!details_visible_ && terminal_mode_motion_.target > 0);
+    const bool next_terminal = UsesTerminalWidth();
     const bool slide = animate && same_width;
     terminal_mode_motion_.Tick(next_terminal, now, slide && open && details_open_motion_.value > 0, 220);
     const bool fits_during_exit = next_terminal ? TerminalFits(window_width)

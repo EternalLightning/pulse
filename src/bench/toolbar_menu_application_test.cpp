@@ -264,7 +264,9 @@ int main(int argc, char** argv) {
             "an empty toolbar retains a customization entry so buttons can be restored");
         const auto view = app::BuildViewMenu(ui::ViewMode::Details, false, false);
         const auto grid = app::BuildViewMenu(ui::ViewMode::LargeIcons, false, true);
-        Check(view.size() == 4 && view[0].choices.size() == 5 && !view[1].enabled &&
+        Check(view.size() == 4 && view[0].choices.size() == 6 && !view[1].enabled &&
+            view[0].choices[5].text == (english ? L"Photos" : L"照片") &&
+            view[0].choices[5].command == app::CmdPhotoViewBase + 2 &&
             view[0].choices[3].text == (english ? L"Grid" : L"网格") &&
             view[0].choices[3].command == app::CmdViewBase + 2 &&
             view[0].selected_choice == 0 &&
@@ -356,12 +358,12 @@ int main(int argc, char** argv) {
                 "keyboard selects grid and then large icons in one production popup");
             tab->view_mode = ui::ViewMode::Details;
             for (const auto key : {VK_RIGHT, VK_RETURN, VK_RIGHT, VK_RETURN, VK_RIGHT, VK_RETURN,
-                    VK_RIGHT, VK_RETURN, VK_LEFT, VK_LEFT, VK_LEFT, VK_LEFT, VK_RETURN,
+                    VK_RIGHT, VK_RETURN, VK_RIGHT, VK_RETURN, VK_LEFT, VK_LEFT, VK_LEFT, VK_LEFT, VK_LEFT, VK_RETURN,
                     VK_RIGHT, VK_RETURN, VK_ESCAPE})
                 PostMessageW(s.hwnd, WM_KEYDOWN, key, 0);
             ShowViewDropdown(s, 0);
             Check(tab->EffectiveViewMode() == ui::ViewMode::List,
-                "all five layout buttons keep the production popup open for another choice");
+                "all six layout buttons keep the production popup open for another choice");
             tab->view_mode = ui::ViewMode::Details;
             s.scale = 1.0f;
             const auto panels_vm = BuildVm(s, false);

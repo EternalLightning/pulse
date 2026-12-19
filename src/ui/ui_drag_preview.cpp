@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "command_icons.h"
+#include "photo_layout.h"
 #include "ui_renderer_internal.h"
 #include <cstring>
 
@@ -18,7 +19,7 @@ HBITMAP MainRenderer::CreateDragPreview(const PaneViewModel& pane, int index, co
     if (entry.name.empty()) return nullptr;
 
     const auto mode = pane.view_mode;
-    const bool icon_only = mode == ViewMode::ExtraLargeIcons || mode == ViewMode::LargeIcons ||
+    const bool icon_only = IsPhotoView(mode) || mode == ViewMode::ExtraLargeIcons || mode == ViewMode::LargeIcons ||
         mode == ViewMode::MediumIcons || mode == ViewMode::SmallIcons;
     const auto layout = ViewLayout(mode, {}, 1, 0, 0, scale_);
     const float icon_size = std::round(layout.Metrics().icon_size);
@@ -56,7 +57,8 @@ HBITMAP MainRenderer::CreateDragPreview(const PaneViewModel& pane, int index, co
     FillRoundedRect(dc, brush.get(), 0, 0, static_cast<float>(size.width),
         static_cast<float>(size.height), theme.radius_control * scale_);
     const auto icon = D2D1::RectF(padding, padding, padding + icon_size, padding + icon_size);
-    const auto requested = mode == ViewMode::LargeIcons || mode == ViewMode::ExtraLargeIcons ? 256u :
+    const auto requested = IsPhotoView(mode) ? PhotoPixels(mode, scale_) :
+        mode == ViewMode::LargeIcons || mode == ViewMode::ExtraLargeIcons ? 256u :
         mode == ViewMode::MediumIcons ? 128u : static_cast<UINT32>(std::max(32.0f, icon_size));
     const bool thumbnail_drawn = UsesThumbnails(mode) && thumbnail_cache_.Draw(dc, icon, entry.path, entry.attrs,
         requested, pane.view_generation, entry.modified_value, entry.size_value) == PreviewDrawResult::Bitmap;

@@ -47,6 +47,33 @@ struct SurfaceScrollUiTest {
         check(!renderer.SurfaceScrollAnimating(), "tab dragging cancels strip momentum");
         vm.tab_drag_index = -1;
 
+        vm.vertical_tabs = true;
+        renderer.SetVerticalTabs(vm, 620);
+        const auto vertical = renderer.ComputeTabStrip(vm, 1100);
+        check(vertical.scroll_offset == vertical.scroll_max && vertical.scroll_max > 0,
+            "switching axes reveals the selected last tab");
+        vm.tabs.back().active = false;
+        vm.tabs.front().active = true;
+        const auto reveal = renderer.ComputeTabStrip(vm, 1100);
+        renderer.TickSurfaceScroll(AnimationTimeMs() + 40);
+        const auto middle = renderer.ComputeTabStrip(vm, 1100);
+        check(reveal.scroll_offset == vertical.scroll_offset && middle.scroll_offset > 0 &&
+            middle.scroll_offset < reveal.scroll_offset && renderer.SurfaceScrollAnimating(),
+            "keyboard reveal moves from the displayed row without a jump");
+        renderer.ScrollTabStrip(vm, 1100, 0.25f);
+        renderer.TickSurfaceScroll(AnimationTimeMs() + 50);
+        check(renderer.ComputeTabStrip(vm, 1100).scroll_offset > middle.scroll_offset,
+            "reversed precision wheel retargets vertical motion");
+        renderer.TickSurfaceScroll(AnimationTimeMs() + 2000);
+        check(!renderer.SurfaceScrollAnimating(), "vertical tab wheel settles");
+        renderer.ScrollTabStrip(vm, 1100, -1);
+        vm.tabs.resize(1);
+        renderer.SetVerticalTabs(vm, 620);
+        check(renderer.ComputeTabStrip(vm, 1100).scroll_offset == 0 && !renderer.SurfaceScrollAnimating(),
+            "shrinking to one row clamps vertical offset and cancels motion");
+        vm.vertical_tabs = false;
+        renderer.SetVerticalTabs(vm, 620);
+
         renderer.details_preview_ready_ = true;
         renderer.details_viewport_.SetContent(D2D1::RectF(0, 0, 200, 160), 1200, 2400, false);
         renderer.ScrollDetailsPreview(-1, 0, 0);

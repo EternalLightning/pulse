@@ -75,6 +75,16 @@ void ThumbnailCache::KeepVisible(Consumer consumer, const std::wstring& key) {
     auto& state = consumers_[static_cast<size_t>(consumer)];
     if (state.painting) state.frame_keys.insert(key);
 }
+float ThumbnailCache::CachedThumbnailAspect(const std::wstring& path, DWORD attrs, uint32_t pixels,
+                                            uint64_t modified, uint64_t size) {
+    const auto key = Key(path, pixels, modified, size) +
+        (fs::IsCloudPlaceholder(attrs) ? L":thumbnail:cloud-cache" : L":thumbnail");
+    std::lock_guard lock(mutex_);
+    const auto it = items_.find(key);
+    if (it == items_.end() || !it->second.h || !it->second.w) return 0.0f;
+    return static_cast<float>(it->second.w) / static_cast<float>(it->second.h);
+}
+
 void ThumbnailCache::RetainThumbnail(const std::wstring& path, DWORD attrs, uint32_t pixels,
                                     uint64_t modified, uint64_t size) {
     std::lock_guard lock(mutex_);

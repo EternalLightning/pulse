@@ -104,7 +104,8 @@ void ProjectDirectory(ListingRequest& request) {
     if (request.cancelled.load(std::memory_order_relaxed)) return;
     std::sort(rows.begin(), rows.end(), [&](int left, int right) {
         return model::EntryLess((*request.base)[static_cast<size_t>(left)], (*request.base)[static_cast<size_t>(right)],
-            request.sort_column, request.sort_direction, request.folder_sort, request.directory);
+            request.sort_column, request.sort_direction, request.folder_sort, request.directory,
+            false, request.secondary_sort);
     });
     const auto [mode, direction] = request.grouping;
     if (mode != GroupMode::None && !rows.empty()) {

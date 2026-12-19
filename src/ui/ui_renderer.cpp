@@ -176,13 +176,21 @@ void MainRenderer::SetScale(float scale) {
     icon_cache_.SetScale(scale);
 }
 
+float MainRenderer::VerticalTabsWidth(float window_width) const {
+    if (!VerticalTabs()) return 0;
+    const float dip = window_width / scale_;
+    if (dip < 1000.0f) return kSidebarRailWidthDip * scale_;
+    return std::round(std::clamp(dip * 0.16f, 168.0f, 208.0f) * scale_);
+}
+
 float MainRenderer::EffectiveSidebarWidth(float window_width) const {
+    return VerticalTabsWidth(window_width) + NavigationWidth(window_width);
+}
+
+float MainRenderer::NavigationWidth(float window_width) const {
     const float window_dip = window_width / scale_;
     if (window_dip < kSidebarRailWindowDip) return kSidebarRailWidthDip * scale_;
-    const bool details_open = DetailsPanelWidth(window_width) > 0;
-    const float max_dip = MaxSidebarWidthDip(window_dip, RightPanelPreferredWidth(), details_open,
-                                             2.0f * margin_ / scale_);
-    return (std::min)(sidebar_width_dip_, max_dip) * scale_;
+    return (std::min)(sidebar_width_dip_, SidebarMaxWidthDip(window_width)) * scale_;
 }
 
 // The preferred width is only capped while drawing, so narrowing the window pushes
@@ -201,50 +209,58 @@ float MainRenderer::RightPanelPreferredWidth() const {
 
 float MainRenderer::DetailsPanelTargetWidth(float window_w) const {
     const float window_dip = window_w / scale_;
-    const bool terminal = terminal_visible_ || (!details_visible_ && terminal_mode_motion_.target > 0);
-    if (window_dip < (terminal ? kTerminalVisibleWindowDip : kDetailsVisibleWindowDip)) return 0.0f;
-    const float max_dip = MaxDetailsWidthDip(window_dip, sidebar_width_dip_,
-                                             window_dip < kSidebarRailWindowDip,
-                                             2.0f * margin_ / scale_);
-    return (std::min)(RightPanelPreferredWidth(), max_dip) * scale_ + margin_;
+    if (window_dip < (UsesTerminalWidth() ? kTerminalVisibleWindowDip : kDetailsVisibleWindowDip)) return 0.0f;
+    return (std::min)(RightPanelPreferredWidth(), DetailsMaxWidthDip(window_w)) * scale_ + margin_;
 }
 
 float MainRenderer::SidebarMaxWidthDip(float window_w) const {
     const float window_dip = window_w / scale_;
     const bool details_open = DetailsPanelWidth(window_w) > 0;
-    return MaxSidebarWidthDip(window_dip, RightPanelPreferredWidth(), details_open, 2.0f * margin_ / scale_);
+    const float margins = details_open && UsesTerminalWidth() ? 3.0f : 2.0f;
+    return MaxSidebarWidthDip(window_dip - VerticalTabsWidth(window_w) / scale_, RightPanelPreferredWidth(), details_open, margins * margin_ / scale_);
 }
 
 float MainRenderer::DetailsMaxWidthDip(float window_w) const {
     const float window_dip = window_w / scale_;
-    return MaxDetailsWidthDip(window_dip, sidebar_width_dip_,
-                              window_dip < kSidebarRailWindowDip, 2.0f * margin_ / scale_);
+    // The sidebar already yields to the preferred terminal width. Reserve only its
+    // minimum here, plus both content margins and the terminal's outer margin.
+    const bool terminal = UsesTerminalWidth();
+    return MaxDetailsWidthDip(window_dip - VerticalTabsWidth(window_w) / scale_, terminal ? kSidebarMinWidthDip : sidebar_width_dip_,
+                              window_dip < kSidebarRailWindowDip, (terminal ? 3.0f : 2.0f) * margin_ / scale_);
 }
 
 D2D1_RECT_F MainRenderer::ContentRect(float w, float h) const {
     float left = EffectiveSidebarWidth(w) + margin_;
-    float top = title_bar_height_ + toolbar_height_ + margin_;
+    float top = title_bar_height_ + ToolbarHeight() + margin_;
     float bottom = h - status_height_ - margin_;
     return D2D1::RectF(left, top, w - margin_ - DetailsPanelWidth(w), bottom);
 }
 D2D1_RECT_F MainRenderer::ToolbarRect(float w) const {
-    return D2D1::RectF(EffectiveSidebarWidth(w), title_bar_height_, w, title_bar_height_ + toolbar_height_);
+    return D2D1::RectF(EffectiveSidebarWidth(w), title_bar_height_, w, title_bar_height_ + ToolbarHeight());
+}
+
+NavigationLayout MainRenderer::NavigationBar(float w) const {
+    if (!VerticalTabs())
+        return MakeNavigationLayout(w, scale_, title_bar_height_, margin_, EffectiveSidebarWidth(w));
+    const auto chrome = MakeTitleChrome(w, scale_, title_bar_height_);
+    // Keep a draggable caption gap between the tab commands and navigation.
+    const float gap = std::clamp(w * 0.10f - 20 * scale_, 12 * scale_, 64 * scale_);
+    const float left = VerticalTabsWidth(w) + gap;
+    const float top = (title_bar_height_ - 44 * scale_) * 0.5f;
+    return MakeNavigationLayout(chrome.chrome_left - margin_, scale_, top, margin_, left);
 }
 
 D2D1_RECT_F MainRenderer::AddressBarRect(float w) const {
-    return MakeToolbarLayout(w,scale_,title_bar_height_,margin_,NewButtonWidthPx(w-EffectiveSidebarWidth(w)<600*scale_),EffectiveSidebarWidth(w)).address;
+    return NavigationBar(w).address;
 }
 D2D1_RECT_F MainRenderer::SearchBarRect(float w) const {
-    if (w-EffectiveSidebarWidth(w)<480*scale_)
-        return D2D1::RectF(EffectiveSidebarWidth(w)+margin_,title_bar_height_+4*scale_,
-            w-margin_-44*scale_,title_bar_height_+40*scale_);
-    return MakeToolbarLayout(w,scale_,title_bar_height_,margin_,NewButtonWidthPx(w-EffectiveSidebarWidth(w)<600*scale_),EffectiveSidebarWidth(w)).search;
+    return NavigationBar(w).expanded_search;
 }
 D2D1_RECT_F MainRenderer::NewCommandRect(float w) const {
-    return MakeToolbarLayout(w,scale_,title_bar_height_,margin_,NewButtonWidthPx(w-EffectiveSidebarWidth(w)<600*scale_),EffectiveSidebarWidth(w),0.0f,false,0.0f,toolbar_order_).create;
+    return MakeToolbarLayout(w,scale_,ToolbarTop(),margin_,NewButtonWidthPx(w-EffectiveSidebarWidth(w)<600*scale_),EffectiveSidebarWidth(w),0.0f,false,0.0f,toolbar_order_).create;
 }
 D2D1_RECT_F MainRenderer::SplitCommandRect(float w) const {
-    return MakeToolbarLayout(w,scale_,title_bar_height_,margin_,NewButtonWidthPx(w-EffectiveSidebarWidth(w)<600*scale_),EffectiveSidebarWidth(w),0.0f,false,0.0f,toolbar_order_).commands[6];
+    return MakeToolbarLayout(w,scale_,ToolbarTop(),margin_,NewButtonWidthPx(w-EffectiveSidebarWidth(w)<600*scale_),EffectiveSidebarWidth(w),0.0f,false,0.0f,toolbar_order_).commands[6];
 }
 float MainRenderer::EmptyRecycleButtonWidthPx(bool recycle) const {
     return recycle ? painter_.MeasureButtonWidth(l10n::Get(l10n::StringId::EmptyRecycleBin)) : 0.0f;
@@ -259,8 +275,14 @@ float MainRenderer::NewButtonWidthPx(bool compact) const {
 void MainRenderer::BreadcrumbLayout(const PaneViewModel& vm, float w,
                                     std::vector<BreadcrumbPlaced>& out) const {
     auto bounds = AddressBarRect(w);
+    if (VerticalTabs() && bounds.right - bounds.left < 64.0f * scale_) {
+        // The compact field opens the path editor anywhere inside its frame.
+        out.clear();
+        return;
+    }
     // Reserve room to click into the text editor, even for long paths.
-    bounds.right -= (std::max)(0.0f, 28.0f * scale_ - margin_);
+    const float reserve = VerticalTabs() && bounds.right - bounds.left < 110.0f * scale_ ? 12.0f : 28.0f;
+    bounds.right -= (std::max)(0.0f, reserve * scale_ - margin_);
     LayoutBreadcrumbs(compositor_, bounds, scale_, margin_, vm.path, vm.header_text, out);
 }
 void MainRenderer::DrawTextRect(ID2D1DeviceContext* dc, IDWriteTextFormat* fmt,
@@ -460,7 +482,7 @@ void MainRenderer::Render(const WindowViewModel& vm, const D2D1_RECT_F& rect,
     DrawSidebar(vm, rect, theme);
     paint_profile.Mark(profile::PaintPhase::Sidebar);
     const auto page_bounds = D2D1::RectF(EffectiveSidebarWidth(rect.right),
-        title_bar_height_ + 44*scale_, rect.right, rect.bottom - status_height_);
+        ToolbarTop() + 44*scale_, rect.right, rect.bottom - status_height_);
     page_surface_.Paint(dc, page_bounds, vm.settings_open ? L"settings" : L"files", true,
         settings_switch_now_, motion_enabled_ && !IsHighContrast(),
         (vm.settings_open ? 18 : -18) * scale_, 240, [&] {
@@ -538,27 +560,38 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
 
     const float ctrlW = 46.0f * scale_;
     const TabStripMetrics strip = ComputeTabStrip(vm, rect.right);
-    const float tabH = strip.h;
-    const float tabY = strip.y;
+    const bool rail = strip.vertical && SidebarRailLayout(VerticalTabsWidth(rect.right), scale_);
+    const bool high_contrast = strip.vertical && IsHighContrast();
     dc->PushAxisAlignedClip(strip.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
-    auto drawTab = [&](size_t i, float left, bool raised) {
+    auto drawTab = [&](size_t i, float start, bool raised) {
         const bool active = vm.tabs[i].active;
         const bool pinned = vm.tabs[i].pinned;
-        const float tabW = strip.items[i].right - strip.items[i].left;
-        if (tabW <= 0.0f || left + tabW <= strip.viewport.left || left >= strip.viewport.right) return;
+        const auto& item = strip.items[i];
+        auto tabRc = strip.SpanRect(start, start + (item.right - item.left));
+        const float left = tabRc.left, tabY = tabRc.top;
+        const float tabW = tabRc.right - left, tabH = tabRc.bottom - tabY;
+        if (tabW <= 0 || tabH <= 0 || tabRc.right <= strip.viewport.left || left >= strip.viewport.right ||
+            tabRc.bottom <= strip.viewport.top || tabY >= strip.viewport.bottom) return;
         const bool hovered = IsHovered(vm, HitTestResult::Tab, static_cast<int>(i)) ||
                              IsHovered(vm, HitTestResult::TabClose, static_cast<int>(i));
-        const bool connect = active || raised;
+        const bool connect = !strip.vertical && (active || raised);
+        const bool highlighted = high_contrast && (active || raised || hovered);
         ChromeTabShape shape;
         shape.top_radius = theme.radius_control * scale_;
         shape.bottom_radius = 8.0f * scale_;
         shape.connect_bottom = connect;
-        const float tabTop = tabY;
         // Opaque tabs overlap the sheet by a pixel; translucent ones must abut it.
-        const float tabBottom = connect ? (sheet_alpha_ < 1.0f ? std::round(h) : h + 1.0f)
-                                        : (tabY + tabH);
-        const D2D1_RECT_F tabRc = D2D1::RectF(left, tabTop, left + tabW, tabBottom);
-        if (raised) {
+        if (connect) tabRc.bottom = sheet_alpha_ < 1.0f ? std::round(h) : h + 1.0f;
+        if (strip.vertical) {
+            const float hot = ControlHoverOpacity(tabRc, hovered);
+            auto fill = raised && !high_contrast ? theme.surface_flyout :
+                active || highlighted ? theme.fill_selected : theme.fill_hover;
+            if (!active && !raised && !highlighted) fill.a *= hot;
+            if (fill.a > 0.0f) {
+                MakeBrush(dc, fill, brFillSelected_);
+                FillRoundedRect(dc, brFillSelected_.get(), left, tabY, tabW, tabH, shape.top_radius);
+            }
+        } else if (raised) {
             D2D1_RECT_F shadow = tabRc;
             shadow.left += 1.0f * scale_;
             shadow.top += 2.0f * scale_;
@@ -591,13 +624,18 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
         // just in their group color instead of the accent.
         const float r = shape.top_radius;
         const bool has_color = vm.tabs[i].color_rgb != 0;
-        if (has_color) {
+        if (has_color && !high_contrast) {
             D2D1_COLOR_F line = HexColor(vm.tabs[i].color_rgb);
             if (!active) line.a *= 0.55f;
             MakeBrush(dc, line, brAccent_);
-            FillChromeTabAccent(dc, brAccent_.get(), tabRc, shape, 2.0f * scale_);
+            if (strip.vertical) {
+                if (!active) FillRoundedRect(dc, brAccent_.get(), left, tabY + 8 * scale_,
+                    2 * scale_, tabH - 16 * scale_, scale_);
+            } else FillChromeTabAccent(dc, brAccent_.get(), tabRc, shape, 2.0f * scale_);
         }
-        if (pinned && !vm.show_pinned_tab_names) {
+        const auto icon_color = highlighted ? theme.text_selected :
+            active ? theme.icon_folder : theme.text_secondary;
+        if (rail || (pinned && !vm.show_pinned_tab_names)) {
             // Chrome pinned tab: centered icon, no title, no close button.
             const float icon_size = 20.0f * scale_;
             const auto home_icon = D2D1::RectF(left + (tabW - icon_size) * 0.5f,
@@ -608,7 +646,7 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
                 DrawIconText(left, tabY, tabW, tabH,
                     vm.tabs[i].is_home ? kIconHome :
                     vm.tabs[i].is_settings ? kIconSettings : kIconFolder, L"[]",
-                    active ? theme.icon_folder : theme.text_secondary, 0.85f);
+                    icon_color, 0.85f);
             }
             return;
         }
@@ -626,9 +664,9 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
             DrawIconText(icon_left, tabY, 16.0f * scale_, tabH,
                 vm.tabs[i].is_home ? kIconHome :
                 vm.tabs[i].is_settings ? kIconSettings : kIconFolder, L"[]",
-                active ? theme.icon_folder : theme.text_secondary, 0.85f);
+                icon_color, 0.85f);
         }
-        MakeBrush(dc, theme.text, brText_);
+        MakeBrush(dc, highlighted ? theme.text_selected : theme.text, brText_);
         const bool show_close = TabCloseVisible(vm, static_cast<int>(i), tabW, scale_);
         const float closeSz = kTabCloseSizeDip * scale_;
         const float closePad = kTabClosePadDip * scale_;
@@ -649,7 +687,7 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
                 FillRoundedRect(dc, brFillPressed_.get(), closeX, closeY, closeSz, closeSz, r);
             }
             DrawIconText(closeX, closeY, closeSz, closeSz,
-                kIconCloseSmall, L"x", theme.text_secondary, 0.85f);
+                kIconCloseSmall, L"x", highlighted ? theme.text_selected : theme.text_secondary, 0.85f);
         }
     };
     const int dragI = vm.tab_drag_index;
@@ -669,7 +707,6 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
         if (chip.group < 0 || chip.group >= static_cast<int>(vm.tab_groups.size())) continue;
         const TabGroupView& gv = vm.tab_groups[static_cast<size_t>(chip.group)];
         const D2D1_COLOR_F gc = HexColor(gv.color_rgb);
-        const float ch = strip.h - 8.0f * scale_;
         // Chip drag: the group's chip floats with its run (alone if collapsed).
         float chipLeft = chip.left + gv.x_offset;
         if (vm.tab_drag_chip && dragI >= 0 && dragI < static_cast<int>(vm.tabs.size()) &&
@@ -677,21 +714,21 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
             chipLeft = gv.collapsed ? vm.tab_drag_x
                                     : vm.tab_drag_x - chip.width - 4.0f * scale_;
         }
-        const D2D1_RECT_F rc = D2D1::RectF(chipLeft, strip.y + 4.0f * scale_,
-                                           chipLeft + chip.width,
-                                           strip.y + 4.0f * scale_ + ch);
+        const auto rc = strip.ChipRect(chipLeft, chip.width, 4.0f * scale_);
+        if (rc.bottom <= strip.viewport.top || rc.top >= strip.viewport.bottom) continue;
+        const float cw = rc.right - rc.left, ch = rc.bottom - rc.top;
         const bool chip_hovered = IsHovered(vm, HitTestResult::TabGroup, chip.group);
-        const bool named = !gv.name.empty();
+        const bool named = !rail && !gv.name.empty();
         D2D1_COLOR_F fill = gc;
         const float chip_hot = ControlHoverOpacity(rc, chip_hovered);
         fill.a *= named ? (0.32f + 0.10f * chip_hot) : (0.85f + 0.15f * chip_hot);
-        MakeBrush(dc, fill, brFillHover_);
-        FillRoundedRect(dc, brFillHover_.get(), rc.left, rc.top, chip.width, ch,
+        MakeBrush(dc, high_contrast ? theme.fill_selected : fill, brFillHover_);
+        FillRoundedRect(dc, brFillHover_.get(), rc.left, rc.top, cw, ch,
                         5.0f * scale_);
         if (named) {
-            MakeBrush(dc, brighten(gc), brText_);
+            MakeBrush(dc, high_contrast ? theme.text_selected : brighten(gc), brText_);
             DrawTextRect(dc, compositor_->SmallFormat(), brText_.get(), gv.name,
-                rc.left + 8.0f * scale_, rc.top, chip.width - 16.0f * scale_, ch);
+                rc.left + 8.0f * scale_, rc.top, cw - 16.0f * scale_, ch);
         }
     }
     int activeI = -1;
@@ -738,9 +775,10 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
     if (active != vm.tabs.end()) {
         const int index = static_cast<int>(active - vm.tabs.begin());
         const float width = strip.items[static_cast<size_t>(index)].right - strip.items[static_cast<size_t>(index)].left;
-        const float inset = active->pinned && !vm.show_pinned_tab_names ? 8.0f * scale_ : 16.0f * scale_;
+        const float inset = strip.vertical || (active->pinned && !vm.show_pinned_tab_names)
+            ? 8.0f * scale_ : 16.0f * scale_;
         const float left = tab_left_at(index);
-        const float viewport_width = strip.viewport.right - strip.viewport.left;
+        const float viewport_width = strip.ViewportLength();
         // Renderer-only fixtures may omit identity; production always supplies it.
         const void* identity = active->identity ? active->identity :
             reinterpret_cast<const void*>(static_cast<uintptr_t>(index) + 1);
@@ -761,7 +799,7 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
     dc->PopAxisAlignedClip();
 
     const int connected = dragI >= 0 ? dragI : activeI;
-    if (connected >= 0 && connected < static_cast<int>(vm.tabs.size())) {
+    if (!strip.vertical && connected >= 0 && connected < static_cast<int>(vm.tabs.size())) {
         const auto& connected_item = strip.items[static_cast<size_t>(connected)];
         const float connW = connected_item.right - connected_item.left;
         const float shoulder = 8.0f * scale_;
@@ -780,10 +818,15 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
     if (active != vm.tabs.end()) {
         // Draw above the connection divider so the stretched bridge retains its full height.
         dc->PushAxisAlignedClip(strip.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
-        MakeBrush(dc, active->color_rgb ? HexColor(active->color_rgb) : theme.accent, brAccent_);
+        MakeBrush(dc, high_contrast ? theme.text_selected :
+            active->color_rgb ? HexColor(active->color_rgb) : theme.accent, brAccent_);
         const float bottom = sheet_alpha_ < 1.0f ? std::round(h) : h + 1.0f;
-        FillRoundedRect(dc, brAccent_.get(), tab_indicator_.left, bottom - 3.0f * scale_,
-            tab_indicator_.right - tab_indicator_.left, 2.0f * scale_, scale_);
+        const float length = tab_indicator_.right - tab_indicator_.left;
+        if (strip.vertical)
+            FillRoundedRect(dc, brAccent_.get(), strip.y, tab_indicator_.left, 3 * scale_, length, scale_);
+        else
+            FillRoundedRect(dc, brAccent_.get(), tab_indicator_.left, bottom - 3.0f * scale_,
+                length, 2.0f * scale_, scale_);
         dc->PopAxisAlignedClip();
     }
 
@@ -800,6 +843,13 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
         const float cy = (bounds.top + bounds.bottom) * 0.5f;
         const float dx = std::min(3.0f * scale_, (bounds.right - bounds.left) * 0.20f);
         const float side = left ? 1.0f : -1.0f;
+        if (strip.vertical) {
+            const auto tip = D2D1::Point2F(cx, cy - side * dx);
+            for (float direction : {-1.0f, 1.0f})
+                dc->DrawLine(D2D1::Point2F(cx + direction * 4.0f * scale_, cy + side * dx),
+                    tip, brText_.get(), 1.5f * scale_);
+            return;
+        }
         dc->DrawLine(D2D1::Point2F(cx + side * dx, cy - 4.0f * scale_),
             D2D1::Point2F(cx - side * dx, cy), brText_.get(), 1.5f * scale_);
         dc->DrawLine(D2D1::Point2F(cx - side * dx, cy),
@@ -819,7 +869,9 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
     // Snap the straight strokes to physical pixels instead of scaling a thin outline.
     const float addStroke = std::max(2.0f, std::round(1.5f * scale_));
     const float addOffset = std::fmod(addStroke, 2.0f) * 0.5f;
-    const float addX = std::floor((newRc.left + newRc.right) * 0.5f) + addOffset;
+    const bool label_new = strip.vertical && newRc.right - newRc.left > 100 * scale_;
+    const float addX = std::floor(label_new ? newRc.left + 16 * scale_ :
+        (newRc.left + newRc.right) * 0.5f) + addOffset;
     const float addY = std::floor((newRc.top + newRc.bottom) * 0.5f) + addOffset;
     const float addHalf = std::round(6.0f * scale_);
     MakeBrush(dc, theme.text, brText_);
@@ -827,6 +879,9 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
         brText_.get(), addStroke);
     dc->DrawLine(D2D1::Point2F(addX, addY - addHalf), D2D1::Point2F(addX, addY + addHalf),
         brText_.get(), addStroke);
+    if (label_new)
+        DrawTextRect(dc, compositor_->TextFormat(), brText_.get(), l10n::Get(l10n::StringId::TooltipNewTab),
+            newRc.left + 32 * scale_, newRc.top, newRc.right - newRc.left - 36 * scale_, newRc.bottom - newRc.top);
 
     dc->PopAxisAlignedClip();
 
@@ -964,6 +1019,36 @@ void MainRenderer::DrawStatusBar(const WindowViewModel& vm, const D2D1_RECT_F& r
     }
 
 }
+namespace {
+constexpr float kVerticalTabHeight = 32.0f;
+}
+
+void MainRenderer::SetVerticalTabs(const WindowViewModel& vm, float window_h) {
+    const float available = window_h - title_bar_height_ - status_height_ - margin_ - (4.0f + kVerticalTabHeight) * scale_;
+    const float height = vm.vertical_tabs && !vm.tabs.empty() && available >= kVerticalTabHeight * scale_
+        ? available : 0.0f;
+    if (VerticalTabs() != (height > 0)) {
+        tab_strip_scroll_ = {};
+        tab_close_.Reset();
+        tab_indicator_.Reset();
+    }
+    vertical_tabs_height_ = height;
+}
+
+D2D1_RECT_F MainRenderer::VerticalTabsRect(float window_w) const {
+    const float top = title_bar_height_ + margin_ + 4.0f * scale_;
+    return D2D1::RectF(0, top, VerticalTabsWidth(window_w), top + vertical_tabs_height_);
+}
+
+bool MainRenderer::ContainsTabStripPoint(float window_w, float x, float y) const {
+    if (x < 0 || y < 0) return false;
+    if (!VerticalTabs())
+        return y < title_bar_height_ && x < MakeTitleChrome(window_w, scale_, title_bar_height_).chrome_left;
+    const auto bounds = VerticalTabsRect(window_w);
+    // Include the caption and the row reserved below the viewport for rail paging.
+    return x < bounds.right && y < bounds.bottom + kVerticalTabHeight * scale_;
+}
+
 MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
     const WindowViewModel& vm, float window_w) const {
     TabStripMetrics m;
@@ -974,7 +1059,17 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
     m.h = title_bar_height_ - 8.0f * scale_;
     const float new_w = std::min(32.0f * scale_, tabs_right - m.x0);
     const float new_gap = std::min(4.0f * scale_, tabs_right - m.x0 - new_w);
-    const float available = std::max(0.0f, tabs_right - m.x0 - new_w - new_gap);
+    m.vertical = VerticalTabs();
+    const float available = m.vertical ? vertical_tabs_height_
+        : std::max(0.0f, tabs_right - m.x0 - new_w - new_gap);
+    if (m.vertical) {
+        m.viewport = VerticalTabsRect(window_w);
+        m.viewport.left += 8.0f * scale_;
+        m.viewport.right -= 8.0f * scale_;
+        m.x0 = m.viewport.top;
+        m.y = m.viewport.left;
+        m.h = m.viewport.right - m.viewport.left;
+    }
     const float chip_gap = 4.0f * scale_;
     float chips_total = 0.0f;
     IDWriteTextFormat* chip_fmt = compositor_ ? compositor_->SmallFormat() : nullptr;
@@ -982,7 +1077,9 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
         const int g = vm.tabs[i].group;
         if (g < 0 || (i > 0 && vm.tabs[i - 1].group == g)) continue;
         float width = 8.0f * scale_;
-        if (g < static_cast<int>(vm.tab_groups.size()) &&
+        if (m.vertical) {
+            width = kVerticalTabHeight * scale_;
+        } else if (g < static_cast<int>(vm.tab_groups.size()) &&
             !vm.tab_groups[static_cast<size_t>(g)].name.empty()) {
             const float text_w = std::min(88.0f * scale_,
                 MeasureTextWidth(compositor_ ? compositor_->DwriteFactory() : nullptr,
@@ -1011,6 +1108,7 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
             kTabMinW * scale_, kTabMaxW * scale_);
     m.w = std::min(m.w, available);
     m.pinned_w = std::min(m.pinned_w, available);
+    if (m.vertical) m.w = m.pinned_w = kVerticalTabHeight * scale_;
     auto content_width = [&] {
         const float trailing_gap = ordinary_count + pinned_count > 0 ? control_gap_
             : m.chips.empty() ? 0.0f : chip_gap;
@@ -1018,12 +1116,13 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
             + static_cast<float>(ordinary_count) * (m.w + control_gap_) - trailing_gap);
     };
     const bool overflow = content_width() > available;
-    const float scroll_w = overflow ? std::min(24.0f * scale_, available * 0.20f) : 0.0f;
+    const float scroll_w = overflow && !m.vertical ? std::min(24.0f * scale_, available * 0.20f) : 0.0f;
     const float viewport_left = m.x0 + scroll_w;
     const float viewport_right = m.x0 + available - scroll_w;
     const float viewport_w = std::max(0.0f, viewport_right - viewport_left);
-    m.viewport = D2D1::RectF(viewport_left, 0.0f, viewport_right, title_bar_height_ + 1.0f);
-    if (overflow) {
+    if (!m.vertical)
+        m.viewport = D2D1::RectF(viewport_left, 0.0f, viewport_right, title_bar_height_ + 1.0f);
+    if (overflow && !m.vertical) {
         m.scroll_left = D2D1::RectF(m.x0, m.y, viewport_left, m.y + m.h);
         m.scroll_right = D2D1::RectF(viewport_right, m.y,
             viewport_right + scroll_w, m.y + m.h);
@@ -1054,6 +1153,7 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
         scroll.viewport_w != viewport_w || scroll.content_w != content_w || scroll.scale != scale_;
     if (layout_changed || vm.tab_drag_index >= 0) scroll.animation.Reset();
     if (layout_changed && vm.tab_drag_index < 0) {
+        const float before = scroll.offset;
         float reveal_left = 0.0f, reveal_right = 0.0f;
         if (active >= 0) {
             const size_t i = static_cast<size_t>(active);
@@ -1073,6 +1173,13 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
             if (reveal_left < scroll.offset) scroll.offset = reveal_left;
             if (reveal_right > scroll.offset + viewport_w) scroll.offset = reveal_right - viewport_w;
             scroll.offset = std::clamp(scroll.offset, 0.0f, m.scroll_max);
+            if (m.vertical && scroll.count == vm.tabs.size() && scroll.active != active &&
+                scroll.viewport_w == viewport_w && scroll.scale == scale_ && before != scroll.offset) {
+                const float target = scroll.offset;
+                scroll.offset = before;
+                scroll.animation.ScrollBy(scroll.offset, target - before, m.scroll_max,
+                    std::max(viewport_w, std::abs(target - before)), AnimationTimeMs(), MotionEnabled());
+            }
         }
         scroll.active = active;
         scroll.count = vm.tabs.size();
@@ -1085,6 +1192,22 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
     for (auto& chip : m.chips) chip.left -= m.scroll_offset;
     m.end_x = overflow ? viewport_right + scroll_w + new_gap : m.x0 + content_w + new_gap;
     m.new_button = D2D1::RectF(m.end_x, m.y, m.end_x + new_w, m.y + m.h);
+    if (m.vertical) {
+        const float width = VerticalTabsWidth(window_w);
+        const bool rail = SidebarRailLayout(width, scale_);
+        const float left = 8.0f * scale_;
+        const float side = kVerticalTabHeight * scale_;
+        const float button = rail ? side : std::min(124.0f * scale_, width - 60.0f * scale_);
+        const float top = (title_bar_height_ - side) * 0.5f;
+        m.new_button = D2D1::RectF(left, top, left + button, top + side);
+        if (overflow) {
+            const float x = rail ? 0 : m.new_button.right;
+            const float y = rail ? m.viewport.bottom : top;
+            const float step = rail ? width * 0.5f : std::min(side, (width - margin_ - x) * 0.5f);
+            m.scroll_left = D2D1::RectF(x, y, x + step, y + side);
+            m.scroll_right = D2D1::RectF(x + step, y, x + step * 2, y + side);
+        }
+    }
     m.items.reserve(vm.tabs.size() + m.chips.size() + 1);
     for (size_t i = 0; i < vm.tabs.size(); ++i) {
         const float left = m.x0 + static_cast<float>(i) * m.pitch + m.slots[i].extra;
@@ -1103,6 +1226,19 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
         std::any_of(vm.tab_groups.begin(), vm.tab_groups.end(),
             [](const TabGroupView& group) { return group.x_offset != 0; });
     tab_close_.Apply(m.items, AnimationTimeMs(), window_w, scale_, motion_enabled_ && !reordering);
+    if (m.vertical && tab_close_.Pending()) {
+        // A tab opened before the first close frame may occupy a survivor's
+        // old row. Invalidate that capture before drawing or testing hits.
+        std::optional<float> bottom;
+        for (size_t i = 0; i < vm.tabs.size(); ++i) {
+            if (vm.tabs[i].hidden) continue;
+            if (bottom && m.items[i].left < *bottom) {
+                tab_close_.Reset();
+                return ComputeTabStrip(vm, window_w);
+            }
+            bottom = m.items[i].right;
+        }
+    }
     for (size_t i = 0; i < m.chips.size(); ++i) {
         const auto& item = m.items[vm.tabs.size() + i];
         m.chips[i].left = item.left;
@@ -1121,11 +1257,10 @@ void MainRenderer::CaptureTabCloseLayout(const WindowViewModel& vm, float window
 bool MainRenderer::ScrollTabStrip(const WindowViewModel& vm, float window_w, float steps) {
     if (steps == 0.0f || vm.tab_drag_index >= 0) return false;
     const auto strip = ComputeTabStrip(vm, window_w);
-    const float step = std::max(1.0f,
-        (strip.viewport.right - strip.viewport.left) * 0.75f);
+    const float step = std::max(1.0f, strip.ViewportLength() * 0.75f);
     const float previous = tab_strip_scroll_.offset;
     tab_strip_scroll_.animation.ScrollBy(tab_strip_scroll_.offset, step * steps,
-        strip.scroll_max, strip.viewport.right - strip.viewport.left,
+        strip.scroll_max, strip.ViewportLength(),
         AnimationTimeMs(), MotionEnabled());
     return previous != tab_strip_scroll_.offset || tab_strip_scroll_.animation.Pending();
 }

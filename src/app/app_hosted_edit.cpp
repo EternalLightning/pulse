@@ -76,12 +76,11 @@ LRESULT CALLBACK FilterEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                        UINT_PTR /*uIdSubclass*/, DWORD_PTR dwRefData);
 void EnsureEditVisuals(AppState& s);
 
-void PlaceHostedEdit(HWND hwnd, HWND owner, const D2D1_RECT_F& cell, float scale,
-                            int left_margin_dip, int right_margin_dip) {
+static void PositionHostedEdit(HWND hwnd, const D2D1_RECT_F& cell, float scale,
+                               int left_margin_dip, int right_margin_dip, int minimum_width) {
     POINT pt{ static_cast<int>(std::lround(cell.left)),
               static_cast<int>(std::lround(cell.top)) };
-    (void)owner; // cell is already in the parent client coordinate space.
-    const int w = std::max(40, static_cast<int>(std::lround(cell.right - cell.left)));
+    const int w = std::max(minimum_width, static_cast<int>(std::lround(cell.right - cell.left)));
     const int cellH = std::max(18, static_cast<int>(std::lround(cell.bottom - cell.top)));
     HFONT font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
     int lineH = cellH;
@@ -105,6 +104,11 @@ void PlaceHostedEdit(HWND hwnd, HWND owner, const D2D1_RECT_F& cell, float scale
     SetWindowPos(hwnd, HWND_TOP, pt.x, y, w, lineH, SWP_NOACTIVATE);
 }
 
+void PlaceHostedEdit(HWND hwnd, HWND, const D2D1_RECT_F& cell, float scale,
+                     int left_margin_dip, int right_margin_dip) {
+    PositionHostedEdit(hwnd, cell, scale, left_margin_dip, right_margin_dip, 40);
+}
+
 HWND CreateHostedEdit(AppState& s, SUBCLASSPROC proc) {
     EnsureEditVisuals(s);
     HWND hwnd = ui::CreateChildEdit(s.hwnd);
@@ -119,23 +123,24 @@ HWND CreateHostedEdit(AppState& s, SUBCLASSPROC proc) {
 
 void LayoutAddressEditor(AppState& s) {
     if (!s.hwndAddressEdit || !s.hwnd) return;
+    // A narrow caption can leave less than 40 px between the search buttons.
+    const int minimum_width = s.renderer.VerticalTabs() ? 1 : 40;
     D2D1_RECT_F addr = s.addressSearching ? s.renderer.SearchBarRect((float)s.compositor.Width()) : s.renderer.AddressBarRect((float)s.compositor.Width());
     if (s.addressSearching) {
         auto input = ui::LayoutAddressSearch(addr, s.scale).input;
         const float offset = 6.0f * s.scale * (1.0f - s.addressSearchAnimation);
         input.left += offset;
         input.right += offset;
-        PlaceHostedEdit(s.hwndAddressEdit, s.hwnd, input,
-                        s.scale, 0, 0);
+        PositionHostedEdit(s.hwndAddressEdit, input, s.scale, 0, 0, minimum_width);
         return;
     }
     const float insetX = 10.0f * s.scale;
     const float insetY = 2.0f * s.scale;
     const float offset = 6.0f * s.scale * (1.0f - s.addressPathAnimation);
-    PlaceHostedEdit(s.hwndAddressEdit, s.hwnd,
+    PositionHostedEdit(s.hwndAddressEdit,
         D2D1::RectF(addr.left + insetX + offset, addr.top + insetY,
                     addr.right - insetX, addr.bottom - insetY),
-        s.scale, 0, 0);
+        s.scale, 0, 0, minimum_width);
 }
 
 void EnsureEditVisuals(AppState& s) {
@@ -242,11 +247,10 @@ void LayoutFilterEditor(AppState& s) {
     if (!s.hwndFilterEdit || !s.hwnd || !s.filterEditing) return;
     const float expand = s.pane ? s.pane->filter_expand : 0.0f;
     const auto* tab = ActiveTab(s);
-    PlaceHostedEdit(s.hwndFilterEdit, s.hwnd,
-                    s.renderer.FilterEditRect(D2D1::RectF(0,0,static_cast<float>(s.compositor.Width()),
-                        static_cast<float>(s.compositor.Height())), expand,
-                        tab && !tab->filter_text.empty(), IsRecycleTab(tab)),
-                    s.scale, 0, 0);
+    const auto bounds = D2D1::RectF(0, 0, static_cast<float>(s.compositor.Width()),
+                                    static_cast<float>(s.compositor.Height()));
+    const auto input = s.renderer.FilterEditRect(bounds, expand, tab && !tab->filter_text.empty(), IsRecycleTab(tab));
+    PositionHostedEdit(s.hwndFilterEdit, input, s.scale, 0, 0, 1);
 }
 
 void ShowFilterEditor(AppState& s, bool select_mode) {

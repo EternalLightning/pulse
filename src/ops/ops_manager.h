@@ -5,7 +5,8 @@
 
 // ops_manager.h — Operation queue, progress status, undo stack (UI-process side).
 //
-// Queued operations are serialized on the operation worker. Copy/move/rename
+// The worker serializes mutations, with one extra lane for independent copies and creates.
+// Copy/move/rename
 // execute through Shell APIs in Pulse.Shell.exe (ShellClient). Context menus have a separate
 // client worker. Submit/Cancel/Undo/Status never run blocking operations on the UI.
 //
@@ -220,8 +221,10 @@ public:
     std::vector<TransferOutcome> DrainTransferOutcomes();
     bool CanResumeTransfer(uint64_t task_id) const;
     uint64_t ResumeIncompleteTransfer(uint64_t task_id);
+    OpStatus PendingRetry() const;
     bool IsLockedFailureCurrent(uint64_t task_id) const;
     bool RetryLockedOperation(uint64_t task_id, bool end_owners);
+    void CancelLockedRetry(uint64_t task_id);
     bool IsElevationFailureCurrent(uint64_t task_id) const;
     bool RetryElevatedOperation(uint64_t task_id);
     void CancelElevationRetry(uint64_t task_id);
@@ -280,7 +283,7 @@ public:
     std::wstring UndoLabel() const;   // "撤销移动 xxx" etc; empty if none
     uint64_t Undo();
 
-    OpStatus Status() const;
+    OpStatus Status(uint64_t preferred_task_id = 0) const;
     // Session-only task snapshots; reading and clearing never touch the filesystem.
     struct TaskActivity {
         int count = 0;
@@ -315,6 +318,7 @@ private:
         std::function<ImageOpenContext()> image_context;
         uint64_t seq = 0;
         ULONGLONG enqueued_at = 0; // diagnostics: queue wait vs shell cost
+        unsigned bypasses = 0;
         uint64_t recovery_sequence = 0; // retained until deletion is admitted
         bool lock_retry = false;
         bool elevated_retry = false;
@@ -329,7 +333,7 @@ private:
     };
 
     struct MenuJob {
-        enum class Kind { Query, Invoke, Close, CreateFolder } kind = Kind::Query;
+        enum class Kind { Query, Invoke, Close } kind = Kind::Query;
         uint32_t token = 0;
         uint32_t item_id = 0;
         uint32_t owner_hwnd = 0;
@@ -339,14 +343,18 @@ private:
         std::vector<std::wstring> disabled_clsids;
         std::wstring verb;
         std::wstring text;
-        std::function<void()> create_folder;
     };
 
     void WorkerThread();
     void StartShellClient();
     ipc::ShellClient::Owner ShellOwner() const;
     void MenuThread();
-    void CreateFolderDuringCopy(QueueItem item, const OpRequest& copy);
+    ipc::ShellClient& OperationClient() const;
+    std::shared_ptr<OpsManager> ParallelCopy(uint64_t task_id = 0) const;
+    void SchedulerThread();
+    size_t SelectTask(std::unique_lock<std::mutex>& lock, bool parallel);
+    void CompleteParallelCopy(OpsManager& copy);
+    void CreateDuringCopy(QueueItem item);
     struct OpenMailbox {
         // Launch callbacks own only this mailbox; the forwarding worker may
         // outlive OpsManager after the bounded shutdown wait.
@@ -432,6 +440,13 @@ private:
     bool MatchesActiveTransferLocked(uint64_t task_id) const;
     void RememberFinishedTaskLocked(bool allow_new);
     void RefreshElevationStatusLocked();
+    void SaveCopyRetryLocked(OpsManager& worker);
+    struct RetryView {
+        const OpStatus* status = nullptr;
+        const QueueItem* item = nullptr;
+    };
+    RetryView FindRetryLocked(uint64_t task_id, bool elevated) const;
+    void RetireRetryLocked(uint64_t task_id);
     void RefreshRecycleUndoValidity();
     void InvalidateRecycleUndo(const std::vector<std::wstring>& changed, bool uncertain = false);
     void PushUndo(const OpRequest& req,
@@ -461,10 +476,22 @@ private:
     mutable std::mutex mutex_;            // guards queue_ + status_ + undo_
     std::condition_variable cv_;
     std::deque<QueueItem> queue_;
-    std::optional<OpStatus> concurrent_folder_status_;
+    std::condition_variable scheduler_cv_;
+    std::thread scheduler_thread_;
+    uint64_t schedule_revision_ = 0;
+    std::optional<QueueItem> parallel_item_;
+    std::shared_ptr<OpsManager> parallel_copy_; // worker state only, never starts its own queue
+    OpsManager* scheduler_owner_ = nullptr; // stable until the owner joins scheduler_thread_
+    std::mutex journal_write_mutex_;
     std::optional<QueueItem> active_item_;
     std::optional<QueueItem> lock_retry_;
     std::optional<QueueItem> elevation_retry_;
+    struct CopyFailure {
+        OpStatus status;
+        QueueItem retry;
+    };
+    std::deque<CopyFailure> copy_failures_;
+    bool primary_copy_shared_ = false;
     std::optional<NameConflict> name_conflict_;
     bool shell_elevation_authorized_ = false; // operation worker only; scoped to a consented retry
     std::atomic<bool> lock_retry_active_{false};

@@ -37,7 +37,7 @@ bool MainRenderer::TabItemRect(const WindowViewModel& vm, float window_w, int in
     if (vm.tabs[static_cast<size_t>(index)].hidden) return false; // collapsed group
     const TabStripMetrics m = ComputeTabStrip(vm, window_w);
     const auto& item = m.items[static_cast<size_t>(index)];
-    *out = D2D1::RectF(item.left, m.y, item.right, m.y + m.h);
+    *out = m.SpanRect(item.left, item.right);
     return true;
 }
 
@@ -47,8 +47,7 @@ bool MainRenderer::TabGroupChipRect(const WindowViewModel& vm, float window_w,
     const TabStripMetrics m = ComputeTabStrip(vm, window_w);
     for (const auto& chip : m.chips) {
         if (chip.group != group_index) continue;
-        *out = D2D1::RectF(chip.left, m.y + 4.0f * scale_, chip.left + chip.width,
-                           m.y + m.h - 4.0f * scale_);
+        *out = m.ChipRect(chip.left, chip.width, 4.0f * scale_);
         return true;
     }
     return false;
@@ -153,8 +152,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             return r;
         }
     }
-    // Title bar.
-    if (y < title_bar_height_) {
+    if (ContainsTabStripPoint(rect.right, x, y)) {
         const TabStripMetrics strip = ComputeTabStrip(vm, rect.right);
         if (ContainsPt(strip.new_button, x, y)) { r.region = HitTestResult::TabNew; return r; }
         if (ContainsPt(strip.scroll_left, x, y)) {
@@ -165,11 +163,11 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             if (strip.scroll_offset < strip.scroll_max) r.region = HitTestResult::TabScrollRight;
             return r;
         }
-        if (x < strip.viewport.left || x >= strip.viewport.right || y < strip.y) return r;
+        if (!ContainsPt(strip.viewport, x, y) || (!strip.vertical && y < strip.y)) return r;
+        const bool rail = strip.vertical && SidebarRailLayout(VerticalTabsWidth(rect.right), scale_);
         auto hitTab = [&](int i) -> bool {
             if (vm.tabs[static_cast<size_t>(i)].hidden) return false;
             const auto& item = strip.items[static_cast<size_t>(i)];
-            const float tabW = item.right - item.left;
             float tabLeft = item.left + vm.tabs[static_cast<size_t>(i)].x_offset * strip.pitch;
             if (vm.tab_drag_index >= 0 && i >= vm.tab_drag_index &&
                 i < vm.tab_drag_index + std::max(1, vm.tab_drag_count)) {
@@ -180,11 +178,13 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                     if (!vm.tabs[static_cast<size_t>(k)].hidden) fx += strip.pitch;
                 tabLeft = fx;
             }
-            if (x < tabLeft || x >= tabLeft + tabW) return false;
+            const auto bounds = strip.SpanRect(tabLeft, tabLeft + (item.right - item.left));
+            if (x < bounds.left || x >= bounds.right ||
+                (strip.vertical && (y < bounds.top || y >= bounds.bottom))) return false;
             r.index = i;
-            const bool show_close = TabCloseVisible(vm, i, tabW, scale_);
+            const bool show_close = !rail && TabCloseVisible(vm, i, bounds.right - bounds.left, scale_);
             const float close_hit = (kTabClosePadDip + kTabCloseSizeDip) * scale_;
-            r.region = show_close && x >= tabLeft + tabW - close_hit
+            r.region = show_close && x >= bounds.right - close_hit
                 ? HitTestResult::TabClose : HitTestResult::Tab;
             return true;
         };
@@ -211,8 +211,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                         : vm.tab_drag_x - chip.width - 4.0f * scale_;
                 }
             }
-            if (x >= chip_left && x < chip_left + chip.width &&
-                y >= strip.y + 4.0f * scale_ && y < strip.y + strip.h - 4.0f * scale_) {
+            if (ContainsPt(strip.ChipRect(chip_left, chip.width, 4.0f * scale_), x, y)) {
                 r.region = HitTestResult::TabGroup;
                 r.index = chip.group;
                 return r;
@@ -227,7 +226,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
     }
 
     if (vm.settings_open && x >= EffectiveSidebarWidth(rect.right) &&
-        y >= title_bar_height_ + 44*scale_ && y < rect.bottom - status_height_) {
+        y >= ToolbarTop() + 44*scale_ && y < rect.bottom - status_height_) {
         D2D1_RECT_F track{}, thumb{};
         float maximum = 0.0f;
         if (SettingsScrollbarGeometry(vm, rect.right, rect.bottom, track, thumb, maximum) &&
@@ -310,12 +309,14 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                         return r;
                     }
                 }
-                for (int i = 0; i < 3; ++i) {
+                for (int i = 0; i < 4; ++i) {
                     if (ContainsPt(lay.image_view_row[i], x, y)) {
                         r.region = HitTestResult::SettingsImageFolderView;
                         r.index = i;
                         return r;
                     }
+                }
+                for (int i = 0; i < 3; ++i) {
                     if (ContainsPt(lay.folder_sort_row[i], x, y)) {
                         r.region = HitTestResult::SettingsFolderSort;
                         r.index = i;
@@ -376,6 +377,11 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                 }
                 if (ContainsPt(lay.protected_files_row, x, y)) {
                     r.region = HitTestResult::SettingsToggle; r.index = 16; return r;
+                }
+                if (ContainsPt(lay.vertical_tabs_row, x, y)) {
+                    r.region = HitTestResult::SettingsToggle;
+                    r.index = 49;
+                    return r;
                 }
                 if (ContainsPt(lay.pinned_names_row, x, y)) {
                     r.region = HitTestResult::SettingsToggle;
@@ -578,17 +584,14 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
         return r;
     }
 
-    // Drawing and hit testing share both toolbar rows.
-    if (x >= EffectiveSidebarWidth(rect.right) && y < title_bar_height_ + toolbar_height_) {
-        const auto toolbar = MakeToolbarLayout(rect.right, scale_, title_bar_height_, margin_,
-            NewButtonWidthPx(rect.right-EffectiveSidebarWidth(rect.right) < 600 * scale_), EffectiveSidebarWidth(rect.right),
-            vm.pane.filter_expand, vm.archive_view || archive_toolbar_motion_.value > 0.0f, EmptyRecycleButtonWidthPx(vm.pane.is_recycle), vm.toolbar_order);
+    if (y < ToolbarTop() + 44 * scale_ && (VerticalTabs() || x >= EffectiveSidebarWidth(rect.right))) {
+        const auto toolbar = NavigationBar(rect.right);
         const HitTestResult::Region nav[] = {HitTestResult::NavBack, HitTestResult::NavForward,
             HitTestResult::NavUp, HitTestResult::NavRefresh};
-        const bool searchOverlay=vm.address_searching && rect.right-EffectiveSidebarWidth(rect.right)<480*scale_;
+        const bool searchOverlay = vm.address_searching && toolbar.compact_search;
         if (!searchOverlay)
             for (int i=0; i<4; ++i) if (RectContains(toolbar.navigation[i],x,y)) {r.region=nav[i]; return r;}
-        const auto searchBounds=searchOverlay ? SearchBarRect(rect.right) : toolbar.search;
+        const auto searchBounds = searchOverlay ? toolbar.expanded_search : toolbar.search;
         if (RectContains(toolbar.operations,x,y)) {r.region=HitTestResult::OperationCenter; return r;}
         if (RectContains(searchBounds,x,y)) {
             r.region = HitTestResult::AddressSearch;
@@ -617,7 +620,13 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             }
             return r;
         }
+        return r;
+    }
+    if (x >= EffectiveSidebarWidth(rect.right) && y < title_bar_height_ + ToolbarHeight()) {
         if (vm.settings_open) return r;
+        const auto toolbar = MakeToolbarLayout(rect.right, scale_, ToolbarTop(), margin_,
+            NewButtonWidthPx(rect.right-EffectiveSidebarWidth(rect.right) < 600 * scale_), EffectiveSidebarWidth(rect.right),
+            vm.pane.filter_expand, vm.archive_view || archive_toolbar_motion_.value > 0.0f, EmptyRecycleButtonWidthPx(vm.pane.is_recycle), vm.toolbar_order);
         if (vm.archive_view && vm.pane.selected_count > 0 && RectContains(toolbar.extract,x,y)) {r.region=HitTestResult::Extract; return r;}
         if (vm.archive_view && !vm.pane.loading && RectContains(toolbar.extract_all,x,y)) {r.region=HitTestResult::ExtractAll; return r;}
         if (vm.can_edit_archive && RectContains(toolbar.archive_add,x,y)) {r.region=HitTestResult::ArchiveAdd; return r;}
@@ -683,7 +692,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
     }
     // Sidebar.
     D2D1_RECT_F sb = SidebarRect(rect.right, rect.bottom);
-    if (RectContains(HomeButtonRect(EffectiveSidebarWidth(rect.right), title_bar_height_ + margin_, scale_), x, y)) {
+    if (RectContains(SidebarHomeRect(rect.right), x, y)) {
         r.region = HitTestResult::HomeButton;
         r.path = L"pulse:home";
         r.label = l10n::Get(l10n::StringId::Home);
@@ -1043,7 +1052,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             }
             if (!paneVm.loading && paneVm.EntryCount() == 0 && !paneVm.date_groups && !paneVm.is_changes &&
                 (paneVm.listing_failed || !paneVm.filter_text.empty() ||
-                 (paneVm.is_file_system && paneVm.can_create))) {
+                 (!paneVm.differences_only && paneVm.is_file_system && paneVm.can_create))) {
                 const auto rows = D2D1::RectF(paneRc.left, listTop, paneRc.right, paneRc.bottom);
                 const PaneEmptyLayout emptyLayout = paneVm.listing_failed ?
                     MakeListingFailureLayout(rows, scale_) : MakePaneEmptyLayout(rows, scale_, true);
@@ -1117,7 +1126,8 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                             (rowHot || entry.starred);
                         const auto changeIt = paneVm.change_badges.find(idx);
                         const ChangeBadge* change = changeIt != paneVm.change_badges.end() && HasChangeBadge(changeIt->second) ? &changeIt->second : nullptr;
-                        const bool grid = paneVm.view_mode == ViewMode::ExtraLargeIcons || paneVm.view_mode == ViewMode::LargeIcons || paneVm.view_mode == ViewMode::MediumIcons;
+                        const bool grid = IsPhotoView(paneVm.view_mode) || paneVm.view_mode == ViewMode::ExtraLargeIcons ||
+                            paneVm.view_mode == ViewMode::LargeIcons || paneVm.view_mode == ViewMode::MediumIcons;
                         if (change && grid) {
                             const float bw = std::min(ChangeBadgeWidth(*change, scale_, compositor_), cell.right - cell.left - 12 * scale_);
                             const float bx = (cell.left + cell.right - bw) * 0.5f;

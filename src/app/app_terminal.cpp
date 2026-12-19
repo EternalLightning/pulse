@@ -280,15 +280,17 @@ bool HandleEmbeddedTerminalMessage(AppState& state, UINT message, WPARAM wp, LPA
             state.terminalSuppressedChar = L'\t';
             return false;
         }
-        state.terminalSuppressedChar = 0;
+        // TranslateMessage may also post the control character for this key.
+        state.terminalSuppressedChar = ctrl && !alt && key >= 'A' && key <= 'Z' ? key - 'A' + 1 : 0;
         if (app::LookupCommandShortcut(key, ctrl, shift, alt) == app::CmdTerminalPanel) {
             ToggleEmbeddedTerminal(state);
         } else if (ctrl && !alt && key == 'C' && (shift || terminal.HasSelection())) {
-            if (terminal.HasSelection()) ops::WriteClipboardText(terminal.SelectedText(), hwnd);
-            state.terminalSuppressedChar = 3;
+            if (terminal.HasSelection() && ops::WriteClipboardText(terminal.SelectedText(), hwnd)) {
+                terminal.ClearSelection();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
         } else if (ctrl && !alt && key == 'V') {
             terminal.Paste(ClipboardText(hwnd));
-            state.terminalSuppressedChar = 22;
         } else if (!(alt && key == VK_F4) && terminal.Key(key, shift, alt, ctrl, ui::AnimationTimeMs(), animate)) {
             InvalidateRect(hwnd, nullptr, FALSE);
         } else {
@@ -319,12 +321,15 @@ bool HandleEmbeddedTerminalMessage(AppState& state, UINT message, WPARAM wp, LPA
     POINT point{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
     if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) ScreenToClient(hwnd, &point);
     auto panel = state.renderer.DetailsPanelRect(w, h);
-    panel.left += 4.0f * state.scale; // the common splitter owns this edge
+    const float grip = 4.0f * state.scale;
+    const auto splitter = D2D1::RectF(panel.left - grip, panel.top, panel.left + grip, panel.bottom);
+    panel.left = splitter.right;
     panel.right = (std::min)(panel.right, w - state.renderer.Margin());
     const bool inside = Within(panel, point);
     const bool close = inside && Within(state.renderer.TerminalCloseRect(w, h), point);
     const float x = static_cast<float>(point.x), y = static_cast<float>(point.y);
     if (message == WM_LBUTTONDOWN) {
+        if (Within(splitter, point)) return false;
         FocusTerminal(state, inside);
         if (!inside) return false;
         if (close) {

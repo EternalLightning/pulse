@@ -25,6 +25,8 @@ struct FolderSizesUiCache {
         fs::SnapshotPtr snapshot;
         std::wstring path;
         ui::SortDirection direction = ui::SortDirection::Asc;
+        ui::SortColumn column = ui::SortColumn::Name;
+        model::SecondarySort secondary;
         int folders = 0;
         uint64_t revision = 0;
     };
@@ -67,8 +69,15 @@ FolderSizesUiCache& Cache(AppState& s) {
     if (!s.folder_sizes_ui_cache) s.folder_sizes_ui_cache = std::make_shared<FolderSizesUiCache>();
     return *s.folder_sizes_ui_cache;
 }
+bool NeedsSizeSort(ui::SortColumn primary, const model::SecondarySort& secondary, bool flat) {
+    const int size = secondary.Priority(primary, ui::SortColumn::Size);
+    if (!size || flat) return size != 0;
+    // A full name breaks every tie within one directory, but can repeat across flat-view parents.
+    const int name = secondary.Priority(primary, ui::SortColumn::Name);
+    return !name || size < name;
+}
 bool Sortable(const app::Tab& tab) {
-    return tab.sort_column == ui::SortColumn::Size && !tab.loading && tab.snapshot &&
+    return NeedsSizeSort(tab.sort_column, tab.secondary_sort, tab.FlatView()) && !tab.loading && tab.snapshot &&
         tab.snapshot_path == tab.current_path && !tab.content_results &&
         tab.archive_file.empty() && !tab.current_path.empty() && !fs::IsVirtualPath(tab.current_path);
 }
@@ -77,6 +86,7 @@ bool SortCurrent(const FolderSizesUiCache& cache, const app::Pane& pane, int fol
     return std::any_of(cache.sorts.begin(), cache.sorts.end(), [&](const auto& stamp) {
         return stamp.owner.lock() == pane.lifetime_token && stamp.snapshot == tab.snapshot &&
             stamp.path == tab.current_path && stamp.direction == tab.sort_direction &&
+            stamp.column == tab.sort_column && stamp.secondary == tab.secondary_sort &&
             stamp.folders == folders && stamp.revision == cache.revision;
     });
 }
@@ -104,7 +114,7 @@ void RememberSort(FolderSizesUiCache& cache, const app::Pane& pane, int folders)
         stamp = std::prev(cache.sorts.end());
     }
     *stamp = {pane.lifetime_token, pane.view.snapshot, pane.view.current_path,
-        pane.view.sort_direction, folders, cache.revision};
+        pane.view.sort_direction, pane.view.sort_column, pane.view.secondary_sort, folders, cache.revision};
 }
 std::wstring FolderPath(const ui::PaneViewModel& pane, int source) {
     if (source < 0 || static_cast<size_t>(source) >= (pane.snapshot ? pane.snapshot->size() : pane.entries.size())) return {};
@@ -130,7 +140,7 @@ void FillFolderSizesImpl(AppState& s, ui::WindowViewModel& vm, bool prepare_requ
         auto& pane = slot.pane;
         pane.folder_size_labels.clear();
         pane.folder_size_actions.clear();
-        const bool sort_sizes = pane.sort_column == ui::SortColumn::Size;
+        const bool sort_sizes = NeedsSizeSort(pane.sort_column, pane.secondary_sort, pane.flat_view);
         const bool enabled = (ui::ShowsFolderSize(pane.view_mode) || sort_sizes) && !pane.loading &&
             pane.is_file_system && !pane.is_search && !pane.is_recycle;
         std::vector<int> visible_sources;
@@ -274,8 +284,7 @@ bool ApplyFolderSizeSort(AppState& s) {
 #ifdef PULSE_FOLDER_SIZES_TESTING
         ++cache.stats.sort_passes;
 #endif
-        struct Key { uint64_t bytes; bool known; };
-        std::vector<Key> keys;
+        std::vector<model::EntrySortSize> keys;
         keys.reserve(tab.snapshot->size());
         for (const auto& entry : *tab.snapshot) {
             if (!entry.is_dir) keys.push_back({entry.size, true});
@@ -288,16 +297,8 @@ bool ApplyFolderSizeSort(AppState& s) {
         const auto less = [&](size_t a, size_t b) {
             const auto& left = (*tab.snapshot)[a];
             const auto& right = (*tab.snapshot)[b];
-            const bool left_folder = left.is_dir || (!left.link_target.empty() && left.link_target_is_dir);
-            const bool right_folder = right.is_dir || (!right.link_target.empty() && right.link_target_is_dir);
-            if (left_folder != right_folder && folders != app::FolderSortMode::Mixed)
-                return app::EntryLess(left, right, ui::SortColumn::Name, tab.sort_direction, folders, tab.current_path);
-            // Unknown totals stay last within their group in either direction.
-            if (keys[a].known != keys[b].known) return keys[a].known;
-            if (keys[a].bytes != keys[b].bytes)
-                return tab.sort_direction == ui::SortDirection::Asc ? keys[a].bytes < keys[b].bytes : keys[a].bytes > keys[b].bytes;
-            return app::EntryLess(left, right, ui::SortColumn::Name, tab.sort_direction,
-                app::FolderSortMode::Mixed, tab.current_path);
+            return app::EntryLess(left, right, tab.sort_column, tab.sort_direction, folders,
+                tab.current_path, tab.FlatView(), tab.secondary_sort, &keys[a], &keys[b]);
         };
         std::vector<size_t> order(keys.size());
         std::iota(order.begin(), order.end(), size_t{0});

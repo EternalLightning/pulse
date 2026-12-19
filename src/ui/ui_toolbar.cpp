@@ -21,10 +21,8 @@ void MainRenderer::DrawToolbar(const WindowViewModel& vm, const D2D1_RECT_F& rec
 
 void MainRenderer::DrawNavigationBar(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme) {
     auto* dc = compositor_->Dc();
-    const float left = EffectiveSidebarWidth(rect.right);
-    const bool compact = rect.right-left < 600*scale_;
-    const auto layout = MakeToolbarLayout(rect.right,scale_,title_bar_height_,margin_,NewButtonWidthPx(compact),left,vm.pane.filter_expand,vm.archive_view,EmptyRecycleButtonWidthPx(vm.pane.is_recycle),vm.toolbar_order);
-    const float address_opacity = rect.right - left < 480 * scale_
+    const auto layout = NavigationBar(rect.right);
+    const float address_opacity = layout.compact_search
         ? AddressSearchContentOpacity(1.0f - vm.address_search_animation) : 1.0f;
     if (address_opacity > 0.0f) {
         if (address_opacity < 1.0f) dc->PushLayer(D2D1::LayerParameters(rect, nullptr,
@@ -40,7 +38,7 @@ void MainRenderer::DrawNavigationBar(const WindowViewModel& vm, const D2D1_RECT_
             toolbar_icons::DrawNavigationButton(painter_, r, kNavigationGlyphs[i], theme, state, IsHighContrast());
         }
         // Breadcrumb address bar: segments clickable, empty area -> edit mode.
-        D2D1_RECT_F addrRc = AddressBarRect(rect.right);
+        const auto addrRc = layout.address;
         fluent::ControlState addrState{};
         addrState.hovered = !vm.address_editing && IsHovered(vm, HitTestResult::AddressBar);
         painter_.DrawTextFieldFrame(addrRc, addrState);
@@ -100,7 +98,10 @@ void MainRenderer::DrawNavigationBar(const WindowViewModel& vm, const D2D1_RECT_
                         DrawBreadcrumbSegmentLabel(painter_, *compositor_, theme, placed[i], i != 0,
                             highlighted ? theme.text_selected : theme.text);
                     }
-                    if (placed.empty() && !vm.pane.path.empty()) {
+                    if (placed.empty() && VerticalTabs()) {
+                        painter_.DrawGlyph(vm.pane.is_home ? kIconHome : vm.settings_open ? kIconSettings : kIconFolder,
+                            addrRc, theme.text, IsHighContrast(), 16.0f);
+                    } else if (placed.empty() && !vm.pane.path.empty()) {
                         MakeBrush(dc, theme.text, brText_);
                         DrawTextRect(dc, compositor_->AddressFormat(), brText_.get(), vm.pane.path,
                             addrRc.left + 12.0f * scale_, addrRc.top,
@@ -156,10 +157,11 @@ void MainRenderer::DrawCommandBar(const WindowViewModel& vm, const D2D1_RECT_F& 
     const float left = EffectiveSidebarWidth(rect.right);
     const bool compact = rect.right-left < 600*scale_;
     const float archive_opacity = archive_toolbar_motion_.value;
-    const auto layout = MakeToolbarLayout(rect.right,scale_,title_bar_height_,margin_,NewButtonWidthPx(compact),left,
+    const auto layout = MakeToolbarLayout(rect.right,scale_,ToolbarTop(),margin_,NewButtonWidthPx(compact),left,
         vm.pane.filter_expand,vm.archive_view || archive_opacity > 0.0f,EmptyRecycleButtonWidthPx(vm.pane.is_recycle),vm.toolbar_order);
     MakeBrush(dc,theme.stroke_divider,brStrokeDivider_);
-    FillRect(dc,brStrokeDivider_.get(),left+margin_,title_bar_height_+44*scale_,rect.right-left-2*margin_,scale_);
+    if (!VerticalTabs())
+        FillRect(dc,brStrokeDivider_.get(),left+margin_,title_bar_height_+44*scale_,rect.right-left-2*margin_,scale_);
     constexpr float icon_slot_dip = 18.0f;
     const auto icon_bounds=[&](float cx,float cy) {
         const float radius = icon_slot_dip * scale_ * 0.5f;

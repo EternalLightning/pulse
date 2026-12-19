@@ -349,6 +349,13 @@ bool TransferLayoutTabIntoPaneArea(AppState& source, size_t index, AppState& des
     return true;
 }
 
+static bool InTabDropArea(const AppState& target, POINT client) {
+    if (!target.renderer.VerticalTabs())
+        return client.y >= 0 && client.y < target.renderer.TitleBarHeight();
+    const auto area = target.renderer.VerticalTabsRect(static_cast<float>(target.compositor.Width()));
+    return client.x >= area.left && client.x < area.right && client.y >= 0 && client.y < area.bottom;
+}
+
 bool TryTransferLayoutTabAtScreenPoint(AppState& source, size_t index, POINT screen_point) {
     bool transferred = false;
     bool covered_by_window = false;
@@ -366,7 +373,7 @@ bool TryTransferLayoutTabAtScreenPoint(AppState& source, size_t index, POINT scr
             static_cast<float>(target.compositor.Height()));
         const ui::HitTestResult hit = target.renderer.HitTest(BuildVm(target, false), bounds,
             static_cast<float>(client.x), static_cast<float>(client.y));
-        if (client.y >= 0 && client.y < static_cast<LONG>(target.renderer.TitleBarHeight())) {
+        if (InTabDropArea(target, client)) {
             transferred = TransferLayoutTab(source, index, target);
             return;
         }
@@ -406,7 +413,7 @@ bool TryMergeWindowAtScreenPoint(AppState& source, POINT screen_point) {
             screen_point.y < wr.top || screen_point.y >= wr.bottom) return;
         POINT client = screen_point;
         ScreenToClient(hwnd, &client);
-        if (client.y > static_cast<LONG>(target.renderer.TitleBarHeight())) return;
+        if (!InTabDropArea(target, client)) return;
         while (!source.window_tabs.items.empty()) {
             if (!TransferLayoutTab(source, 0, target, false)) return;
         }

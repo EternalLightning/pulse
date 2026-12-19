@@ -10,12 +10,14 @@
 #include "../app/directory_projection.h"
 #include "unc_search_banner_fixture.h"
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
+#include <mutex>
 #include <string_view>
 
-// Application-level request/result race fixture; worker/watch/services never
-// start. All listings, notifications and store dirty markers are memory-only.
+// Application-level request/result races. Only --column-sort-only starts a
+// worker, with a private fixture directory and deferred result delivery.
 namespace {
 int failures = 0;
 void Check(bool ok, const char* label) {
@@ -409,6 +411,76 @@ void ListingRaceCases(pulse::AppState& s, pulse::app::Tab& tab, const std::wstri
         "matching background deletion publication preserves order, selection and shared cache");
 }
 
+void ColumnSortCase(pulse::AppState& s, pulse::app::Tab& tab) {
+    using namespace pulse;
+    namespace disk = std::filesystem;
+    const auto root = disk::absolute(L"bench_data") /
+        (L"column-sort-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    if (!disk::create_directories(root)) {
+        Check(false, "create isolated column sort fixture");
+        return;
+    }
+    disk::create_directory(root / L"a");
+    disk::create_directory(root / L"z");
+    const auto path = fs::NormalizePath(root.wstring());
+    auto second = std::make_unique<app::Pane>();
+    auto& other = second->view;
+    s.window_tabs.Active()->panes.push_back(std::move(second));
+    app::RebuildLayoutRoot(*s.window_tabs.Active());
+    tab.current_path = fs::ParentPath(path);
+    tab.column_layout = true;
+    tab.column_strip.for_path = tab.current_path;
+    tab.sort_column = other.sort_column = ui::SortColumn::Type;
+    tab.sort_direction = other.sort_direction = ui::SortDirection::Asc;
+    tab.secondary_sort.ToggleOrAppend(tab.sort_column, ui::SortColumn::Name);
+    other.secondary_sort = tab.secondary_sort;
+    auto listing = std::make_shared<std::vector<fs::DirEntry>>(1);
+    listing->front().name = root.filename().wstring();
+    listing->front().attrs = FILE_ATTRIBUTE_DIRECTORY;
+    listing->front().is_dir = true;
+    tab.SetSnapshot(listing);
+    tab.SelectOnly(0);
+
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::vector<app::WorkResult> results;
+    Check(s.worker.Start([&](app::WorkResult result) {
+        if (!result.final || result.path != path) return;
+        std::lock_guard lock(mutex);
+        results.push_back(std::move(result));
+        ready.notify_one();
+    }), "start isolated column sort worker");
+    SyncColumnStrips(s);
+    const auto preview = tab.column_strip.child.generation;
+    tab.secondary_sort.ToggleOrAppend(tab.sort_column, ui::SortColumn::Name);
+    SyncColumnStrips(s);
+    Check(preview && SharedColumnStripGeneration(s, path, &other) == preview,
+        "an unchanged requester can still borrow the original preview sort");
+    other.secondary_sort = tab.secondary_sort;
+    Check(SharedColumnStripGeneration(s, path, &other, preview) == preview,
+        "cancellation still recognizes the preview owner after a secondary sort change");
+    s.appPrefs.folder_views.SetSort(path, other.sort_column, other.sort_direction, other.secondary_sort);
+    StartLoadingPath(s, other, path);
+    const auto requested = other.pending_generation;
+    Check(requested && requested != preview, "opening a re-sorted preview requests a separate generation");
+    {
+        std::unique_lock lock(mutex);
+        ready.wait_for(lock, std::chrono::seconds(5), [&] { return results.size() >= 2; });
+    }
+    s.worker.Stop();
+    for (auto& result : results) if (result.generation == preview) ApplyWorkerResult(s, result);
+    Check(tab.column_strip.child.snapshot && !tab.column_strip.child.generation &&
+        other.loading && other.pending_generation == requested,
+        "delayed preview completion leaves the new pane waiting for its own sort");
+    for (auto& result : results) if (result.generation == requested) ApplyWorkerResult(s, result);
+    Check(!other.loading && !other.pending_generation && other.applied_generation == requested &&
+        other.EntryCount() == 2 && other.EntryAt(0).name == L"z",
+        "new pane finishes in descending secondary order");
+    s.watches.Stop();
+    Check(disk::remove(root / L"a") && disk::remove(root / L"z") && disk::remove(root),
+        "remove isolated column sort fixture");
+}
+
 void ArchitectureCases(pulse::AppState& s, pulse::app::Tab& tab, const std::wstring& path) {
     using namespace pulse;
     s.themeOverride = ui::ThemeMode::Dark;
@@ -547,12 +619,14 @@ int main(int argc, char** argv) {
     tab.current_path = path;
     const bool transfer_only = argc == 2 && std::string_view(argv[1]) == "--transfer-title-only";
     const bool listing_only = argc == 2 && std::string_view(argv[1]) == "--listing-races-only";
+    const bool column_sort_only = argc == 2 && std::string_view(argv[1]) == "--column-sort-only";
     const bool banner_only = argc == 2 && std::string_view(argv[1]) == "--unc-banner-only";
     if (transfer_only) TransferAndTitleCases(s, tab, path);
     else if (listing_only) ListingRaceCases(s, tab, path);
+    else if (column_sort_only) ColumnSortCase(s, tab);
     else if (banner_only) failures += bench::RunUncSearchBannerCases(s, tab);
     else CreatedItemCases(s, tab, path);
-    if (!banner_only && !transfer_only && !listing_only &&
+    if (!banner_only && !transfer_only && !listing_only && !column_sort_only &&
         (argc != 2 || std::string_view(argv[1]) != "--created-only")) {
         ListingRaceCases(s, tab, path);
         ArchitectureCases(s, tab, path);

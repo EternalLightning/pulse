@@ -499,17 +499,24 @@ void EnsureOperationWindow(AppState& s) {
     s.operationWindow = std::make_unique<ui::FileOperationWindow>();
     ui::FileOperationCallbacks operation_callbacks;
     operation_callbacks.cancel = [hwnd] {
-        if (AppState* state = GetAppState(hwnd)) state->ops.CancelCurrent();
+        if (AppState* state = GetAppState(hwnd)) {
+            const auto id = state->operationUiTaskId;
+            const auto status = state->ops.Status(id);
+            if (!status.active || status.task_id != id) return;
+            if (status.type == ops::OpType::Copy || status.type == ops::OpType::Move)
+                state->ops.CancelTask(id);
+            else state->ops.CancelCurrent();
+        }
     };
     operation_callbacks.pause = [hwnd] {
-        if (AppState* state = GetAppState(hwnd)) state->ops.PauseCurrent();
+        if (AppState* state = GetAppState(hwnd)) state->ops.PauseTask(state->operationUiTaskId);
     };
     operation_callbacks.resume = [hwnd] {
-        if (AppState* state = GetAppState(hwnd)) state->ops.ResumeCurrent();
+        if (AppState* state = GetAppState(hwnd)) state->ops.ResumeTask(state->operationUiTaskId);
     };
     operation_callbacks.dismiss = [hwnd] {
         if (AppState* state = GetAppState(hwnd)) {
-            state->operationDismissedTaskId = state->ops.Status().task_id;
+            state->operationDismissedTaskId = state->operationUiTaskId;
             state->operationPinnedByUser = false;
         }
     };
@@ -519,11 +526,14 @@ void EnsureOperationWindow(AppState& s) {
     }
     s.operationWindow->SetTheme(s.darkMode, s.accentColor);
 }
-void PinAndShowOperationWindow(AppState& s) {
+void PinAndShowOperationWindow(AppState& s, uint64_t task_id) {
     EnsureOperationWindow(s);
     if (!s.operationWindow) return;
-    const ops::OpStatus status = s.ops.Status();
+    const ops::OpStatus status = s.ops.Status(task_id);
+    if (task_id && status.task_id != task_id) return;
     if (!status.active && status.summary.empty() && status.last_error.empty()) return;
+    s.operationUiTaskId = status.task_id;
+    s.operationFinishedAt = {};
     s.operationDismissedTaskId = 0;
     s.operationPinnedByUser = true;
     s.operationAutoShown = true;
@@ -582,7 +592,7 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
             std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
     };
     auto name_conflict = s.ops.TakeNameConflict();
-    const ops::OpStatus status = s.ops.Status();
+    const ops::OpStatus status = s.ops.Status(s.operationPinnedByUser ? s.operationUiTaskId : 0);
     s.operationWindow->Update(status);
 
     if (name_conflict && !s.exit_requested && IsWindowVisible(s.hwnd)) {

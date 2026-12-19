@@ -94,15 +94,16 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
         dc->SetTransform(transform);
     };
     auto section=[&](int i,I title) { text(l10n::Get(title),lay.section[i]); };
-    auto segmented=[&](D2D1_RECT_F card,D2D1_RECT_F const* choices,const I* labels,const int* values,int current,H::Region hit,I title,const std::wstring& desc,float description_height=21.0f) {
+    auto segmented=[&](D2D1_RECT_F card,const auto& choices,const I* labels,const int* values,int current,H::Region hit,I title,const std::wstring& desc,float description_height=21.0f) {
+        const int count = static_cast<int>(std::size(choices));
         const bool stacked=choices[0].left<card.left+100*scale_;
         label(card,l10n::Get(title),desc,L"\xE8A4",stacked ? card.right-16*scale_ : choices[0].left-12*scale_,description_height);
-        painter_.DrawSegmentedTrack(D2D1::RectF(choices[0].left,choices[0].top,choices[2].right,choices[2].bottom));
-        for(int i=0;i<3;++i) {
+        painter_.DrawSegmentedTrack(D2D1::RectF(choices[0].left,choices[0].top,choices[count-1].right,choices[count-1].bottom));
+        for(int i=0;i<count;++i) {
             fluent::SegmentedItemSpec item{};item.bounds=choices[i];item.text=l10n::Get(labels[i]);
             if (labels[i] == I::ViewExtraLarge) item.text = l10n::Pick(L"超大图标", L"XL icons");
             item.state.checked=current==values[i];item.state.hovered=IsHovered(vm,hit,i);
-            item.shared_track=true; item.position=i==0 ? fluent::SegmentPosition::First : i==2 ? fluent::SegmentPosition::Last : fluent::SegmentPosition::Middle;
+            item.shared_track=true; item.position=i==0 ? fluent::SegmentPosition::First : i==count-1 ? fluent::SegmentPosition::Last : fluent::SegmentPosition::Middle;
             DrawSettingsSegment(vm, item);
         }
     };
@@ -326,13 +327,14 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
             toggle(lay.list_style_row[2], I::ListSizeBar, I::ListSizeBarDesc, L"\xE9D2", vm.settings_list_size_bar, 19);
             const I folder_sort[] = {I::FolderSortTop, I::FolderSortFollow, I::FolderSortMixed};
             const int folder_sort_values[] = {0, 1, 2};
-            const I image_modes[] = {I::ViewDetails, I::ViewLarge, I::ViewExtraLarge};
+            const I image_modes[] = {I::ViewDetails, I::ViewLarge, I::ViewExtraLarge, I::ViewPhotos};
+            const int image_values[] = {0, 1, 2, 3};
             const auto& image_desc = l10n::Get(I::ImageFolderViewDesc);
             const auto image_right = lay.image_view_row[0].left < lay.image_view_card.left + 100 * scale_
                 ? lay.image_view_card.right - 16 * scale_ : lay.image_view_row[0].left - 12 * scale_;
             const auto caption = SettingsCaptionHeight(image_desc,
                 image_right - lay.image_view_card.left - 54 * scale_, scale_, &painter_) / scale_;
-            segmented(lay.image_view_card, lay.image_view_row, image_modes, folder_sort_values,
+            segmented(lay.image_view_card, lay.image_view_row, image_modes, image_values,
                       vm.settings_image_folder_view, H::SettingsImageFolderView, I::ImageFolderView, image_desc,
                       std::max(22.0f, caption));
             segmented(lay.folder_sort_card, lay.folder_sort_row, folder_sort, folder_sort_values,
@@ -349,6 +351,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
             dropdown(lay.external_open_card, lay.external_open_choice, I::SettingsExternalOpen,
                      l10n::Get(I::SettingsExternalOpenDesc),
                      l10n::Get(external_modes[std::clamp(vm.settings_external_open_mode, 0, 2)]), 2);
+            toggle(lay.vertical_tabs_row, I::VerticalTabs, I::VerticalTabsDesc, L"\xE8FD", vm.vertical_tabs, 49);
             toggle(lay.pinned_names_row, I::PinnedNames, I::PinnedNamesDesc, L"\xE718", vm.show_pinned_tab_names, 6);
             toggle(lay.last_tab_row, I::CloseLastTabWindow, I::CloseLastTabWindowDesc, L"\xE8BB",
                    vm.settings_close_last_tab_window, 32);
