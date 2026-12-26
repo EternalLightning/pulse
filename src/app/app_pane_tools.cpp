@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "app_pane_tools.h"
+#include "pane_comparison_task.h"
+#include "pane_difference_selection.h"
 #include "../ui/file_operation_dialog.h"
 #include "app_internal.h"
 #include "command_catalog.h"
 #include "context_menu.h"
 #include "../common/display_path.h"
 #include "../fs/directory_sync.h"
-#include "../fs/pane_comparison.h"
 #include <map>
 #include <variant>
 
@@ -24,16 +25,7 @@ std::array<app::Tab*, 2> SideBySideTabs(const AppState& s) {
     return {root.first->pane->ActiveTab(), root.second->pane->ActiveTab()};
 }
 
-bool FolderUsable(const app::Tab* tab) {
-    return tab && !tab->current_path.empty() && !fs::IsVirtualPath(tab->current_path) &&
-        !tab->listing_failed;
-}
-
-struct PanePairStamp {
-    std::array<uint64_t, 2> ids{}, revisions{};
-    std::array<std::wstring, 2> paths;
-    bool operator==(const PanePairStamp&) const = default;
-};
+using app::PanePairStamp;
 
 std::array<uint64_t, 2> PairIds(const std::array<app::Tab*, 2>& tabs) {
     return {tabs[0] ? tabs[0]->network_identity : 0, tabs[1] ? tabs[1]->network_identity : 0};
@@ -72,34 +64,13 @@ struct SyncResult {
     bool changed = false;
 };
 
-struct CompareRequest {
-    PanePairStamp pair;
-    std::array<fs::SnapshotPtr, 2> snapshots;
-    bool content = false;
-    std::atomic_bool cancelled = false;
-};
-
 struct CompareResult {
-    std::shared_ptr<CompareRequest> job;
-    std::shared_ptr<fs::PaneComparison> result;
+    std::shared_ptr<app::PaneComparisonTask> job;
+    std::shared_ptr<const fs::PaneComparison> result;
 };
 
-bool Comparable(const app::Tab* tab) {
-    return FolderUsable(tab) && !tab->loading && !tab->snapshot_provisional &&
-        tab->snapshot && tab->snapshot_path == tab->current_path &&
-        !tab->FlatView() && tab->archive_file.empty() && !tab->net_readonly;
-}
-
-bool Current(const CompareRequest& job, const std::array<app::Tab*, 2>& tabs) {
-    for (size_t i = 0; i < 2; ++i) {
-        const auto* tab = tabs[i];
-        if (!Comparable(tab) || job.snapshots[i] != tab->snapshot || job.pair.ids[i] != tab->network_identity ||
-            job.pair.paths[i] != tab->current_path || job.pair.revisions[i] != tab->navigation_revision) return false;
-    }
-    return true;
-}
-
-using Result = std::variant<LinkedResult, SyncResult, CompareResult>;
+using SelectionJob = std::shared_ptr<app::DifferenceSelection>;
+using Result = std::variant<LinkedResult, SyncResult, CompareResult, SelectionJob>;
 }
 
 struct PaneToolsState {
@@ -108,7 +79,8 @@ struct PaneToolsState {
     std::array<std::wstring, 2> link_roots;
     std::shared_ptr<LinkedRequest> link_job;
     std::shared_ptr<SyncRequest> sync_job;
-    std::shared_ptr<CompareRequest> comparison;
+    std::shared_ptr<app::PaneComparisonTask> comparison;
+    SelectionJob selection;
 };
 
 namespace {
@@ -149,6 +121,7 @@ void FilterDifferences(AppState& s, app::Tab& tab, bool only) {
 
 void ClearComparison(AppState& s, PaneToolsState& state) {
     if (!state.comparison) return;
+    CancelRequest(state.selection);
     CancelRequest(state.comparison);
     for (auto& layout : s.window_tabs.items) {
         for (auto& pane : layout->panes) {
@@ -161,10 +134,25 @@ void ClearComparison(AppState& s, PaneToolsState& state) {
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
 
+void ApplySelection(AppState& s, PaneToolsState& state, const SelectionJob& job) {
+    if (state.selection != job) return;
+    state.selection.reset();
+    ValidatePaneComparison(s);
+    auto* tab = ActiveTab(s);
+    if (!state.comparison || !tab) return;
+    if (!job->ready) {
+        s.notification_toast.ShowError(s.hwnd, l10n::Get(S::PaneCompare), l10n::Get(S::PaneCompareFailed));
+        return;
+    }
+    if (!job->Apply(*tab, s.places)) return;
+    s.hitTestVmValid = false;
+    if (tab->selected_index >= 0) EnsureRowVisible(s, *tab, tab->selected_index, true);
+}
+
 void ApplyComparison(AppState& s, PaneToolsState& state, const CompareResult& completed) {
     if (state.comparison != completed.job) return;
     const auto tabs = SideBySideTabs(s);
-    if (!Current(*completed.job, tabs)) {
+    if (!completed.job->Current(tabs)) {
         ClearComparison(s, state);
         return;
     }
@@ -332,11 +320,11 @@ void FillPaneToolsCommandContext(const AppState& s, app::CommandContext& context
     const auto tabs = SideBySideTabs(s);
     if (!tabs[0] || !tabs[1]) return;
     context.side_by_side = true;
-    const bool folders = FolderUsable(tabs[0]) && FolderUsable(tabs[1]);
+    const bool folders = app::IsUsablePaneFolder(tabs[0]) && app::IsUsablePaneFolder(tabs[1]);
     context.link_browsing_on = s.pane_tools && s.pane_tools->link_ids == PairIds(tabs);
     context.can_link_browsing = folders || context.link_browsing_on;
-    context.can_compare_panes = Comparable(tabs[0]) && Comparable(tabs[1]);
-    if (s.pane_tools && s.pane_tools->comparison && Current(*s.pane_tools->comparison, tabs)) {
+    context.can_compare_panes = app::CanComparePane(tabs[0]) && app::CanComparePane(tabs[1]);
+    if (s.pane_tools && s.pane_tools->comparison && s.pane_tools->comparison->Current(tabs)) {
         context.comparison_ready = tabs[0]->comparison && tabs[1]->comparison;
         context.comparing_panes = !context.comparison_ready;
         context.comparison_content = s.pane_tools->comparison->content;
@@ -357,7 +345,7 @@ void ResetInvalidPaneTools(AppState& s) {
 }
 
 void ValidatePaneComparison(AppState& s) {
-    if (s.pane_tools && s.pane_tools->comparison && !Current(*s.pane_tools->comparison, SideBySideTabs(s)))
+    if (s.pane_tools && s.pane_tools->comparison && !s.pane_tools->comparison->Current(SideBySideTabs(s)))
         ClearComparison(s, *s.pane_tools);
 }
 
@@ -368,25 +356,15 @@ void RunPaneComparisonCommand(AppState& s, int command) {
         return;
     }
     const auto tabs = SideBySideTabs(s);
-    if (!Comparable(tabs[0]) || !Comparable(tabs[1])) return;
+    if (!app::CanComparePane(tabs[0]) || !app::CanComparePane(tabs[1])) return;
     auto& state = Tools(s);
     if (command == app::CmdCompareMetadata || command == app::CmdCompareContent) {
         ClearComparison(s, state);
-        auto job = std::make_shared<CompareRequest>();
-        job->pair = PairStamp(tabs);
-        job->snapshots = {tabs[0]->snapshot, tabs[1]->snapshot};
-        job->content = command == app::CmdCompareContent;
+        auto job = std::make_shared<app::PaneComparisonTask>(PairStamp(tabs), tabs, command == app::CmdCompareContent);
         state.comparison = job;
         if (!s.worker.EnqueueIo([job, mailbox = state.mailbox] {
-            if (job->cancelled.load()) return;
-            CompareResult completed{job, {}};
-            try {
-                completed.result = std::make_shared<fs::PaneComparison>(fs::ComparePaneSnapshots(
-                    job->snapshots, job->pair.paths, job->content, job->cancelled));
-            } catch (...) {
-                completed.result.reset();
-            }
-            if (!job->cancelled.load()) mailbox->Publish(std::move(completed));
+            auto result = job->Execute();
+            if (!job->cancelled.load()) mailbox->Publish(CompareResult{job, std::move(result)});
         })) {
             ClearComparison(s, state);
             s.notification_toast.ShowError(s.hwnd, l10n::Get(S::PaneCompare), l10n::Get(S::PaneCompareFailed));
@@ -395,16 +373,24 @@ void RunPaneComparisonCommand(AppState& s, int command) {
         s.notification_toast.Show(s.hwnd, l10n::Get(S::PaneCompare), l10n::Get(S::PaneCompareRunning), false);
     } else if (state.comparison && tabs[0]->comparison && tabs[1]->comparison) {
         if (command == app::CmdCompareDifferencesOnly) {
+            CancelRequest(state.selection);
             const bool only = !tabs[0]->differences_only;
             for (auto* tab : tabs) FilterDifferences(s, *tab, only);
         } else if (command == app::CmdCompareSelect) {
             auto* tab = ActiveTab(s);
             if (!tab || !tab->comparison) return;
-            std::vector<int> matches;
-            app::CollectFilterMatches(*tab, &s.places, matches);
-            std::erase_if(matches, [&](int i) { return !fs::IsDifference(tab->comparison->rows[i]); });
-            tab->SelectIndices(matches);
-            if (tab->selected_index >= 0) EnsureRowVisible(s, *tab, tab->selected_index, true);
+            CancelRequest(state.selection);
+            auto job = app::PrepareDifferenceSelection(*tab, s.places);
+            state.selection = job;
+            if (tab->EntryCount() < 16'384) {
+                job->Build();
+                ApplySelection(s, state, job);
+            } else if (!s.worker.EnqueueIo([job, mailbox = state.mailbox] {
+                job->Build();
+                if (!job->cancelled.load()) mailbox->Publish(job);
+            }, {}, app::WorkerPool::IoLane::Local)) {
+                ApplySelection(s, state, job);
+            }
         }
     }
     s.hitTestVmValid = false;
@@ -418,7 +404,7 @@ void ToggleLinkedBrowsing(AppState& s) {
     const auto ids = PairIds(tabs);
     if (state.link_ids == ids) {
         DisableLink(state);
-    } else if (FolderUsable(tabs[0]) && FolderUsable(tabs[1])) {
+    } else if (app::IsUsablePaneFolder(tabs[0]) && app::IsUsablePaneFolder(tabs[1])) {
         DisableLink(state);
         state.link_ids = ids;
         state.link_roots = {tabs[0]->current_path, tabs[1]->current_path};
@@ -478,6 +464,8 @@ void ApplyPaneToolsResults(AppState& s, WPARAM identity) {
             ApplyLinkResult(s, *state, *linked);
         else if (const auto* comparison = std::get_if<CompareResult>(&result))
             ApplyComparison(s, *state, *comparison);
+        else if (const auto* selection = std::get_if<SelectionJob>(&result))
+            ApplySelection(s, *state, *selection);
         else
             ApplySyncResult(s, *state, std::get<SyncResult>(std::move(result)));
     }

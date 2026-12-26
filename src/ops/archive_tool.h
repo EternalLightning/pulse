@@ -20,5 +20,5 @@ struct ArchiveToolResult {
 
 ArchiveToolResult RunArchiveTool(std::vector<std::wstring> args, const std::atomic_bool* cancel,
     const ArchiveProgressCallback& progress, const std::wstring& directory = {},
-    const std::wstring& password = {});
+    const std::wstring& password = {}, uint64_t input_bytes = 0);
 } // namespace pulse::ops

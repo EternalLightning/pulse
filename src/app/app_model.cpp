@@ -5,6 +5,7 @@
 
 // app_model.cpp
 #include "app_model.h"
+#include "pane_projection_internal.h"
 #include "../fs/pane_comparison.h"
 #include "cloud_root_catalog.h"
 #include "network_sidebar.h"
@@ -1810,6 +1811,51 @@ static PaneProjection::Key MakePaneProjectionKey(const Tab& tab, const PlacesCat
     return {tab.snapshot, tab.current_path, tab.filter_text, tab.show_hidden_files, tab.show_protected_os_files,
             places, places ? places->TagRevision() : 0, places ? places->display_aliases : nullptr, grouping, day,
             tab.differences_only ? tab.comparison : nullptr};
+}
+
+PaneSelectionProjection CaptureSelectionProjection(const Tab& tab, const PlacesCatalog& places) {
+    SYSTEMTIME today{};
+    const auto key = MakePaneProjectionKey(tab, &places, today);
+    const auto& projection = tab.view_projection;
+    PaneSelectionProjection rows;
+    if (projection && projection->key.SameFilter(key)) rows.filtered = projection->rows.filtered;
+    if (!rows.filtered && (!tab.ShowsEveryEntry() || !key.filter.empty())) {
+        const auto filter = model::CompileCatalogItemFilter(key.filter, &places);
+        const auto tags = filter.HasTagConditions() ? places.TagIndexSnapshot() : nullptr;
+        rows.filter = [key, filter, tags](std::vector<int>& matches, const std::atomic_bool& cancelled) {
+            const model::ItemFilterTagLookup lookup = [&tags](const std::wstring& path) {
+                return tags ? PlacesCatalog::TagIndicesForPath(*tags, path) : nullptr;
+            };
+            CollectSnapshotMatches(key.snapshot, key.path, {key.show_hidden, key.show_protected},
+                filter, key.aliases, lookup, matches, key.differences.get(), [&] { return cancelled.load(); });
+        };
+    }
+    const bool collapsed = tab.file_groups.HasCollapsedGroups() && tab.EffectiveViewMode() == ui::ViewMode::Details;
+    if (collapsed) {
+        if (!projection || projection->key != key) {
+            // The old grouping cannot identify hidden rows in the new view.
+            rows.filtered = std::make_shared<const std::vector<int>>();
+            rows.filter = {};
+        } else {
+            rows.reverse = projection->rows.reverse;
+            rows.groups = projection->rows.groups;
+            rows.positions = tab.file_groups.Positions(rows.groups);
+        }
+    }
+    rows.current = [key, collapsed, groups = rows.groups, positions = rows.positions](
+                       const Tab& live, const PlacesCatalog& catalog) {
+        SYSTEMTIME date{};
+        if (MakePaneProjectionKey(live, &catalog, date) != key ||
+            (live.file_groups.HasCollapsedGroups() && live.EffectiveViewMode() == ui::ViewMode::Details) != collapsed)
+            return false;
+        if (!collapsed) return true;
+        if (!live.view_projection || live.view_projection->rows.groups != groups) return false;
+        const auto now = live.file_groups.Positions(groups);
+        return now == positions || (now && positions && std::equal(now->groups.begin(), now->groups.end(),
+            positions->groups.begin(), positions->groups.end(),
+            [](const auto& a, const auto& b) { return a.collapsed == b.collapsed; }));
+    };
+    return rows;
 }
 
 bool PaneProjectionReady(const Tab& tab) {

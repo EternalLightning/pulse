@@ -31,6 +31,9 @@ struct DeletePlan {
     uint64_t task_id = 0;
     DeleteOrigin origin = DeleteOrigin::Selection;
     std::vector<DeleteTarget> targets;
+    size_t duplicate_groups = 0;
+    uint64_t duplicate_bytes = 0;
+    std::wstring duplicate_skipped;
 };
 
 struct DeleteConfirmation {

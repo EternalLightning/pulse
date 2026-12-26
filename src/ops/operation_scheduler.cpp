@@ -29,13 +29,13 @@ constexpr uint64_t kShortBytes = 1024 * 1024;
 struct Footprint {
     std::vector<std::wstring> paths;
     std::vector<std::wstring> volumes;
-    unsigned priority = 0; // create, small copy, bulk copy
+    unsigned priority = 0; // short mutation, small copy, bulk copy
     bool files_only = true;
 };
 
 bool Overlap(std::wstring_view a, std::wstring_view b) {
     if (a.size() > b.size()) std::swap(a, b);
-    if (a.size() != b.size() && b[a.size()] != L'\\') return false;
+    if (a.size() != b.size() && !a.ends_with(L'\\') && b[a.size()] != L'\\') return false;
     const auto n = static_cast<int>(a.size());
     return CompareStringOrdinal(a.data(), n, b.data(), n, TRUE) == CSTR_EQUAL;
 }
@@ -64,6 +64,29 @@ std::wstring Resolve(const std::wstring& value, Footprint& footprint, BY_HANDLE_
 
 std::optional<Footprint> Inspect(const OpRequest& request, bool active) {
     Footprint result;
+    if (IsDeleteOperation(request.type) || request.type == OpType::Rename) {
+        const auto& source = request.sources.front();
+        if (!path::IsValidFileName(std::filesystem::path(source).filename().wstring())) return {};
+        BY_HANDLE_FILE_INFORMATION info{};
+        auto input = Resolve(source, result, info);
+        if (input.empty()) return {};
+        const auto attributes = GetFileAttributesW(source.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            info.nNumberOfLinks != 1) return {};
+        if (request.type == OpType::Rename) {
+            // A collision prompt can revise the leaf. Reserve the whole
+            // parent, and never schedule a known replacement out of order.
+            const auto parent = std::filesystem::path(input).parent_path();
+            const auto target = parent / request.new_name;
+            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES ||
+                GetLastError() != ERROR_FILE_NOT_FOUND) return {};
+            result.paths.push_back(parent.wstring());
+        } else {
+            result.paths.push_back(std::move(input));
+        }
+        return result;
+    }
     const bool copying = request.type == OpType::Copy;
     const auto dir = copying ? request.dest_dir : std::filesystem::path(request.sources.front()).parent_path().wstring();
     BY_HANDLE_FILE_INFORMATION info{};
@@ -84,9 +107,11 @@ std::optional<Footprint> Inspect(const OpRequest& request, bool active) {
             bytes += info.nFileSizeHigh ? kShortBytes + 1 : info.nFileSizeLow;
         }
         auto target = destination + leaf;
-        if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        const auto target_attributes = GetFileAttributesW(target.c_str());
+        if (target_attributes != INVALID_FILE_ATTRIBUTES) {
+            if (!copying || (target_attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
             auto existing = Resolve(target, result, info);
-            if (existing.empty() || !copying) return {};
+            if (existing.empty() || Overlap(result.paths.back(), existing)) return {};
             if (!active || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) result.files_only = false;
             result.paths.push_back(std::move(existing));
         } else if (GetLastError() != ERROR_FILE_NOT_FOUND) return {};
@@ -110,30 +135,47 @@ bool Independent(const Footprint& task, const Footprint& earlier, bool parallel)
 }
 } // namespace
 
+bool OpsManager::SingleSelectionDelete(const OpRequest& req) {
+    return (req.type == OpType::RecycleDelete || req.type == OpType::RealDelete) &&
+        req.delete_origin == DeleteOrigin::Selection && !req.is_undo && !req.duplicate_batch &&
+        req.delete_targets.empty() && req.sources.size() == 1;
+}
+
+bool OpsManager::Schedulable(const QueueItem& item) {
+    const auto& req = item.req;
+    if (!item.open_path.empty() || item.recovery_sequence || item.lock_retry || item.elevated_retry ||
+        !item.retry_transfer_plan.empty() || req.is_undo || req.undo_group || req.folder_metadata ||
+        req.folder_action != FolderAction::None || req.link_migration_completed || req.sources.empty() ||
+        (req.name_input && req.name_input->retry_anchor.Valid())) return false;
+    if (req.type == OpType::Copy) return req.sources.size() <= 32;
+    if (SingleSelectionDelete(req)) return true;
+    if (req.type == OpType::Rename)
+        return req.sources.size() == 1 && !path::IsDriveRootPath(req.sources.front()) &&
+            path::IsValidFileName(req.new_name);
+    return (req.type == OpType::CreateFolder || req.type == OpType::CreateTextFile) && req.sources.size() == 1;
+}
+
 // Bound lookahead and starvation. Never hold the UI's mutex across filesystem
 // calls. A retry or undo may have been pushed ahead of the snapshot meanwhile.
 size_t OpsManager::SelectTask(std::unique_lock<std::mutex>& lock, bool parallel) {
-    const auto eligible = [](const QueueItem& item) {
-        const auto& req = item.req;
-        if (!item.open_path.empty() || item.recovery_sequence || item.lock_retry || item.elevated_retry ||
-            !item.retry_transfer_plan.empty() || req.is_undo || req.undo_group || req.folder_metadata ||
-            req.folder_action != FolderAction::None || req.link_migration_completed || req.sources.empty() ||
-            (req.name_input && req.name_input->retry_anchor.Valid())) return false;
-        if (req.type == OpType::Copy) return req.sources.size() <= 32;
-        return (req.type == OpType::CreateFolder || req.type == OpType::CreateTextFile) && req.sources.size() == 1;
-    };
     const size_t fallback = parallel ? SIZE_MAX : 0;
     // Either worker can be the first to finish. Validate against the same
     // occupied slot again after the unlocked filesystem inspection.
     const auto& occupied = active_item_ ? active_item_ : parallel_item_;
-    if (parallel && (!occupied || occupied->req.type != OpType::Copy || !eligible(*occupied)))
+    if (parallel && (!occupied || occupied->req.type != OpType::Copy || !Schedulable(*occupied)))
         return fallback;
     std::vector<std::pair<uint64_t, OpRequest>> snapshot;
     if (parallel) snapshot.emplace_back(occupied->seq, occupied->req);
+    const bool owner_beside_copy = parallel && parallel_item_.has_value();
     for (const auto& item : queue_) {
-        if (snapshot.size() >= kWindow || item.bypasses >= kBypassLimit || !eligible(item)) break;
+        if (snapshot.size() >= kWindow || item.bypasses >= kBypassLimit || !Schedulable(item)) break;
+        // Only the owner beside a running copy may look past blocked
+        // mutations. Copies never overtake them, even on another volume.
+        if (!owner_beside_copy && (IsDeleteOperation(item.req.type) || item.req.type == OpType::Rename)) break;
+        if (!snapshot.empty() && snapshot.back().second.type != OpType::Copy && item.req.type == OpType::Copy)
+            break;
         snapshot.emplace_back(item.seq, item.req);
-        if (item.req.type != OpType::Copy) break;
+        if (!owner_beside_copy && item.req.type != OpType::Copy) break;
     }
     if (snapshot.size() < 2) return fallback;
     lock.unlock();
@@ -170,23 +212,37 @@ void OpsManager::SchedulerThread() {
     for (;;) {
         std::unique_lock lock(mutex_);
         scheduler_cv_.wait(lock, [&] {
-            return !running_ || (schedule_revision_ != seen && !queue_.empty() && active_item_);
+            return !running_ || copy_handoff_ || (schedule_revision_ != seen && !queue_.empty() && active_item_);
         });
-        if (!running_) break;
+        if (!running_) {
+            if (copy_handoff_) {
+                copy_handoff_ = false;
+                parallel_item_.reset();
+            }
+            break;
+        }
         seen = schedule_revision_;
-        const auto index = SelectTask(lock, true);
-        if (index >= queue_.size()) continue;
-        QueueItem item = std::move(queue_[index]);
-        queue_.erase(queue_.begin() + index);
-        parallel_item_ = item;
+        QueueItem item;
+        if (copy_handoff_) {
+            item = *parallel_item_;
+            copy_handoff_ = false;
+        } else {
+            const auto index = SelectTask(lock, true);
+            if (index >= queue_.size()) continue;
+            item = std::move(queue_[index]);
+            queue_.erase(queue_.begin() + index);
+            parallel_item_ = item;
+        }
         ++schedule_revision_;
         if (item.req.type != OpType::Copy) {
             lock.unlock();
             PersistJournal();
             CreateDuringCopy(std::move(item));
         } else {
-            primary_copy_shared_ = true;
-            SaveCopyRetryLocked(*this);
+            if (active_item_ && active_item_->req.type == OpType::Copy) {
+                primary_copy_shared_ = true;
+                SaveCopyRetryLocked(*this);
+            }
             if (!parallel_copy_) {
                 parallel_copy_ = std::make_shared<OpsManager>(record_undo_);
                 parallel_copy_->scheduler_owner_ = this;
@@ -220,7 +276,9 @@ void OpsManager::CompleteParallelCopy(OpsManager& copy) {
         done.completed_ops = ++status_.completed_ops;
         done.deletes_without_mutation = status_.deletes_without_mutation;
         SaveCopyRetryLocked(copy);
-        if (!status_.active && status_.phase != OpPhase::Failed) status_ = done;
+        // Only a pending owner retry needs the previous failure as its
+        // current status. Other failures remain available in finished_tasks_.
+        if (!status_.active && !lock_retry_ && !elevation_retry_) status_ = done;
         finished_tasks_.push_back(std::move(done));
         if (finished_tasks_.size() > 64) finished_tasks_.pop_front();
         copy.finished_tasks_.clear();

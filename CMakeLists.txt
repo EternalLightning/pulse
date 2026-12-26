@@ -137,9 +137,11 @@ function(pulse_enable_lumatext target)
 endfunction()
 
 set(PULSE_BUILD_ID_FILE "${CMAKE_BINARY_DIR}/pulse_build_id.txt")
+# Keep incremental builds stable, but do not carry the previous release's
+# timestamp into About, crash reports and the symbol archive.
 if(DEFINED PULSE_BUILD_ID AND NOT PULSE_BUILD_ID STREQUAL "")
     file(WRITE "${PULSE_BUILD_ID_FILE}" "${PULSE_BUILD_ID}\n")
-elseif(EXISTS "${PULSE_BUILD_ID_FILE}")
+elseif(EXISTS "${PULSE_BUILD_ID_FILE}" AND PULSE_BUILD_ID_VERSION STREQUAL PROJECT_VERSION)
     file(STRINGS "${PULSE_BUILD_ID_FILE}" PULSE_BUILD_ID LIMIT_COUNT 1)
 else()
     string(TIMESTAMP PULSE_BUILD_TIME "%Y%m%dT%H%M%SZ" UTC)
@@ -147,6 +149,7 @@ else()
     set(PULSE_BUILD_ID "${PULSE_BUILD_TIME}-${PULSE_BUILD_RANDOM}")
     file(WRITE "${PULSE_BUILD_ID_FILE}" "${PULSE_BUILD_ID}\n")
 endif()
+set(PULSE_BUILD_ID_VERSION "${PROJECT_VERSION}" CACHE INTERNAL "Version associated with pulse_build_id.txt")
 
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
 configure_file(cmake/pulse_version.h.in generated/pulse_version.h @ONLY)
@@ -313,7 +316,7 @@ add_dependencies(pulse_content_search_test pulse_index)
 
 add_executable(pulse_duplicate_scan_test
     src/bench/duplicate_scan_test.cpp
-    src/app/duplicate_scan.cpp)
+    src/app/duplicate_scan.cpp src/app/duplicate_batch_builder.cpp)
 target_link_libraries(pulse_duplicate_scan_test PRIVATE ole32)
 
 add_executable(pulse_saved_search_test
@@ -661,7 +664,7 @@ target_link_libraries(pulse_recycle_backend_test PRIVATE ole32 shell32 uuid bcry
 # Standalone OpsManager tests need the deletion service's direct dependencies.
 foreach(ops_test_target pulse_ops_test pulse_rename_ops_test pulse_recycle_backend_test pulse_audit_ops_followup_test)
     target_sources(${ops_test_target} PRIVATE
-        src/ops/delete_service.cpp src/ops/delete_operation.cpp src/ops/file_lock_owner.cpp
+        src/ops/delete_service.cpp src/ops/delete_operation.cpp src/ops/duplicate_recycle.cpp src/ops/file_lock_owner.cpp
         src/ops/recycle_undo_validation.cpp src/fs/fs_enum.cpp src/fs/fs_recycle.cpp)
     target_link_libraries(${ops_test_target} PRIVATE
         pulse_localization advapi32 shlwapi netapi32 mpr)
@@ -1067,7 +1070,7 @@ add_executable(pulse_startup_command_test src/bench/startup_command_test.cpp src
 
 add_executable(pulse_locked_operation_test
     src/bench/locked_operation_test.cpp ${pulse_ops_manager_sources}
-    src/ops/delete_service.cpp src/ops/delete_operation.cpp src/ops/file_lock_owner.cpp
+    src/ops/delete_service.cpp src/ops/delete_operation.cpp src/ops/duplicate_recycle.cpp src/ops/file_lock_owner.cpp
     src/ops/recycle_undo_validation.cpp src/ipc/shell_client.cpp src/fs/fs_enum.cpp src/fs/fs_recycle.cpp)
 target_link_libraries(pulse_locked_operation_test PRIVATE
     pulse_localization ole32 shell32 uuid bcrypt advapi32 shlwapi netapi32 mpr rstrtmgr)
@@ -1077,7 +1080,7 @@ target_include_directories(pulse_window_placement_test PRIVATE src)
 
 add_executable(pulse_operation_records_test
     src/bench/operation_records_test.cpp ${pulse_ops_manager_sources}
-    src/ops/delete_service.cpp src/ops/delete_operation.cpp src/ops/file_lock_owner.cpp
+    src/ops/delete_service.cpp src/ops/delete_operation.cpp src/ops/duplicate_recycle.cpp src/ops/file_lock_owner.cpp
     src/ops/recycle_undo_validation.cpp src/ipc/shell_client.cpp src/fs/fs_enum.cpp src/fs/fs_recycle.cpp)
 target_link_libraries(pulse_operation_records_test PRIVATE
     pulse_localization ole32 shell32 uuid bcrypt advapi32 shlwapi netapi32 mpr rstrtmgr)
@@ -1093,7 +1096,7 @@ add_executable(pulse_operation_elevation_adapter_test
     ${pulse_ops_manager_sources} src/ops/operation_permission.cpp
     "${pulse_elevation_worker_source}"
     src/ops/operation_elevation_adapter.cpp src/ops/operation_elevation_transport.cpp
-    src/ops/delete_service.cpp src/ops/delete_operation.cpp src/ops/file_lock_owner.cpp
+    src/ops/delete_service.cpp src/ops/delete_operation.cpp src/ops/duplicate_recycle.cpp src/ops/file_lock_owner.cpp
     src/ops/recycle_undo_validation.cpp src/ipc/shell_client.cpp src/fs/fs_enum.cpp src/fs/fs_recycle.cpp)
 target_compile_definitions(pulse_operation_elevation_adapter_test PRIVATE PULSE_OPERATION_ELEVATION_TESTING)
 target_link_libraries(pulse_operation_elevation_adapter_test PRIVATE
@@ -1108,7 +1111,7 @@ target_link_libraries(pulse_operation_elevation_transport_test PRIVATE shell32 a
 add_executable(pulse_ops_feedback_test
     src/bench/ops_feedback_test.cpp src/bench/localization_test.rc ${pulse_ops_manager_sources}
     src/ops/operation_permission.cpp src/ops/operation_elevation_adapter.cpp src/ops/operation_elevation_transport.cpp
-    src/ops/delete_service.cpp src/ops/delete_operation.cpp src/ops/file_lock_owner.cpp
+    src/ops/delete_service.cpp src/ops/delete_operation.cpp src/ops/duplicate_recycle.cpp src/ops/file_lock_owner.cpp
     src/ops/recycle_undo_validation.cpp src/ipc/shell_client.cpp src/fs/fs_enum.cpp src/fs/fs_recycle.cpp
     src/shell_host/recycle_fileop.cpp src/shell_host/deletion_identity.cpp)
 target_link_options(pulse_ops_feedback_test PRIVATE /MANIFEST:NO)
@@ -1490,6 +1493,18 @@ add_executable(pulse_multi_sort_test EXCLUDE_FROM_ALL src/bench/multi_sort_test.
 pulse_use_application_objects(pulse_multi_sort_test)
 add_executable(pulse_photo_view_test EXCLUDE_FROM_ALL src/bench/photo_view_application_test.cpp)
 pulse_use_application_objects(pulse_photo_view_test)
+add_dependencies(pulse_photo_view_test pulse_preview)
+
+add_executable(pulse_file_check_hash_test EXCLUDE_FROM_ALL src/bench/file_check_hash_test.cpp src/app/file_check_hash.cpp)
+target_compile_options(pulse_file_check_hash_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(pulse_file_check_hash_test PRIVATE bcrypt)
+
+foreach(fixture duplicate_settings_ui duplicate_interaction duplicate_recycle file_check_ui)
+    add_executable(pulse_${fixture}_test EXCLUDE_FROM_ALL src/bench/${fixture}_test.cpp)
+    pulse_use_application_objects(pulse_${fixture}_test)
+endforeach()
+add_dependencies(pulse_duplicate_recycle_test pulse_shell pulse_index)
+add_dependencies(pulse_feature_sync_application_test pulse_shell)
 
 add_executable(pulse_item_reflow_animation_test EXCLUDE_FROM_ALL
     src/bench/item_reflow_animation_test.cpp)
@@ -1533,6 +1548,43 @@ target_link_libraries(pulse_startup_idle_test PRIVATE user32)
 add_executable(pulse_frame_pacing_application_test EXCLUDE_FROM_ALL
     src/bench/frame_pacing_application_test.cpp)
 pulse_use_application_objects(pulse_frame_pacing_application_test)
+
+add_executable(pulse_duplicate_perf_test EXCLUDE_FROM_ALL
+    src/bench/duplicate_perf_test.cpp src/index/content_search.cpp
+    src/app/duplicate_scan.cpp src/app/duplicate_batch_builder.cpp)
+target_link_libraries(pulse_duplicate_perf_test PRIVATE pulse_document_reader pulse_search_language bcrypt psapi shlwapi)
+
+foreach(fixture IN ITEMS resource_latency search_latency interaction_latency)
+    add_executable(pulse_${fixture}_test EXCLUDE_FROM_ALL src/bench/${fixture}_test.cpp)
+    pulse_use_application_objects(pulse_${fixture}_test)
+    target_link_libraries(pulse_${fixture}_test PRIVATE psapi)
+endforeach()
+add_dependencies(pulse_search_latency_test pulse_index)
+add_dependencies(pulse_resource_latency_test pulse_preview pulse_shell)
+add_dependencies(pulse_interaction_latency_test pulse_shell)
+if(NOT PULSE_WITH_SELFTEST)
+    add_library(pulse_resource_index STATIC EXCLUDE_FROM_ALL $<TARGET_OBJECTS:pulse_index_engine>)
+    target_link_libraries(pulse_resource_latency_test PRIVATE pulse_resource_index ${PULSE_INDEX_ENGINE_LIBRARIES})
+endif()
+
+add_executable(pulse_disconnect_latency_test EXCLUDE_FROM_ALL
+    src/bench/disconnect_latency_test.cpp src/fs/fs_net_cache.cpp src/fs/fs_enum.cpp)
+target_include_directories(pulse_disconnect_latency_test PRIVATE src)
+target_compile_definitions(pulse_disconnect_latency_test PRIVATE PULSE_NET_CACHE_TESTING)
+target_link_libraries(pulse_disconnect_latency_test PRIVATE shell32 shlwapi netapi32 psapi)
+
+add_executable(pulse_pane_comparison_bench EXCLUDE_FROM_ALL src/bench/pane_comparison_bench.cpp)
+pulse_use_application_objects(pulse_pane_comparison_bench)
+target_link_libraries(pulse_pane_comparison_bench PRIVATE psapi)
+
+# Only the dialog needs capture hooks. Reuse all other production objects.
+add_executable(pulse_prefs_failure_application_test EXCLUDE_FROM_ALL
+    src/bench/prefs_failure_application_test.cpp src/ui/file_operation_dialog.cpp)
+target_sources(pulse_prefs_failure_application_test PRIVATE
+    "$<FILTER:$<TARGET_OBJECTS:pulse_application_objects>,EXCLUDE,file_operation_dialog[.]cpp[.](obj|o)$>")
+target_link_libraries(pulse_prefs_failure_application_test PRIVATE pulse_application_config)
+target_link_options(pulse_prefs_failure_application_test PRIVATE $<$<CONFIG:Release>:/LTCG>)
+target_compile_definitions(pulse_prefs_failure_application_test PRIVATE PULSE_UI_TEST_HOOKS=1)
 
 add_executable(pulse_image_cache_budget_test EXCLUDE_FROM_ALL
     src/bench/image_cache_budget_test.cpp src/ui/thumbnail_cache.cpp src/ui/thumbnail_disk_cache.cpp)

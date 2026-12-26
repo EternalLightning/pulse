@@ -34,6 +34,7 @@ ops::OpStatus ArchiveOperationStatus(const ops::ArchiveProgress& progress,
     status.total_items = progress.total_items;
     status.completed_items = progress.completed_items;
     status.bytes_per_second = cancelling || !status.active ? 0.0 : progress.bytes_per_second;
+    status.peak_bytes_per_second = progress.peak_bytes_per_second;
     status.eta_seconds = cancelling || !status.active ? 0 : progress.eta_seconds;
     return status;
 }

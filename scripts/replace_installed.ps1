@@ -9,6 +9,7 @@ param(
     [Parameter(Mandatory)][string]$PayloadDir,
     [Parameter(Mandatory)][string]$InstallDir,
     [string]$BackupRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) 'dist/installed-backups'),
+    [switch]$NoBackup,
     [switch]$Apply
 )
 $ErrorActionPreference = 'Stop'
@@ -40,8 +41,12 @@ $source = (Resolve-Path -LiteralPath $PayloadDir).Path
 $install = (Resolve-Path -LiteralPath $InstallDir).Path
 Assert-NoReparse $source
 Assert-NoReparse $install
-$backupBase = [IO.Path]::GetFullPath($BackupRoot)
-foreach ($pair in @(@($source, $install), @($source, $backupBase), @($install, $backupBase))) {
+$pairs = ,@($source, $install)
+if (!$NoBackup) {
+    $backupBase = [IO.Path]::GetFullPath($BackupRoot)
+    $pairs += @(@($source, $backupBase), @($install, $backupBase))
+}
+foreach ($pair in $pairs) {
     if ($pair[0] -eq $pair[1] -or $pair[0].StartsWith($pair[1].TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or
         $pair[1].StartsWith($pair[0].TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Payload, installation and backup directories must not overlap.'
@@ -85,7 +90,7 @@ $changed = @($files | Where-Object Changed)
 $state = Get-RuntimeState
 $plan = [ordered]@{ InstallDir = $install; PayloadDir = $source; Files = $files; RuntimeBefore = $state }
 if (!$Apply) {
-    [pscustomobject]@{ Mode = 'Plan'; Files = $files.Count; Changed = $changed.Count; Runtime = ($state | ConvertFrom-Json); Changes = @($changed | ForEach-Object { $_.Relative }) } | ConvertTo-Json -Depth 6
+    [pscustomobject]@{ Mode = 'Plan'; NoBackup = [bool]$NoBackup; Files = $files.Count; Changed = $changed.Count; Runtime = ($state | ConvertFrom-Json); Changes = @($changed | ForEach-Object { $_.Relative }) } | ConvertTo-Json -Depth 6
     return
 }
 if (!$changed.Count) { Write-Output '{"Success":true,"Changed":0}'; return }
@@ -100,15 +105,17 @@ foreach ($file in $changed) {
         $handle.Dispose()
     }
 }
-$backup = Join-Path $backupBase ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $backup -Force | Out-Null
-Assert-NoReparse $backup
-$plan | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $backup 'manifest.json') -Encoding utf8
-foreach ($file in $files | Where-Object { $null -ne $_.Before }) {
-    $path = Join-Path $backup ('payload/' + $file.Relative)
-    New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $install $file.Relative) -Destination $path
-    if ((Get-Hash $path) -ne $file.Before) { throw "Backup mismatch: $($file.Relative)" }
+if (!$NoBackup) {
+    $backup = Join-Path $backupBase ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $backup -Force | Out-Null
+    Assert-NoReparse $backup
+    $plan | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $backup 'manifest.json') -Encoding utf8
+    foreach ($file in $files | Where-Object { $null -ne $_.Before }) {
+        $path = Join-Path $backup ('payload/' + $file.Relative)
+        New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $install $file.Relative) -Destination $path
+        if ((Get-Hash $path) -ne $file.Before) { throw "Backup mismatch: $($file.Relative)" }
+    }
 }
 $written = [Collections.Generic.List[object]]::new()
 try {
@@ -125,9 +132,14 @@ try {
         if ((Get-Hash (Join-Path $install $file.Relative)) -ne $file.After) { throw "Installed hash mismatch: $($file.Relative)" }
     }
     if ((Get-RuntimeState) -ne $state) { throw 'Service or index-agent state changed during replacement.' }
+    if ($NoBackup) {
+        @{ Success = $true; Changed = $changed.Count; Verified = $files.Count; RuntimePreserved = $true } | ConvertTo-Json
+        return
+    }
     @{ Success = $true; Changed = $changed.Count; Verified = $files.Count; Backup = $backup; RuntimePreserved = $true } |
         ConvertTo-Json | Tee-Object -FilePath (Join-Path $backup 'result.json')
 } catch {
+    if ($NoBackup) { throw }
     $failure = $_
     $errors = @()
     foreach ($file in @($written.ToArray()) | Sort-Object Relative -Descending) {

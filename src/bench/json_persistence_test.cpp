@@ -7,14 +7,18 @@
 #include "../app/tab_group_id.h"
 #include "../app/places.h"
 #include "../app/app_prefs.h"
+#include "../app/app_prefs_save.h"
 #include "../app/context_menu_prefs.h"
 #include "../common/json_utils.h"
 #include "../common/user_storage.h"
 #include "../common/utf8_file.h"
 #include <array>
+#include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <process.h>
 #include <string_view>
 #include <thread>
 #include "places_tag_loading_cases.h"
@@ -76,6 +80,106 @@ static void CheckDeferredFolderPreferences(const std::filesystem::path& root, co
     prefs.persist = true;
 }
 
+static int CheckRestartedPreferences(std::string_view name) {
+    using namespace pulse;
+    constexpr std::string_view prefix = "preferences-load-";
+    if (!name.starts_with(prefix) ||
+        name.substr(prefix.size()).find_first_not_of("0123456789-") != std::string_view::npos) return 2;
+    const auto root = std::filesystem::absolute(L"bench_data") / name;
+    if (!std::filesystem::is_regular_file(root / L"app.json")) return 2;
+    storage::OverrideDefaultRootForTesting(root.wstring());
+    app::AppPrefs prefs;
+    prefs.persist = false; // Do not repair the user's startup registry entry.
+    return prefs.Load() && prefs.theme_mode == 2 && prefs.address_search_current &&
+        prefs.address_search_content && prefs.search_pinyin && prefs.duplicate_scan_scope == 1 &&
+        prefs.duplicate_scan_drive == L"D:\\" ? 0 : 1;
+}
+
+static void CheckDeferredGeneralPreferences(const std::filesystem::path& root, const auto& check) {
+    using namespace pulse;
+    using namespace std::chrono;
+    app::AppPrefs prefs;
+    const auto wait_for = [](auto done) {
+        const auto limit = steady_clock::now() + seconds(3);
+        while (!done()) {
+            if (steady_clock::now() >= limit) return false;
+            std::this_thread::sleep_for(milliseconds(1));
+        }
+        return true;
+    };
+    static std::atomic<int> writes{0};
+    app::SetAppPrefsWriteHookForTesting([] {
+        ++writes;
+        std::this_thread::sleep_for(milliseconds(20));
+    });
+    // Measure only caller time, including snapshot copy when the deadline fires.
+    // Alternate the order and let each real atomic file replacement finish.
+    std::array<double, 25> sync_ms{}, async_ms{};
+    bool completed = true;
+    for (size_t i = 0; i < sync_ms.size(); ++i) {
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool deferred = (i % 2 == 0) == (pass == 0);
+            prefs.theme_mode = i % 2 ? 1 : 2;
+            const auto start = steady_clock::now();
+            if (deferred) {
+                prefs.ScheduleSave(1000);
+                prefs.SaveIfDue(prefs.SaveDeadline());
+            } else if (!prefs.Save()) completed = false;
+            (deferred ? async_ms : sync_ms)[i] = duration<double, std::milli>(steady_clock::now() - start).count();
+            if (deferred && !wait_for([] { return !app::HasUncommittedAppPrefs(); })) completed = false;
+        }
+    }
+    std::ranges::sort(sync_ms);
+    std::ranges::sort(async_ms);
+    std::cout << "app.json delay_ms=20 n=25 sync_p50_ms=" << sync_ms[12] << " sync_p95_ms=" << sync_ms[23]
+              << " deferred_p50_ms=" << async_ms[12] << " deferred_p95_ms=" << async_ms[23] << '\n';
+    check(completed && writes == 50 && async_ms[12] < sync_ms[12],
+        "deferred input and submission avoid waiting for the slow atomic write");
+
+    prefs.theme_mode = 0;
+    prefs.ScheduleSave(2000);
+    prefs.SaveIfDue(prefs.SaveDeadline());
+    check(wait_for([] { return writes >= 51; }), "old snapshot is in flight before rapid changes");
+    for (int n = 0; n < 100; ++n) {
+        prefs.theme_mode = n % 2 + 1;
+        prefs.address_search_current = prefs.search_pinyin = prefs.address_search_content = n % 2 != 0;
+        prefs.duplicate_scan_scope = n % 2;
+        prefs.duplicate_scan_drive = n % 2 ? L"D:\\" : L"E:\\";
+        prefs.ScheduleSave(3000 + n);
+        if (n == 50) prefs.SaveIfDue(prefs.SaveDeadline());
+    }
+    check(prefs.SaveDeadline() && prefs.Save() && !prefs.SaveDeadline() && !app::HasUncommittedAppPrefs(),
+        "exit flush commits the last change before its deadline and supersedes older snapshots");
+    app::SetAppPrefsWriteHookForTesting(nullptr);
+    wchar_t exe[32768]{};
+    const auto length = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
+    check(length && length < ARRAYSIZE(exe) &&
+        _wspawnl(_P_WAIT, exe, L"pulse_json_persistence_test", L"--prefs-restart-check",
+            root.filename().c_str(), static_cast<const wchar_t*>(nullptr)) == 0,
+        "fresh process loads final theme, search scope, pinyin and duplicate location");
+
+    const auto file = root / L"app.json";
+    std::wstring previous, retained;
+    check(ReadUtf8File(file.wstring(), previous), "read last good snapshot before write failure");
+    HANDLE lock = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(lock != INVALID_HANDLE_VALUE, "prevent atomic replacement in the isolated profile");
+    if (lock == INVALID_HANDLE_VALUE) return;
+    prefs.theme_mode = 1;
+    prefs.ScheduleSave(4000);
+    prefs.SaveIfDue(prefs.SaveDeadline());
+    check(wait_for(app::TakeAppPrefsSaveFailure) && !app::TakeAppPrefsSaveFailure() &&
+        app::HasUncommittedAppPrefs(), "failed background write reports once and remains unsaved");
+    check(!prefs.Save(), "exit or transactional save reports a locked file");
+    CloseHandle(lock);
+    check(ReadUtf8File(file.wstring(), retained) && retained == previous,
+        "failed writes retain the entire previous app.json");
+    app::AppPrefs restored;
+    restored.persist = false;
+    check(prefs.Save() && !app::HasUncommittedAppPrefs() && !app::TakeAppPrefsSaveFailure() &&
+        restored.Load() && restored.theme_mode == 1, "retry stores current values and clears the failure");
+}
+
 static void CheckPreferencesLoadProtection(const std::filesystem::path& root, const auto& check) {
     using namespace pulse;
     std::error_code error;
@@ -121,6 +225,18 @@ static void CheckPreferencesLoadProtection(const std::filesystem::path& root, co
     };
     app::AppPrefs prefs;
     check_file(prefs, L"app.json", LR"({"row_height":42})");
+    const auto file = (root / L"app.json").wstring();
+    prefs.persist = false;
+    const bool load_blocked = WriteUtf8FileAtomic(file, L"{broken") && !prefs.Load();
+    prefs.persist = true;
+    prefs.ScheduleSave(1000);
+    std::wstring original;
+    check(load_blocked && !prefs.SaveDeadline() && app::TakeAppPrefsSaveFailure() && app::AppPrefsSaveBlocked() &&
+        !prefs.Save() && ReadUtf8File(file, original) && original == L"{broken",
+        "load protection reports blocked changes and keeps damaged app.json intact");
+    prefs.ResetToDefaults();
+    check(prefs.Save() && !app::AppPrefsSaveBlocked() && !app::HasUncommittedAppPrefs(),
+        "explicit reset clears the blocked save state");
     check(prefs.FromJson(LR"({"version":5,"toolbar_order":[186,2,3,4,6,5750,5,7,306]})") &&
         std::ranges::equal(prefs.toolbar_order, ui::kDefaultToolbarOrder),
         "existing default toolbar exposes the details panel");
@@ -216,8 +332,10 @@ static int RunAppPreferenceChecks(bool deferred) {
     std::filesystem::create_directories(root, error);
     if (error) return 2;
     storage::OverrideDefaultRootForTesting(root.wstring());
-    if (deferred) CheckDeferredFolderPreferences(root, check);
-    else CheckPreferencesLoadProtection(root, check);
+    if (deferred) {
+        CheckDeferredFolderPreferences(root, check);
+        CheckDeferredGeneralPreferences(root, check);
+    } else CheckPreferencesLoadProtection(root, check);
     storage::OverrideDefaultRootForTesting(L"");
     const auto actual = std::filesystem::weakly_canonical(root, error);
     const auto expected_parent = std::filesystem::weakly_canonical(parent, error);
@@ -296,6 +414,8 @@ static int RunSessionPreferencesChecks() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--prefs-restart-check")
+        return CheckRestartedPreferences(argv[2]);
     if (argc == 2 && std::string_view(argv[1]) == "--deferred-app-preferences")
         return RunAppPreferenceChecks(true);
     if (argc == 2 && std::string_view(argv[1]) == "--preferences-load-protection")

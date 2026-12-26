@@ -27,6 +27,9 @@ inline float HomeGroupExpansion(const PaneViewModel& pane, int group) {
 inline D2D1_RECT_F HomeButtonRect(float sidebar_width, float top, float scale) {
     return D2D1::RectF(8 * scale, top + 4 * scale, sidebar_width - 8 * scale, top + 44 * scale);
 }
+inline float HomeIconCenterX(D2D1_RECT_F home, bool rail, float scale) {
+    return rail ? (home.left + home.right) * 0.5f : home.left + 18 * scale;
+}
 inline HomeLayout MakeHomeLayout(const PaneViewModel& pane, D2D1_RECT_F bounds, float scale) {
     HomeLayout out;
     const float pad = 20 * scale, gap = 12 * scale;

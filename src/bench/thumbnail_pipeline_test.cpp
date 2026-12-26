@@ -5,6 +5,7 @@
 
 #include "../ui/thumbnail_cache.h"
 #include "../ui/thumbnail_disk_cache.h"
+#include "../fs/cloud_state.h"
 #include "../ipc/preview_response.h"
 #include <algorithm>
 #include <cstdio>
@@ -222,6 +223,10 @@ struct ThumbnailPipelineTestAccess {
         check(writer != INVALID_HANDLE_VALUE &&
             !ReadThumbnailFileIdentity(key, busy_identity, &source_writing) && source_writing,
             "thumbnail generation detects an active writer without reading its content");
+        const bool offline = SetFileAttributesW(fixture.c_str(), data.dwFileAttributes | FILE_ATTRIBUTE_OFFLINE) != FALSE;
+        check(offline && !ReadThumbnailFileIdentity(key, busy_identity, &source_writing) && !source_writing,
+            "new offline attribute stops a stale thumbnail request before testing read sharing");
+        check(SetFileAttributesW(fixture.c_str(), data.dwFileAttributes) != FALSE, "restore local thumbnail fixture");
         if (writer != INVALID_HANDLE_VALUE) CloseHandle(writer);
         check(ReadThumbnailFileIdentity(key, busy_identity, &source_writing) && !source_writing,
             "closing the writer makes the thumbnail eligible again");
@@ -252,8 +257,15 @@ struct ThumbnailPipelineTestAccess {
         check(store.Load(extended_key, loaded), "extended local paths use persistent thumbnails");
         ThumbnailStoreKey wrong_time{fixture, data.dwFileAttributes, 64, modified + 1, bytes};
         check(!store.Load(wrong_time, loaded), "changed modification time misses persistent cache");
-        ThumbnailStoreKey cloud{fixture, data.dwFileAttributes | FILE_ATTRIBUTE_OFFLINE, 64, modified, bytes};
-        check(!store.Load(cloud, loaded), "cloud placeholder never reads a persistent thumbnail");
+        for (DWORD attr : {DWORD(FILE_ATTRIBUTE_OFFLINE), fs::kAttrRecallOnOpen,
+                           fs::kAttrRecallOnDataAccess | fs::kAttrPinned}) {
+            ThumbnailStoreKey cloud{fixture, data.dwFileAttributes | attr, 64, modified, bytes};
+            check(!ReadThumbnailFileIdentity(cloud, busy_identity, &source_writing) &&
+                !source_writing && !store.Load(cloud, loaded), "offline and pending pins bypass source and disk cache");
+        }
+        ThumbnailStoreKey pinned{fixture, data.dwFileAttributes | fs::kAttrPinned, 64, modified, bytes};
+        check(ReadThumbnailFileIdentity(pinned, busy_identity, &source_writing) && !source_writing,
+            "locally available pinned file remains eligible for a thumbnail");
         // Atomic replacement with identical timestamp and length still has a
         // different file ID and must not inherit the old decoded pixels.
         const std::wstring replacement = root + L"\\replacement.bmp";

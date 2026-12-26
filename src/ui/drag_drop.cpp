@@ -8,6 +8,7 @@
 #include "../ipc/shell_query_client.h"
 #include "../ops/clipboard.h"
 #include "../common/path_utils.h"
+#include "../fs/drive_kind.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -183,8 +184,7 @@ std::wstring VolumeRoot(const std::wstring& path) {
     return L"";
 }
 
-DWORD ComputeDropEffect(DWORD key_state, const std::wstring& source_sample,
-                        const std::wstring& dest_dir, DWORD allowed,
+DWORD ComputeDropEffect(DWORD key_state, bool confirmed_same_volume, DWORD allowed,
                         DWORD preferred_effect) {
     const bool ctrl = (key_state & MK_CONTROL) != 0;
     const bool shift = (key_state & MK_SHIFT) != 0;
@@ -199,10 +199,10 @@ DWORD ComputeDropEffect(DWORD key_state, const std::wstring& source_sample,
         const DWORD preferred = preferred_effect & (DROPEFFECT_COPY | DROPEFFECT_MOVE);
         if (preferred == DROPEFFECT_COPY || preferred == DROPEFFECT_MOVE) {
             want = preferred;
+        } else if (!preferred && (preferred_effect & DROPEFFECT_LINK) && (allowed & DROPEFFECT_LINK)) {
+            want = DROPEFFECT_LINK;
         } else {
-            std::wstring sv = VolumeRoot(source_sample);
-            std::wstring dv = VolumeRoot(dest_dir);
-            want = (!sv.empty() && sv == dv) ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+            want = confirmed_same_volume ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
         }
     }
     if (want & allowed) return want;
@@ -211,6 +211,43 @@ DWORD ComputeDropEffect(DWORD key_state, const std::wstring& source_sample,
     if (allowed & DROPEFFECT_MOVE) return DROPEFFECT_MOVE;
     if (allowed & DROPEFFECT_LINK) return DROPEFFECT_LINK;
     return DROPEFFECT_NONE;
+}
+
+bool OnLocalDropDevice(std::wstring_view device, std::wstring_view resolved_path) {
+    return device.starts_with(L"\\Device\\HarddiskVolume") && resolved_path.size() > device.size() &&
+        resolved_path[device.size()] == L'\\' && resolved_path.starts_with(device);
+}
+
+std::wstring LocalDropVolume(const std::vector<std::wstring>& paths,
+                             const std::function<bool()>& cancelled) {
+    if (paths.empty()) return {};
+    const auto drive = [](std::wstring_view path) {
+        if (path.starts_with(L"\\\\?\\")) path.remove_prefix(4);
+        return path.size() >= 3 && path[2] == L'\\' ? fs::DriveLetterOf(path) : wchar_t{};
+    };
+    const wchar_t letter = drive(paths.front());
+    if (!letter || std::any_of(paths.begin(), paths.end(), [&](const auto& p) { return drive(p) != letter; }))
+        return {};
+    if ((cancelled && cancelled()) || fs::IsRemoteLikeDrive(paths.front())) return {};
+    const wchar_t name[] = {letter, L':', 0};
+    wchar_t device[512]{};
+    if (!QueryDosDeviceW(name, device, ARRAYSIZE(device))) return {};
+    // A matching drive letter is only a filter. A mounted folder or junction
+    // can resolve to a different device even half way through the batch.
+    std::wstring resolved(32768, L'\0');
+    for (const auto& path : paths) {
+        if (cancelled && cancelled()) return {};
+        const auto attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
+        const auto handle = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return {};
+        const auto n = GetFinalPathNameByHandleW(handle, resolved.data(), static_cast<DWORD>(resolved.size()),
+            FILE_NAME_OPENED | VOLUME_NAME_NT);
+        CloseHandle(handle);
+        if (!n || n >= resolved.size() || !OnLocalDropDevice(device, {resolved.data(), n})) return {};
+    }
+    return device;
 }
 
 std::wstring FirstDroppableFolder(const std::vector<std::wstring>& sources,
@@ -760,6 +797,47 @@ DWORD RunFileDragDrop(const std::vector<std::wstring>& paths, DWORD allowed, Dra
 // ---------------------------------------------------------------------------
 // WindowDropTarget
 // ---------------------------------------------------------------------------
+struct DropVolumeProbe {
+    std::wstring device;
+    std::atomic_bool confirmed = false;
+};
+
+void WindowDropTarget::ResetVolumeProbes() {
+    source_volume_.reset();
+    dest_volume_.reset();
+    volume_destination_.clear();
+    same_volume_shown_ = false;
+}
+
+bool WindowDropTarget::SameDropVolume(const std::vector<std::wstring>& sources,
+                                      const std::wstring& destination, const QueueProbe& queue) {
+    // Drop extracts a fresh HDROP and stops the hover session. Never promote
+    // a displayed copy to a move on the strength of a late completion.
+    if (!HasActiveDrag())
+        return same_volume_shown_ && destination == volume_destination_ && sources == sources_;
+    if (&sources != &sources_ && sources != sources_) return false;
+    const auto probe = [&](const std::vector<std::wstring>& paths) {
+        auto result = std::make_shared<DropVolumeProbe>();
+        queue([weak = std::weak_ptr(result), paths] {
+            auto volume = LocalDropVolume(paths, [&] { return weak.expired(); });
+            auto live = weak.lock();
+            if (!live || volume.empty()) return false;
+            live->device = std::move(volume);
+            live->confirmed.store(true);
+            return true;
+        });
+        return result;
+    };
+    if (!source_volume_) source_volume_ = probe(sources);
+    if (!dest_volume_ || volume_destination_ != destination) {
+        volume_destination_ = destination;
+        dest_volume_ = probe({destination});
+    }
+    same_volume_shown_ = source_volume_->confirmed.load() && dest_volume_->confirmed.load() &&
+        source_volume_->device == dest_volume_->device;
+    return same_volume_shown_;
+}
+
 WindowDropTarget::WindowDropTarget(HWND hwnd, DropTargetCallbacks cb)
     : hwnd_(hwnd), cb_(std::move(cb)) {}
 
@@ -789,6 +867,7 @@ POINT WindowDropTarget::ClientPoint(POINTL pt) const {
 HRESULT WindowDropTarget::DragEnter(IDataObject* obj, DWORD key_state, POINTL pt,
                                     DWORD* effect) {
     if (!effect) return E_POINTER;
+    ResetVolumeProbes();
     sources_.clear();
     virtual_files_ = false;
     preferred_ = 0;
@@ -821,6 +900,7 @@ HRESULT WindowDropTarget::DragOver(DWORD key_state, POINTL pt, DWORD* effect) {
 }
 
 DWORD WindowDropTarget::RefreshDragFeedback() {
+    if (HasActiveDrag()) same_volume_shown_ = false;
     drag_keys_ = (drag_keys_ & ~0x20u) | ((GetKeyState(VK_MENU) & 0x8000) ? 0x20u : 0u);
     if (virtual_files_) {
         const DWORD allowed = VirtualCopyAllowed(drag_keys_, drag_allowed_) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
@@ -834,6 +914,7 @@ DWORD WindowDropTarget::RefreshDragFeedback() {
 }
 
 HRESULT WindowDropTarget::DragLeave() {
+    ResetVolumeProbes();
     sources_.clear();
     virtual_files_ = false;
     preferred_ = 0;
@@ -876,6 +957,7 @@ HRESULT WindowDropTarget::Drop(IDataObject* obj, DWORD key_state, POINTL pt, DWO
     const DWORD preferred = PreferredDropEffect(obj);
     DWORD performed = cb_.drop ? cb_.drop(sources, ClientPoint(pt), key_state, allowed, preferred) & allowed
                                : DROPEFFECT_NONE;
+    ResetVolumeProbes();
     *effect = performed;
     // Tell the source what we did (Explorer uses this for move semantics).
     FORMATETC fmt{ (CLIPFORMAT)PerformedEffectFormat(), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };

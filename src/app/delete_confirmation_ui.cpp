@@ -14,9 +14,11 @@ void PresentDeleteConfirmation(AppState& s) {
     s.deleteUiToken = pending->token; // Set before the modal loop can reenter WM_OPS_NOTIFY.
     auto spec = ui::BuildDeleteConfirmationSpec(*pending);
     const uint64_t token = pending->token;
-    spec.still_valid = [&s, token] {
+    const auto epoch = s.duplicateScan.result_epoch;
+    spec.still_valid = [&s, token, epoch] {
         const auto current = s.ops.PendingDeleteConfirmation();
-        return current && current->token == token && IsWindow(s.hwnd);
+        return current && current->token == token && IsWindow(s.hwnd) &&
+            (!current->plan.duplicate_groups || epoch == s.duplicateScan.result_epoch);
     };
     const bool accepted = ui::ShowConfirmDialog(s.hwnd, spec, s.darkMode, s.accentColor);
     s.ops.ResolveDeleteConfirmation(token, accepted);

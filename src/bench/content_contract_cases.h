@@ -5,6 +5,42 @@
 
 #pragma once
 
+#include "../common/content_file.h"
+
+int RunCloudReadCases(const std::filesystem::path& base) {
+    using namespace pulse::index;
+    Check(text::IsLocalContentFile(FILE_ATTRIBUTE_NORMAL) && text::IsLocalContentFile(fs::kAttrPinned) &&
+        text::IsLocalContentFile(fs::kAttrUnpinned), "pin preference alone does not require a download");
+    Check(fs::CloudSyncFromProviderState(6) == fs::CloudSync::Syncing &&
+        !text::IsLocalContentFile(fs::kAttrPinned | fs::kAttrRecallOnDataAccess) &&
+        !text::IsLocalContentFile(fs::kAttrRecallOnOpen), "pending pin and recall-on-open remain unavailable during sync");
+    const auto root = base / L"files";
+    std::filesystem::create_directories(root);
+    Check(Write(root / L"local.txt", "cloud_marker"), "create local text control");
+    for (const auto* name : {L"offline.txt", L"offline.docx"}) {
+        const auto path = root / name;
+        const bool ready = Write(path, "cloud_marker") && SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_OFFLINE);
+        Check(ready, "mark isolated file offline without a sync provider");
+        if (!ready) return 1;
+        std::wstring body;
+        uint64_t bytes = 0;
+        DWORD error = ERROR_SUCCESS;
+        Check(!ReadSearchableDocument(path.wstring(), 4096, body, bytes, &error) &&
+            error == ERROR_FILE_OFFLINE && bytes == 0 && body.empty(),
+            "text and document readers reject offline files before parsing");
+    }
+    ContentIndex db((base / L"cloud.sqlite").wstring());
+    ContentIndexConfig config;
+    config.roots = {{root.wstring()}};
+    Check(db.Configure(config) && db.WaitUntilIdle(10000), "index isolated availability fixtures");
+    ContentSearchRequest request;
+    request.needle = L"cloud_marker";
+    const auto hits = Search(db, request);
+    Check(hits.size() == 1 && hits.front().path == (root / L"local.txt").wstring() &&
+        db.Status().skipped_files >= 2, "persistent index skips both offline items and retains local text");
+    return failed ? 1 : 0;
+}
+
 int RunContentContractCases(const std::filesystem::path& base) {
     using namespace pulse::index;
     const auto left = base / L"left", right = base / L"right";

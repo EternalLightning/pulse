@@ -77,23 +77,34 @@ int LastTabCloseChecks() {
     s.window_tabs.Active()->pinned = true;
     CloseLayoutTab(s, 0);
     Check(ActiveTab(s)->current_path == L"C:\\closed-folder", "tab close protects pinned singleton");
-    s.window_tabs.Active()->pinned = false;
     // Background close requires a registered owner that can restore the hidden window.
     s.core.windows.Add(s.hwnd, &s);
     s.core.global_ui_owner = s.hwnd;
     s.tray_controller.Attach(s.hwnd, GetModuleHandleW(nullptr));
-    s.appPrefs.keep_running_on_close = true;
-    RequestAppWindowClose(s);
-    Check(is_home() && !s.exit_requested, "background window close retires singleton navigation without exiting");
-    prepare();
-    s.appPrefs.keep_running_on_close = false;
-    s.appPrefs.global_search_enabled = true;
-    RequestAppWindowClose(s);
-    Check(is_home() && !s.exit_requested, "global-search background close also opens home next time");
+    const auto hide_and_restore = [&] {
+        ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
+        RequestAppWindowClose(s);
+        Check(!IsWindowVisible(s.hwnd) && !s.exit_requested, "window close hides to tray without exiting");
+        s.tray_controller.RestoreWindow();
+        Check(IsWindowVisible(s.hwnd), "tray restores the hidden window");
+    };
+    const auto* original = s.window_tabs.Active();
+    for (bool keep_running : {true, false}) {
+        s.appPrefs.keep_running_on_close = keep_running;
+        s.appPrefs.global_search_enabled = !keep_running;
+        for (bool pinned : {false, true}) {
+            s.window_tabs.Active()->pinned = pinned;
+            hide_and_restore();
+            Check(s.window_tabs.items.size() == 1 && s.window_tabs.Active() == original &&
+                original->pinned == pinned && original->title == L"Closed title" &&
+                ActiveTab(s)->current_path == L"C:\\closed-folder" && !ActiveTab(s)->back_stack.empty(),
+                "tray restore retains the singleton tab, pin, title, folder and navigation history");
+        }
+    }
     s.window_tabs.NewTab(L"C:\\retained-folder");
     BindCurrentLayout(s);
     const auto retained_path = ActiveTab(s)->current_path;
-    RequestAppWindowClose(s);
+    hide_and_restore();
     Check(s.window_tabs.items.size() == 2 && ActiveTab(s)->current_path == retained_path,
         "window close preserves existing multiple-tab behavior");
     s.tray_controller.Detach();

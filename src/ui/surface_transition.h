@@ -106,6 +106,17 @@ public:
             return;
         }
 
+        // An immediate retarget (e.g. closing tabs in a burst) still shows
+        // exactly the outgoing frame. Wrapping it on every switch builds an
+        // unbounded chain of nested D2D layers, all replayed on the next draw.
+        if (p == 0.0f && previous_.get()) {
+            Image(dc, previous_.get(), bounds, 1.0f, 0.0f);
+            current_.reset();
+            previous_->AddRef();
+            current_.p = previous_.get();
+            return;
+        }
+
         ComPtr<ID2D1CommandList> composed;
         if (FAILED(dc->CreateCommandList(&composed))) { Reset(); draw(); return; }
         dc->SetTarget(composed.get());

@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "delete_operation.h"
+#include "duplicate_recycle.h"
 #include "operation_elevation_adapter.h"
 #include "produced_undo.h"
 #include "../fs/fs_recycle.h"
@@ -479,8 +480,32 @@ void OpsManager::RunDelete(const QueueItem& item,
         finish(std::move(error), {}, false, false, {}, {}, false, {}, E_ACCESSDENIED, identity_failed_path);
         return;
     }
+    const auto& batch = item.req.duplicate_batch;
+    if ((item.req.delete_origin == DeleteOrigin::Duplicates) != static_cast<bool>(batch) ||
+        (batch && (item.req.type != OpType::RecycleDelete || item.req.is_undo || batch->revoked))) {
+        finish(l10n::Pick(L"查重清单已失效，请重新检查。", L"Review the changed duplicate selection."));
+        return;
+    }
     auto plan = BuildDeletePlan(item.req, item.seq, error);
     if (!error.empty()) { finish(std::move(error)); return; }
+    DuplicateRecycleGuard duplicate_guard;
+    if (batch) {
+        ULONGLONG next = 0;
+        const auto progress = [&](size_t index, const std::wstring& path) {
+            const auto now = GetTickCount64();
+            if (now < next) return;
+            next = now + 100;
+            SetStatus([&](OpStatus& status) {
+                status.summary = l10n::Pick(L"正在核验重复文件", L"Verifying duplicates");
+                status.current_item = path;
+                status.percent = WorkProgressPercent(index, plan.targets.size());
+            });
+        };
+        if (!duplicate_guard.Verify(*batch, plan, delete_cancel_, progress, error)) {
+            finish(std::move(error), {}, false, false, {}, {}, delete_cancel_ || stopping_);
+            return;
+        }
+    }
     bool copy_undo = false;
     if (produced_undo &&
         item.req.type == OpType::RecycleDelete && item.req.delete_targets.empty()) {
@@ -519,7 +544,7 @@ void OpsManager::RunDelete(const QueueItem& item,
     ULONGLONG next_scan_update = 0;
     for (const auto& target : plan.targets) {
         const auto now = GetTickCount64();
-        if (now >= next_scan_update) {
+        if (!batch && now >= next_scan_update) {
             next_scan_update = now + 100;
             SetStatus([&](OpStatus& status) {
                 if (status.phase != OpPhase::Scanning) return;
@@ -531,6 +556,11 @@ void OpsManager::RunDelete(const QueueItem& item,
         ++checked_targets;
         for (const auto& root : target.physical_paths) {
             auto reference = FileObjectReference::Open(root);
+            if (batch && (!reference.Get() || reference.identity != duplicate_guard.targets[checked_targets - 1])) {
+                finish(l10n::Pick(L"文件已变化，请重新扫描。", L"A file changed. Scan again."),
+                    {}, false, false, {}, {}, false, {}, HRESULT_FROM_WIN32(ERROR_FILE_INVALID), root);
+                return;
+            }
             if (original_paths) {
                 const auto source = original_paths->find(root);
                 const size_t index = source != original_paths->end() ? source->second : item.req.sources.size();
@@ -551,6 +581,7 @@ void OpsManager::RunDelete(const QueueItem& item,
             admitted.retry_source_references.push_back(std::move(reference));
         }
     }
+    if (batch && batch->revoked) { finish({}, {}, false, false, {}, {}, true); return; }
     const auto prepared = delete_service_.Prepare(std::move(plan));
     if (prepared.decision == DeleteDecision::Blocked) {
         finish(l10n::Get(l10n::StringId::DeleteUnknownStopped)); return;
@@ -588,6 +619,11 @@ void OpsManager::RunDelete(const QueueItem& item,
         return;
     }
     std::vector<std::wstring> permanent_roots, recycle_roots;
+    if (batch && !duplicate_guard.Current(*batch)) {
+        finish(l10n::Pick(L"保留文件或回收清单已变化，请重新检查。",
+            L"The keeper or the selection changed. Review the duplicates again."));
+        return;
+    }
     for (const auto& target : accepted->targets) {
         if (target.disposition != DeleteDisposition::Permanent &&
             target.disposition != DeleteDisposition::RecycleRequested) {
@@ -648,6 +684,11 @@ void OpsManager::RunDelete(const QueueItem& item,
         }
         // Identity proof is mandatory for undo/retry. Ordinary Shell operations
         // also work on providers that cannot expose persistent file IDs.
+        if (batch && (batch->revoked || expected_identities != duplicate_guard.targets)) {
+            hr = static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_FILE_INVALID));
+            error = l10n::Pick(L"文件或回收清单已变化，请重新检查。", L"Files or selection changed. Review again.");
+            break;
+        }
         if (std::any_of(expected_identities.begin(), expected_identities.end(), [](const auto& value) { return !value.Valid(); }))
             expected_identities.clear();
         if (FAILED(static_cast<HRESULT>(hr))) break;
@@ -769,7 +810,7 @@ void OpsManager::RunDelete(const QueueItem& item,
     else if (!physical_complete && error.empty()) error = l10n::Get(l10n::StringId::DeleteRootsUnconfirmed).c_str();
     const bool backend_lost = IsDeleteBackendLost(static_cast<HRESULT>(hr));
     const bool uncertain = backend_lost || !physical_complete;
-    if (!item.req.is_undo && !cancelled && !delete_cancel_.load() && !stopping_.load() &&
+    if (!batch && !item.req.is_undo && !cancelled && !delete_cancel_.load() && !stopping_.load() &&
         NeedsPermanentDeleteConfirmation(static_cast<HRESULT>(hr))) {
         // The recycle-only host refused fallback before mutation. Admit only
         // the remaining exact roots again, now visibly as permanent in Pulse.
@@ -788,7 +829,8 @@ void OpsManager::RunDelete(const QueueItem& item,
         }
     }
     LockReport locks;
-    if (!cancelled && !backend_lost &&
+    // Partial duplicate batches must be rebuilt from the remaining visible rows.
+    if ((!batch || (actual.empty() && admitted.req.sources == item.req.sources)) && !cancelled && !backend_lost &&
         (MayBeLockFailure(static_cast<HRESULT>(hr)) || format::FileOperationMessageCode(static_cast<HRESULT>(hr)) == ERROR_PRIVILEGE_NOT_HELD ||
             format::FileOperationMessageCode(static_cast<HRESULT>(hr)) == ERROR_ELEVATION_REQUIRED)) {
         QueueItem retry = RemainingDeleteRetry(admitted, *accepted, actual);

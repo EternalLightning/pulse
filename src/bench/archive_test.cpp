@@ -53,7 +53,11 @@ int ArchiveWriteTests(const fs::path& root) {
         ArchiveCompressionOptions options;
         options.format = format;
         const auto path = (root / (format == ArchiveFormat::Zip ? L"中文.zip" : L"中文.7z")).wstring();
-        const auto created = CreateArchive(path, sources, options, false, &cancel);
+        ArchiveProgress sample;
+        const auto created = CreateArchive(path, sources, options, false, &cancel,
+            [&](const ArchiveProgress& progress) { sample = progress; });
+        Check(sample.total_bytes == 17 && sample.processed_bytes <= sample.total_bytes,
+            "compression progress includes selected files and nested file sizes");
         show_error(created);
         auto list = ListArchive(path);
         Check(created.outcome == ArchiveOutcome::Success && contains(list, L"包内/旧.txt") &&
@@ -161,7 +165,8 @@ void ProgressSamplingTests() {
     tracker.Feed("  2", 300);
     tracker.Feed("5% 1 - file.txt\r", 1000);
     Check(tracker.Status().percent == 25 && tracker.Status().processed_bytes == 2500000 &&
-        tracker.Status().bytes_per_second > 0 && tracker.Status().eta_seconds > 0,
+        tracker.Status().bytes_per_second > 0 && tracker.Status().eta_seconds > 0 &&
+        tracker.Status().peak_bytes_per_second == tracker.Status().bytes_per_second,
         "split 7-Zip progress yields estimated unpacked bytes, speed and ETA");
     tracker.Feed("  10%\r999%\rfilename 100%\r", 1500);
     Check(tracker.Status().percent == 25, "backwards and malformed percentages do not advance progress");

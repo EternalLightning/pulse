@@ -655,11 +655,12 @@ void ShellClient::ReaderThread() {
                     if (cb.device_done) cb.device_done(h.request_id, static_cast<HRESULT>(hr), std::move(folder), std::move(names));
                 });
             } else if (h.type == RSP_DONE) {
-                bool pending = false, deletion = false;
+                bool pending = false, deletion = false, menu_invoke = false;
                 {
                     std::lock_guard<std::mutex> lock(pending_mutex_);
                     const auto found = pending_.find(h.request_id);
                     if (found != pending_.end() && found->second.type != REQ_SHELL_LAUNCH && found->second.type != REQ_FILE_OPERATION) {
+                        menu_invoke = found->second.type == REQ_CTX_INVOKE;
                         deletion = found->second.type == REQ_AUTHORIZED_DELETE || found->second.type == REQ_AUTHORIZED_RECYCLE ||
                             found->second.type == REQ_AUTHORIZED_DELETE_ELEVATED;
                         pending_.erase(found);
@@ -682,9 +683,16 @@ void ShellClient::ReaderThread() {
                 } else if (pending) {
                     uint32_t hr = static_cast<uint32_t>(E_INVALIDARG), cancelled = 0;
                     std::wstring err = l10n::Get(l10n::StringId::ShellOperationResultMalformed).c_str();
+                    std::wstring created;
                     std::vector<FileIdentity> produced;
                     if (r.GetU32(hr) && r.GetU32(cancelled) && cancelled <= 1 && r.GetString(err)) {
-                        if (r.remaining() && (!ReadFileIdentities(r, produced) || r.remaining())) {
+                        if (menu_invoke && r.remaining()) {
+                            if (!r.GetString(created) || r.remaining() || cancelled || FAILED(static_cast<HRESULT>(hr))) {
+                                created.clear();
+                                hr = static_cast<uint32_t>(E_INVALIDARG);
+                                err = l10n::Get(l10n::StringId::ShellOperationResultMalformed);
+                            }
+                        } else if (r.remaining() && (!ReadFileIdentities(r, produced) || r.remaining())) {
                             hr = static_cast<uint32_t>(E_INVALIDARG);
                             cancelled = 0;
                             err = l10n::Get(l10n::StringId::ShellProducedIdentityMalformed).c_str();
@@ -696,7 +704,9 @@ void ShellClient::ReaderThread() {
                         err = l10n::Get(l10n::StringId::ShellOperationResultMalformed).c_str();
                     }
                     Dispatch(h.request_id, true, [&](Callbacks& cb) {
-                        if (cb.produced_done && !produced.empty())
+                        if (cb.ctx_created && !created.empty())
+                            cb.ctx_created(h.request_id, std::move(created));
+                        else if (cb.produced_done && !produced.empty())
                             cb.produced_done(h.request_id, hr, cancelled != 0, std::move(err), std::move(produced));
                         else if (cb.done) cb.done(h.request_id, hr, cancelled != 0, err);
                     });

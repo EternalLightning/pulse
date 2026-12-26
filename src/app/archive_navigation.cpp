@@ -132,7 +132,7 @@ std::optional<ops::ArchiveOperationResult> RunExtraction(AppState& s, const std:
                         task->peak_bytes_per_second = (std::max)(task->peak_bytes_per_second, progress.bytes_per_second);
                     }, resolve);
             if (task->result->outcome == ops::ArchiveOutcome::Success && !member.empty())
-                task->result->open_path = (std::filesystem::path(destination) / member).wstring();
+                task->result->open_path = (std::filesystem::path(destination) / member).make_preferred().wstring();
         } catch (...) {
             task->result->outcome = ops::ArchiveOutcome::Failed;
             task->result->error = l10n::Get(l10n::StringId::ArchiveExtractFailed);

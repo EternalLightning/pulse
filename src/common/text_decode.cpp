@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "text_decode.h"
+#include "content_file.h"
 #include "text_extensions.h"
 #include "../fs/cloud_state.h"
 
@@ -72,19 +73,20 @@ bool Decode(const std::vector<uint8_t>& bytes, std::wstring& output, Encoding en
     return MultiByteToWideChar(code_page, flags, raw, raw_size, output.data(), chars) == chars;
 }
 
-bool ReadFile(const std::wstring& path, uint64_t maximum_bytes, std::wstring& output,
-              uint64_t& bytes_read, DWORD* error, Encoding encoding) {
+static bool ReadTextFile(const std::wstring& path, uint64_t maximum_bytes, std::wstring& output,
+                         uint64_t& bytes_read, DWORD* error, Encoding encoding, bool local_only) {
     output.clear();
     bytes_read = 0;
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    constexpr DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    BY_HANDLE_FILE_INFORMATION before{};
+    HANDLE file = local_only ? OpenLocalContentFile(path.c_str(), sharing, before)
+        : CreateFileW(path.c_str(), GENERIC_READ, sharing, nullptr, OPEN_EXISTING,
+                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         if (error) *error = GetLastError();
         return false;
     }
-    BY_HANDLE_FILE_INFORMATION before{};
-    if (!GetFileInformationByHandle(file, &before)) {
+    if (!local_only && !GetFileInformationByHandle(file, &before)) {
         if (error) *error = GetLastError();
         CloseHandle(file); return false;
     }
@@ -114,7 +116,7 @@ bool ReadFile(const std::wstring& path, uint64_t maximum_bytes, std::wstring& ou
         CompareFileTime(&before.ftLastWriteTime, &after.ftLastWriteTime) == 0;
     HANDLE path_file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        FILE_FLAG_OPEN_REPARSE_POINT | (local_only ? FILE_FLAG_OPEN_NO_RECALL : 0), nullptr);
     stable = stable && path_file != INVALID_HANDLE_VALUE && GetFileInformationByHandle(path_file, &current) &&
         current.nFileIndexHigh == before.nFileIndexHigh && current.nFileIndexLow == before.nFileIndexLow &&
         current.dwVolumeSerialNumber == before.dwVolumeSerialNumber;
@@ -129,6 +131,16 @@ bool ReadFile(const std::wstring& path, uint64_t maximum_bytes, std::wstring& ou
     const bool decoded = Decode(bytes, output, encoding);
     if (!decoded && error) *error = ERROR_BAD_FORMAT;
     return decoded;
+}
+
+bool ReadFile(const std::wstring& path, uint64_t maximum_bytes, std::wstring& output,
+              uint64_t& bytes_read, DWORD* error, Encoding encoding) {
+    return ReadTextFile(path, maximum_bytes, output, bytes_read, error, encoding, false);
+}
+
+bool ReadLocalTextFile(const std::wstring& path, uint64_t maximum_bytes, std::wstring& output,
+                       uint64_t& bytes_read, DWORD* error, Encoding encoding) {
+    return ReadTextFile(path, maximum_bytes, output, bytes_read, error, encoding, true);
 }
 
 } // namespace pulse::text

@@ -81,6 +81,7 @@ struct AppPrefs {
     int wallpaper_blur = 1; // image mode blur: 0 off, 1 light, 2 strong
     int row_height = 34; // file-list row height in DIPs (24..48)
     int text_render = 0; // 0 auto, 1 sharp, 2 smooth
+    int vertical_tabs_width = 0; // DIPs, zero follows window width
     int sidebar_width = 224; // DIPs
     bool address_search_current = false;
     bool address_search_content = false;

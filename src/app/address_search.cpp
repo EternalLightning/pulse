@@ -169,7 +169,7 @@ void QueueAddressSearch(AppState& s) {
         s.appPrefs.address_search_content != s.addressSearchContent) {
         s.appPrefs.address_search_current = s.addressSearchCurrent;
         s.appPrefs.address_search_content = s.addressSearchContent;
-        if (!s.isolatedTest) s.appPrefs.Save();
+        if (!s.isolatedTest) s.appPrefs.ScheduleSave(GetTickCount64());
     }
     s.addressLiveDue = GetTickCount64() + 250;
     tab->search_allow_scan = false;

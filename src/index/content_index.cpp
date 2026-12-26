@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../common/localization.h"
+#include "../common/content_file.h"
 #include "content_sort_sql.h"
 #include "content_config_storage.h"
 #include "content_task_search.h"
@@ -225,15 +226,17 @@ bool Under(std::wstring_view path, std::wstring_view root, bool recursive = true
 bool Accessible(const std::wstring& path) {
     const DWORD attr = GetFileAttributesW(LongPath(path).c_str());
     if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) ||
-        (attr & FILE_ATTRIBUTE_REPARSE_POINT) || text::IsOfflinePlaceholder(attr)) return false;
+        (attr & FILE_ATTRIBUTE_REPARSE_POINT) || fs::IsCloudPlaceholder(attr)) return false;
     HANDLE h = CreateFileW(LongPath(path).c_str(), FILE_LIST_DIRECTORY,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     CloseHandle(h); return true;
 }
 std::wstring PathVersion(const std::wstring& path, DWORD flags) {
     HANDLE h = CreateFileW(LongPath(path).c_str(), FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | flags, nullptr);
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL | flags, nullptr);
     if (h == INVALID_HANDLE_VALUE) return {};
     BY_HANDLE_FILE_INFORMATION id{}; FILE_BASIC_INFO basic{};
     const bool ok = GetFileInformationByHandle(h, &id) && GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic));
@@ -591,8 +594,7 @@ struct ContentIndex::Impl {
         for (int attempt = 0; attempt < 3 && ContinueIndexing(); ++attempt) {
             WIN32_FILE_ATTRIBUTE_DATA before{}, after{};
             if (!GetFileAttributesExW(native.c_str(), GetFileExInfoStandard, &before)) { result.error = GetLastError(); return result; }
-            constexpr DWORD cloud = FILE_ATTRIBUTE_OFFLINE | 0x00040000 | 0x00400000;
-            if (before.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | cloud)) { result.error = ERROR_FILE_OFFLINE; return result; }
+            if (!text::IsLocalContentFile(before.dwFileAttributes)) { result.error = ERROR_FILE_OFFLINE; return result; }
             const auto version = FileVersion(result.job.path);
             if (!ReadSearchableDocument(native, result.job.maximum, result.body, result.bytes,
                     &result.error, result.job.root.encoding, [&] { return !ContinueIndexing(); })) {
@@ -600,6 +602,7 @@ struct ContentIndex::Impl {
                 return result;
             }
             if (GetFileAttributesExW(native.c_str(), GetFileExInfoStandard, &after) &&
+                text::IsLocalContentFile(after.dwFileAttributes) &&
                 before.nFileSizeLow == after.nFileSizeLow && before.nFileSizeHigh == after.nFileSizeHigh &&
                 Stamp(before.ftLastWriteTime) == Stamp(after.ftLastWriteTime) && !version.empty() && version == FileVersion(result.job.path)) {
                 result.modified = Stamp(after.ftLastWriteTime); result.version = version; result.error = 0; return result;
@@ -653,6 +656,7 @@ struct ContentIndex::Impl {
         // publish an old body with new metadata; the notification requeues it.
         WIN32_FILE_ATTRIBUTE_DATA current{};
         if (!GetFileAttributesExW(LongPath(result.job.path).c_str(), GetFileExInfoStandard, &current) ||
+            !text::IsLocalContentFile(current.dwFileAttributes) ||
             Stamp(current.ftLastWriteTime) != result.modified || FileVersion(result.job.path) != result.version ||
             ((static_cast<uint64_t>(current.nFileSizeHigh) << 32) | current.nFileSizeLow) != result.bytes) {
             if (GetFileAttributesW(LongPath(result.job.path).c_str()) == INVALID_FILE_ATTRIBUTES &&
@@ -695,8 +699,8 @@ struct ContentIndex::Impl {
         std::wstring ext = dot == std::wstring::npos ? L"" : p.substr(dot);
         std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
         const auto maximum = IsExtractedDocumentExtension(ext) ? c.maximum_document_bytes : c.maximum_file_bytes;
-        constexpr DWORD cloud = FILE_ATTRIBUTE_OFFLINE | 0x00040000 | 0x00400000;
-        if (size > maximum || !IsIndexedContentExtension(ext) || ExcludedContentPath(c, p) || (data.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE | cloud))) {
+        if (size > maximum || !IsIndexedContentExtension(ext) || ExcludedContentPath(c, p) ||
+            !text::IsLocalContentFile(data.dwFileAttributes)) {
             Remove(db, p); std::lock_guard lock(mu); ++status.skipped_files; return;
         }
         const uint64_t modified = Stamp(data.ftLastWriteTime);
@@ -782,7 +786,7 @@ struct ContentIndex::Impl {
                 else Error(error);
                 continue;
             }
-            if (Canonical(file).empty() || text::IsOfflinePlaceholder(attributes.dwFileAttributes)) {
+            if (fs::IsCloudPlaceholder(attributes.dwFileAttributes) || Canonical(file).empty()) {
                 RemoveTree(db, file); continue;
             }
             if (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
@@ -897,11 +901,17 @@ struct ContentIndex::Impl {
                     if (cursor.find == INVALID_HANDLE_VALUE) {
                         if (cursor.directories.empty()) { cursor.finished = true; break; }
                         cursor.directory = std::move(cursor.directories.front()); cursor.directories.pop_front();
-                        cursor.find = scan_hooks.enumeration.first ? scan_hooks.enumeration.first(cursor.directory, cursor.data) : FindFirstFileExW((LongPath(cursor.directory) + L"\\*").c_str(), FindExInfoBasic,
-                            &cursor.data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-                        if (cursor.find == INVALID_HANDLE_VALUE) {
-                            const auto error = GetLastError();
-                            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_NO_MORE_FILES) { cursor.complete = false; cursor.error = error; Error(error); }
+                        // The saved frontier can outlive the directory's local availability.
+                        const auto native = LongPath(cursor.directory);
+                        const DWORD attrs = GetFileAttributesW(native.c_str());
+                        if (attrs == INVALID_FILE_ATTRIBUTES || !fs::IsCloudPlaceholder(attrs)) {
+                            cursor.find = scan_hooks.enumeration.first ? scan_hooks.enumeration.first(cursor.directory, cursor.data)
+                                : FindFirstFileExW((native + L"\\*").c_str(), FindExInfoBasic, &cursor.data,
+                                    FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+                            if (cursor.find == INVALID_HANDLE_VALUE) {
+                                const auto error = GetLastError();
+                                if (error != ERROR_FILE_NOT_FOUND && error != ERROR_NO_MORE_FILES) { cursor.complete = false; cursor.error = error; Error(error); }
+                            }
                         }
                     }
                     if (cursor.find != INVALID_HANDLE_VALUE) {
@@ -910,7 +920,7 @@ struct ContentIndex::Impl {
                             const auto file = cursor.directory + (cursor.directory.back() == L'\\' ? L"" : L"\\") + name;
                             if (cursor.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                                 if (!(cursor.data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-                                    !text::IsOfflinePlaceholder(cursor.data.dwFileAttributes) && !ExcludedContentPath(c,file)) enqueue(root,cursor,file);
+                                    !fs::IsCloudPlaceholder(cursor.data.dwFileAttributes) && !ExcludedContentPath(c,file)) enqueue(root,cursor,file);
                             } else IndexFile(db,root,file,cursor.data,c);
                         }
                         if (scan_hooks.enumeration.next ? scan_hooks.enumeration.next(cursor.find, cursor.data) : FindNextFileW(cursor.find,&cursor.data)) continue;
@@ -1647,7 +1657,7 @@ bool ContentIndex::SearchTask(const ContentSearchRequest& request, const std::at
                             [&](const auto& root) { return Under(hit.path, root.path); })) continue;
                         WIN32_FILE_ATTRIBUTE_DATA data{};
                         if (!GetFileAttributesExW(LongPath(hit.path).c_str(),GetFileExInfoStandard,&data) ||
-                            (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DEVICE|FILE_ATTRIBUTE_OFFLINE|0x00040000|0x00400000))) continue;
+                            !text::IsLocalContentFile(data.dwFileAttributes)) continue;
                         const uint64_t size=(uint64_t(data.nFileSizeHigh)<<32)|data.nFileSizeLow;
                         sqlite3_reset(hit_version.p);
                         hit_version.Text(1, hit.path);

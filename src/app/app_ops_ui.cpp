@@ -66,7 +66,15 @@ void HandleOperationNotification(AppState& s, HWND hwnd) {
             s.notification_toast.ShowError(hwnd, l10n::Get(l10n::StringId::ShellContextInvokeFailed),
                 std::move(menu_invokes.errors));
         }
-        if (app::Tab* tab = ActiveTab(s)) s.store.MarkDirty(tab->current_path);
+        if (app::Tab* tab = ActiveTab(s)) {
+            s.store.MarkDirty(tab->current_path);
+            if (!menu_invokes.created_path.empty() && s.renameIndex < 0 &&
+                _wcsicmp(fs::ParentPath(menu_invokes.created_path).c_str(), tab->current_path.c_str()) == 0) {
+                tab->pending_template_rename = tab->FlatView() ? fs::NormalizePath(menu_invokes.created_path)
+                    : PathFindFileNameW(menu_invokes.created_path.c_str());
+                QueueCreatedItemReveal(s, menu_invokes.created_path);
+            }
+        }
         RefreshActiveTab(s, RefreshReason::ShellNotification);
         ScheduleRecycleRefresh(s);
         RefreshRecycleViews(s, false);
@@ -233,6 +241,8 @@ void RevealPendingCreatedItem(AppState& s, app::Tab& tab) {
     tab.RemapSelection(names, name);
     tab.pending_created_name.clear();
     tab.pending_created_names.clear();
+    const bool rename = tab.pending_template_rename == name;
+    tab.pending_template_rename.clear();
     if (ActiveTab(s) == &tab) {
         ui::PaneViewModel pane;
         app::FillPaneViewModel(pane, *s.pane, &s.places);
@@ -240,6 +250,9 @@ void RevealPendingCreatedItem(AppState& s, app::Tab& tab) {
         EnsureRowVisible(s, tab, tab.selected_index);
         s.scrollTargetY = tab.scroll_y;
         s.scrollAnimating = false;
+        if (rename && s.renameIndex < 0 && tab.SelectedCount() == 1 && tab.selected_index >= 0 &&
+            tab.ListingKey(tab.EntryAt(tab.selected_index)) == name)
+            ShowRenameOverlay(s);
     }
 }
 

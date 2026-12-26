@@ -1805,6 +1805,7 @@ int wmain(int argc, wchar_t* argv[]) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--retry-retention") return RunContentRetryRetentionCases(base);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--system-cache") return RunContentSystemCacheCases(base);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--content-contract") return RunContentContractCases(base);
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--cloud-read") return RunCloudReadCases(base);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--root-errors") return RunContentRootErrorCases(base);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--content-config-errors") return RunContentConfigErrorCases(base);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--shared-retention") return RunContentSharedRetentionCases(base);

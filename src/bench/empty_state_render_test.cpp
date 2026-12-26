@@ -529,6 +529,8 @@ int main(int argc, char* argv[]) {
                 const bool recycle = scenario == 7;
                 if (filter_only && !filtered) continue;
                 if (recycle_only && scenario != 0 && !recycle) continue;
+                if (scenario == 0) pulse::l10n::SetLanguage(dark ? L"zh-CN" : L"en-US");
+                else if (scenario == 1) pulse::l10n::SetLanguage(L"en-US");
                 // A static scene starts without outgoing commands from a previous navigation.
                 MainRenderer renderer;
                 renderer.SetCompositor(&compositor);
@@ -560,7 +562,27 @@ int main(int argc, char* argv[]) {
                     vm.pane.listing_failed || !vm.pane.filter_text.empty(),
                     scenario == 4 ? 320.0f / 240.0f : 512.0f / 360.0f).art;
                 if (scenario <= 1 || filtered) {
-                    const auto action = MakePaneEmptyLayout(list, scale, true).action;
+                    const auto action = scenario == 0 ? MakeEmptyFolderLayout(list, scale, true).action :
+                        MakePaneEmptyLayout(list, scale, true).action;
+                    if (scenario == 0) {
+                        const float divider = action.right - fluent::SplitButtonSpec::MenuWidthDip * scale;
+                        const float y = (action.top + action.bottom) * 0.5f;
+                        const auto primary = renderer.HitTest(vm, rect, divider - 1, y);
+                        const auto menu = renderer.HitTest(vm, rect, divider, y);
+                        check(primary.region == HitTestResult::PaneEmptyNewFolder &&
+                            menu.region == HitTestResult::PaneEmptyNewMenu && menu.pane_index == 0 &&
+                            menu.control_bounds.left == action.left && menu.control_bounds.bottom == action.bottom &&
+                            renderer.HitTest(vm, rect, action.right + 1, y).region != HitTestResult::PaneEmptyNewMenu,
+                            "empty folder split uses the painted divider and anchors to the complete button");
+                        const auto narrow = MakeEmptyFolderLayout(D2D1::RectF(0, 0, 180 * scale, 320 * scale), scale, true);
+                        check(narrow.show_action && narrow.action.left > 0 && narrow.action.right < 180 * scale &&
+                            !MakeEmptyFolderLayout(list, scale, false).show_action,
+                            "split fits the narrowest actionable pane and stays hidden for read-only folders");
+                        if (motion) {
+                            vm.hover_region = HitTestResult::PaneEmptyNewMenu;
+                            vm.hover_control_index = 0;
+                        }
+                    }
                     const auto hit = renderer.HitTest(vm, rect,
                         (action.left + action.right) * 0.5f, (action.top + action.bottom) * 0.5f);
                     check(hit.region == (scenario == 0 ? HitTestResult::PaneEmptyNewFolder :

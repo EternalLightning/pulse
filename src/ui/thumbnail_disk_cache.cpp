@@ -287,9 +287,11 @@ bool ReadThumbnailFileIdentity(const ThumbnailStoreKey& key, ThumbnailFileIdenti
     if (fs::IsCloudPlaceholder(key.attrs) || (key.attrs & (FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_DIRECTORY))) return false;
     const auto result = BoundedIdentityRead([path = key.path, require_idle = source_writing != nullptr] {
     IdentityReadResult result;
+    const DWORD current = GetFileAttributesW(path.c_str());
+    if (current == INVALID_FILE_ATTRIBUTES || fs::IsCloudPlaceholder(current)) return result;
     HANDLE handle = CreateFileW(path.c_str(), require_idle ? GENERIC_READ : FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_DELETE | (require_idle ? 0 : FILE_SHARE_WRITE), nullptr, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         result.writing = require_idle && GetLastError() == ERROR_SHARING_VIOLATION;
         return result;

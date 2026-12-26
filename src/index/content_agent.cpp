@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 
 namespace pulse::index {
 namespace {
@@ -46,7 +47,7 @@ bool WriteAll(HANDLE pipe, const void* input, DWORD size) {
 }
 
 bool SendBatch(HANDLE pipe, const ContentSearchProgress& progress,
-               const std::vector<ContentHit>& hits) {
+               std::span<const ContentHit> hits, uint32_t duplicate_batch_size = 0) {
     ipc::PayloadWriter writer;
     writer.PutU64(progress.generation);
     writer.PutU64(progress.scanned_files);
@@ -55,6 +56,8 @@ bool SendBatch(HANDLE pipe, const ContentSearchProgress& progress,
     if (progress.truncated) flags |= 2u;
     if (progress.live) flags |= 4u;
     if (progress.delta) flags |= 8u;
+    if (duplicate_batch_size) flags |= content::kDuplicateProofFlag;
+    if (progress.skipped_cloud) flags |= content::kSkippedCloudFlag;
     writer.PutU32(flags);
     writer.PutU32(progress.error);
     writer.PutU32(static_cast<uint32_t>(progress.phase));
@@ -73,6 +76,14 @@ bool SendBatch(HANDLE pipe, const ContentSearchProgress& progress,
     writer.PutU64(progress.index_revision);
     writer.PutU32(static_cast<uint32_t>(hits.size()));
     for(const auto& hit:hits) writer.PutU64(hit.file_id);
+    if (duplicate_batch_size) {
+        writer.PutU32(duplicate_batch_size);
+        for (const auto& hit : hits) {
+            if (!hit.duplicate) return false;
+            content::PutDuplicateProof(writer, *hit.duplicate);
+        }
+    }
+    if (progress.skipped_cloud) writer.PutU64(progress.skipped_cloud);
     content::PutSubscriptionStatus(writer, progress);
     const auto header = content::Header(content::RSP_BATCH,
         static_cast<uint32_t>(writer.data().size()));
@@ -117,10 +128,20 @@ int RunContentAgent(const std::wstring& token) {
         CloseHandle(pipe);
         return ERROR_INVALID_DATA;
     }
+    if (request.mode == ContentSearchMode::Duplicates && !request.maximum_hits)
+        request.maximum_hits = content::kMaximumDuplicateHits;
     std::atomic<bool> cancelled{false};
     const bool ok = RunContentSearch(request, cancelled,
-        [pipe](const ContentSearchProgress& progress, std::vector<ContentHit> hits) {
-            return SendBatch(pipe, progress, hits);
+        [pipe, mode = request.mode](const ContentSearchProgress& progress, std::vector<ContentHit> hits) {
+            if (mode != ContentSearchMode::Duplicates || hits.empty()) return SendBatch(pipe, progress, hits);
+            // A complete group can exceed the pipe payload limit with long paths.
+            std::span<const ContentHit> remaining(hits);
+            while (!remaining.empty()) {
+                const auto chunk = remaining.first(std::min<size_t>(64, remaining.size()));
+                if (!SendBatch(pipe, progress, chunk, static_cast<uint32_t>(hits.size()))) return false;
+                remaining = remaining.subspan(chunk.size());
+            }
+            return true;
         });
     FlushFileBuffers(pipe);
     DisconnectNamedPipe(pipe);

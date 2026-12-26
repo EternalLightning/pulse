@@ -3,7 +3,7 @@
 
 #include "app_file_picker.h"
 #include "app_commands.h"
-#include "app_hosted_edit.h"
+#include "settings_path_edit.h"
 #include "app_runtime.h"
 #include "settings_input.h"
 #include "../common/file_name.h"
@@ -130,46 +130,8 @@ void Submit(AppState& state, int card) {
     InvalidateRect(state.hwnd, nullptr, FALSE);
 }
 
-LRESULT CALLBACK LinkPathEditProc(HWND edit, UINT msg, WPARAM key, LPARAM param, UINT_PTR, DWORD_PTR ref) {
-    auto& state = *reinterpret_cast<AppState*>(ref);
-    ui::TrackDialogEditComposition(edit, msg);
-    if (msg == WM_NCHITTEST && (GetFocus() != edit || ui::EditSurfaceOpacity(edit) == 0)) return HTTRANSPARENT;
-    if (msg == WM_KILLFOCUS) {
-        state.compositor.SetEditOpacity(edit, 0.0f);
-        InvalidateRect(state.hwnd, nullptr, FALSE);
-    }
-    if (!ui::DialogEditComposing(edit)) {
-        if (msg == WM_KEYDOWN) {
-            if ((key == VK_TAB || key == VK_PRIOR || key == VK_NEXT) &&
-                HandleSettingsKey(state, key, param)) return 0;
-            if (key == VK_RETURN) {
-                Submit(state, (GetDlgCtrlID(edit) - kFirstLinkPathEditId) / 2);
-                return 0;
-            }
-            if (key == VK_ESCAPE) { SetFocus(state.hwnd); return 0; }
-        }
-        if (msg == WM_CHAR && (key == VK_TAB || key == VK_RETURN || key == VK_ESCAPE)) return 0;
-        if (HandleHostedEditShortcut(state, msg, key, param)) return 0;
-    }
-    if (msg == WM_MOUSEWHEEL) return SendMessageW(state.hwnd, msg, key, param);
-    const auto text = ui::ChildEditColor(ui::ChildEditTextColor(state.darkMode));
-    const auto background = ui::ChildEditColor(ui::ChildEditBackColor(state.darkMode));
-    auto* format = state.compositor.TextFormat();
-    LRESULT result = 0;
-    if (ui::HandleChildEditMessage(state.compositor, format, text, background,
-            ui::ChildEditBackBrush(state.editBrush), edit, msg, key, param, result)) return result;
-    return ui::DefPresentedChildEditProc(state.compositor, format, text, background, edit, msg, key, param);
-}
-
-void PlaceEditor(AppState& state, HWND edit, D2D1_RECT_F field, const D2D1_RECT_F& content, bool settled) {
-    const bool visible = settled && field.top >= content.top && field.bottom <= content.bottom &&
-        field.left >= content.left && field.right <= content.right;
-    // During the page transition, the composited settings surface carries the draft text.
-    const BYTE opacity = visible ? 255 : 0;
-    if (ui::EditSurfaceOpacity(edit) != opacity) state.compositor.SetEditOpacity(edit, visible ? 1.0f : 0.0f);
-    field.left += 3 * state.scale;
-    field.right -= 3 * state.scale;
-    PlaceHostedEdit(edit, state.hwnd, field, state.scale, 7, 7);
+void SubmitLinkPath(AppState& state, int field) {
+    Submit(state, field / 2);
 }
 
 H PathControl(AppState& state, int card, int index, const ui::WindowViewModel& vm) {
@@ -284,7 +246,7 @@ void FocusLinkCreationPath(AppState& state, const H& hit) {
     auto& form = EditForm(state, card);
     HWND& edit = form.edits[index];
     if (!edit) {
-        edit = CreateHostedEdit(state, LinkPathEditProc);
+        edit = CreateHostedEdit(state, SettingsPathEditProc<SubmitLinkPath, kFirstLinkPathEditId>);
         if (!edit) return;
         SetWindowLongPtrW(edit, GWLP_ID, kFirstLinkPathEditId + 2 * card + index);
         SendMessageW(edit, EM_SETLIMITTEXT, 32767, 0);
@@ -292,7 +254,7 @@ void FocusLinkCreationPath(AppState& state, const H& hit) {
     }
     const auto vm = BuildVm(state, false);
     const auto content = state.renderer.SettingsContentBounds(vm, WindowBounds(state));
-    PlaceEditor(state, edit, hit.control_bounds, content, !state.renderer.SettingsContentTransitionPending());
+    PlaceSettingsPathEditor(state, edit, hit.control_bounds, content, !state.renderer.SettingsContentTransitionPending());
     ShowWindow(edit, SW_SHOWNA);
     SetFocus(edit);
     SendMessageW(edit, EM_SETSEL, static_cast<WPARAM>(-1), -1);
@@ -316,7 +278,7 @@ void LayoutLinkCreationEditor(AppState& state) {
             }
             const auto target = PathControl(state, card, path, vm);
             const auto content = state.renderer.SettingsContentBounds(vm, WindowBounds(state));
-            PlaceEditor(state, edit, target.control_bounds, content,
+            PlaceSettingsPathEditor(state, edit, target.control_bounds, content,
                 target.region == H::SettingsCreateLink && !state.renderer.SettingsContentTransitionPending());
         }
     }

@@ -17,6 +17,8 @@ if (-not $build.StartsWith($repo + [IO.Path]::DirectorySeparatorChar, [StringCom
 # The release tag pins the complete SDK; CI verifies it before configuring CMake.
 $sdkRoot = & (Join-Path $PSScriptRoot 'verify_lumatext_sdk.ps1')
 New-Item -ItemType Directory -Path $build -Force | Out-Null
+'[SKIPPED] Actual installation requires an isolated Windows installation host' |
+    Set-Content -LiteralPath "$build\delivery.log"
 # Release verification is scoped to the changes being shipped. pulse already
 # depends on all five packaged helpers; standalone tests need explicit targets.
 $testNames = @('pulse_rename_ops_test', 'pulse_child_edit_test', 'pulse_localization_test',
@@ -28,7 +30,8 @@ $testTargets = (@('pulse', 'pulse_index_engine_test', 'pulse_index_host_stress',
     'pulse_preview_test', 'pulse_preview_handler_probe', 'pulse_playback_controls_test') + $testNames)
 $toolchainArgs = @('-DPULSE_BUILD_PROGRESS_UI_TESTS=ON', '-DPULSE_WITH_LUMATEXT=ON',
     '-DLUMATEXT_SOURCE_DIR=', "-DCMAKE_PREFIX_PATH=$sdkRoot")
-& (Join-Path $PSScriptRoot 'build.ps1') -BuildDir $BuildDir -Configure -EnableSelfTests -Targets $testTargets -CMakeArgs $toolchainArgs
+& (Join-Path $PSScriptRoot 'build.ps1') -BuildDir $BuildDir -Configure -EnableSelfTests -ArchitectureFixtures -Targets $testTargets -CMakeArgs $toolchainArgs
+& (Join-Path $PSScriptRoot 'verify_core.ps1') -BuildDir $BuildDir -Release
 foreach ($testName in $testNames) {
     & (Join-Path $build "$testName.exe")
     if ($LASTEXITCODE -ne 0) { throw "$testName failed" }
@@ -102,16 +105,30 @@ if (-not $liveDone -or $live.ExitCode -ne 0) {
     throw 'Live content selection regression failed'
 }
 Remove-Item Env:PULSE_LUMATEXT
-# Strip the embedded test suite from the shipped executable after verification.
-& (Join-Path $PSScriptRoot 'build.ps1') -BuildDir $BuildDir -Configure -Targets pulse -CMakeArgs $toolchainArgs
-& (Join-Path $repo 'scripts/check_release_payload.ps1') -BuildDir $build
-$licenses = Join-Path $build 'licenses/LumaText'
-New-Item -ItemType Directory -Path $licenses -Force | Out-Null
-Copy-Item -Path (Join-Path $sdkRoot 'share/LumaText/licenses/*') -Destination $licenses
-$iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-if (-not $iscc) { throw 'Inno Setup 6 is required' }
-$version = (Get-Content version.txt -Raw).Trim()
-$arguments = @("/DAppVersion=$version", "/DBuildDir=$build")
-& $iscc @arguments installer/PulseSetup.iss
-if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
+function Invoke-DeliveryStage([string]$Name, [scriptblock]$Action) {
+    Write-Host "[RUN] $Name"
+    $status = 'FAILED'
+    try {
+        & $Action
+        $status = 'PASSED'
+    } finally {
+        "[$status] $Name" | Tee-Object -FilePath "$build\delivery.log" -Append
+    }
+}
+Invoke-DeliveryStage 'Production build and payload checks' {
+    # Strip both embedded tests and architecture fixtures from the delivery configuration.
+    & (Join-Path $PSScriptRoot 'build.ps1') -BuildDir $BuildDir -Configure -Targets pulse -CMakeArgs $toolchainArgs
+    & (Join-Path $repo 'scripts/check_release_payload.ps1') -BuildDir $build
+    $licenses = Join-Path $build 'licenses/LumaText'
+    New-Item -ItemType Directory -Path $licenses -Force | Out-Null
+    Copy-Item -Path (Join-Path $sdkRoot 'share/LumaText/licenses/*') -Destination $licenses
+}
+Invoke-DeliveryStage 'Installer compilation' {
+    $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $iscc) { throw 'Inno Setup 6 is required' }
+    $version = (Get-Content version.txt -Raw).Trim()
+    $arguments = @("/DAppVersion=$version", "/DBuildDir=$build")
+    & $iscc @arguments installer/PulseSetup.iss
+    if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
+}

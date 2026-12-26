@@ -138,7 +138,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
     // Caption buttons own their fixed right-aligned area, including during a
     // tab or group drag. Check it before any other title-bar content.
     if (y < title_bar_height_) {
-        const float ctrl_w = 46.0f * scale_;
+        const float ctrl_w = kCaptionButtonWidthDip * scale_;
         if (x >= rect.right - ctrl_w) { r.region = HitTestResult::Close; return r; }
         if (x >= rect.right - ctrl_w * 2.0f) { r.region = HitTestResult::Maximize; return r; }
         if (x >= rect.right - ctrl_w * 3.0f) { r.region = HitTestResult::Minimize; return r; }
@@ -249,7 +249,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             }
         }
         if (ContainsPt(lay.content, x, y)) {
-            if (vm.settings_page == 10 || vm.settings_page == 11 || vm.settings_page == 12) {
+            if (vm.settings_page == 10 || vm.settings_page == 11 || vm.settings_page == 12 || vm.settings_page == 13) {
                 for (const auto& control : SettingsControls(vm, rect))
                     if (control.region != HitTestResult::SettingsNav && ContainsPt(control.control_bounds, x, y)) return control;
                 return r;
@@ -563,18 +563,18 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                 for (size_t i = 0; i < lay.dup_group_ignore.size(); ++i) {
                     if (ContainsPt(lay.dup_group_ignore[i], x, y)) {
                         r.region = HitTestResult::SettingsDupGroupIgnore;
-                        r.index = static_cast<int>(i);
+                        r.index = static_cast<int>(lay.dup_first_group + i);
                         return r;
                     }
                 }
                 for (size_t i = 0; i < lay.dup_group_delete.size(); ++i) {
-                    if (ContainsPt(lay.dup_group_delete[i], x, y)) {
+                    if (vm.dup_can_recycle && ContainsPt(lay.dup_group_delete[i], x, y)) {
                         r.region = HitTestResult::SettingsDupGroupDelete;
-                        r.index = static_cast<int>(i);
+                        r.index = static_cast<int>(lay.dup_first_group + i);
                         return r;
                     }
                 }
-                if (ContainsPt(lay.dup_delete_all, x, y)) {
+                if (vm.dup_can_recycle && ContainsPt(lay.dup_delete_all, x, y)) {
                     r.region = HitTestResult::SettingsDupDeleteAll;
                     return r;
                 }
@@ -1055,12 +1055,17 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                  (!paneVm.differences_only && paneVm.is_file_system && paneVm.can_create))) {
                 const auto rows = D2D1::RectF(paneRc.left, listTop, paneRc.right, paneRc.bottom);
                 const PaneEmptyLayout emptyLayout = paneVm.listing_failed ?
-                    MakeListingFailureLayout(rows, scale_) : MakePaneEmptyLayout(rows, scale_, true);
+                    MakeListingFailureLayout(rows, scale_) : !paneVm.filter_text.empty() ?
+                    MakePaneEmptyLayout(rows, scale_, true) : MakeEmptyFolderLayout(rows, scale_, true);
                 if (emptyLayout.show_action && RectContains(emptyLayout.action, x, y)) {
-                    out.region = paneVm.listing_failed ? ListingPrimaryAction(paneVm) :
-                        !paneVm.filter_text.empty() ? HitTestResult::FilterClear : HitTestResult::PaneEmptyNewFolder;
                     out.index = paneIndex;
                     out.control_bounds = emptyLayout.action;
+                    if (paneVm.listing_failed) out.region = ListingPrimaryAction(paneVm);
+                    else if (!paneVm.filter_text.empty()) out.region = HitTestResult::FilterClear;
+                    else {
+                        const float divider = emptyLayout.action.right - fluent::SplitButtonSpec::MenuWidthDip * scale_;
+                        out.region = x < divider ? HitTestResult::PaneEmptyNewFolder : HitTestResult::PaneEmptyNewMenu;
+                    }
                     return out;
                 }
             }

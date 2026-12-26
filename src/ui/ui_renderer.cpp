@@ -11,6 +11,7 @@
 #include "../common/frame_profile.h"
 #include "command_icons.h"
 #include "toolbar_layout.h"
+#include "home_layout.h"
 #include "ui_renderer_internal.h"
 #include "../common/localization.h"
 #include "../common/display_path.h"
@@ -176,10 +177,17 @@ void MainRenderer::SetScale(float scale) {
     icon_cache_.SetScale(scale);
 }
 
+float MainRenderer::VerticalTabsMaxWidthDip(float window_width) const {
+    // Keep room for navigation, caption controls and the active pane.
+    return std::clamp(window_width / scale_ - 800.0f, kSidebarMinWidthDip, kPanelWidthMaxDip);
+}
+
 float MainRenderer::VerticalTabsWidth(float window_width) const {
     if (!VerticalTabs()) return 0;
     const float dip = window_width / scale_;
     if (dip < 1000.0f) return kSidebarRailWidthDip * scale_;
+    if (vertical_tabs_width_dip_ > 0)
+        return std::round(std::min(vertical_tabs_width_dip_, VerticalTabsMaxWidthDip(window_width)) * scale_);
     return std::round(std::clamp(dip * 0.16f, 168.0f, 208.0f) * scale_);
 }
 
@@ -243,11 +251,15 @@ NavigationLayout MainRenderer::NavigationBar(float w) const {
     if (!VerticalTabs())
         return MakeNavigationLayout(w, scale_, title_bar_height_, margin_, EffectiveSidebarWidth(w));
     const auto chrome = MakeTitleChrome(w, scale_, title_bar_height_);
-    // Keep a draggable caption gap between the tab commands and navigation.
-    const float gap = std::clamp(w * 0.10f - 20 * scale_, 12 * scale_, 64 * scale_);
-    const float left = VerticalTabsWidth(w) + gap;
+    const float left = VerticalTabsWidth(w);
+    const bool rail = SidebarRailLayout(NavigationWidth(w), scale_);
+    const float back_center = HomeIconCenterX(SidebarHomeRect(w), rail, scale_);
+    // Reserve the drag area on the right, keeping the path, search and
+    // operation buttons usable even at the minimum window width.
+    const float minimum = margin_ + (60 + 32 + 24 + 2 * 4) * scale_;
+    const float gap = std::clamp(chrome.chrome_left - left - minimum, margin_, kCaptionButtonWidthDip * scale_);
     const float top = (title_bar_height_ - 44 * scale_) * 0.5f;
-    return MakeNavigationLayout(chrome.chrome_left - margin_, scale_, top, margin_, left);
+    return MakeNavigationLayout(chrome.chrome_left - gap + margin_, scale_, top, margin_, left, back_center);
 }
 
 D2D1_RECT_F MainRenderer::AddressBarRect(float w) const {
@@ -558,7 +570,7 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
     const float h = title_bar_height_;
     const float right = rect.right;
 
-    const float ctrlW = 46.0f * scale_;
+    const float ctrlW = kCaptionButtonWidthDip * scale_;
     const TabStripMetrics strip = ComputeTabStrip(vm, rect.right);
     const bool rail = strip.vertical && SidebarRailLayout(VerticalTabsWidth(rect.right), scale_);
     const bool high_contrast = strip.vertical && IsHighContrast();

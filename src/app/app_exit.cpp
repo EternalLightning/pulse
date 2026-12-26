@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "app_exit.h"
+#include "app_prefs_save.h"
 #include "app_navigation.h"
 #include "app_state.h"
 #include "content_results_ui.h"
@@ -21,11 +22,11 @@ bool HasPendingWindowOperations(const AppState& s) {
         });
 }
 
-bool HideAppWindow(AppState& s, bool require_tray) {
+void HideAppWindow(AppState& s, bool require_tray) {
     if (require_tray) {
         AppState* owner = s.core.windows.Lookup(s.core.global_ui_owner);
         if (!owner || (!owner->tray_controller.SetVisible(true) &&
-                FindWindowW(L"Shell_TrayWnd", nullptr))) return false;
+                FindWindowW(L"Shell_TrayWnd", nullptr))) return;
     }
     SuspendContentSearches(s);
     s.globalSearchWindow.Hide();
@@ -33,7 +34,6 @@ bool HideAppWindow(AppState& s, bool require_tray) {
     if (s.operationWindow) s.operationWindow->Hide();
     ShowWindow(s.hwnd, SW_HIDE);
     s.core.windows.Touch(s.hwnd);
-    return true;
 }
 
 void BeginWindowShutdown(AppState& s) {
@@ -85,10 +85,7 @@ void RequestAppWindowClose(AppState& s) {
     if (s.appPrefs.keep_running_on_close || s.appPrefs.global_search_enabled) {
         if (!s.appPrefs.keep_running_on_close &&
             !ConfirmWindowShutdown(s, HasPendingWindowOperations(s), true)) return;
-        if (HideAppWindow(s, true)) {
-            const auto* active = s.window_tabs.Active();
-            if (!active || !active->terminal) ResetLastTabToHome(s);
-        }
+        HideAppWindow(s, true);
         return;
     }
     bool another_visible_window = false;
@@ -124,15 +121,53 @@ void RequestApplicationExit(AppState& s, const std::function<bool()>& before_shu
     BeginWindowShutdown(s);
 }
 
+bool ShowAppPrefsSaveFailure(AppState& s) {
+    if (s.appPrefs.SaveDeadline() || !IsWindowVisible(s.hwnd) || IsIconic(s.hwnd) ||
+        s.core.windows.MostRecent() != &s || !app::TakeAppPrefsSaveFailure()) return false;
+    const auto message = app::AppPrefsSaveBlocked()
+        ? l10n::Pick(L"未能读取 app.json，已保留原文件。请检查文件内容和读取权限。",
+                     L"Could not load app.json. The original file was preserved. Check its contents and permissions.")
+        : l10n::Pick(L"更改已生效，但重启后可能丢失。请检查配置目录的写入权限和可用空间。",
+                     L"Changes may be lost on restart. Check write access and free space in the settings folder.");
+    s.notification_toast.ShowError(s.hwnd, l10n::Pick(L"无法保存设置", L"Could not save settings"), message);
+    return true;
+}
+
+void SaveAppPrefsBeforeExit(AppState& s) {
+    const bool changed = s.appPrefs.SaveDeadline() || app::HasUncommittedAppPrefs();
+    while (!s.appPrefs.Save() && changed) {
+        ui::ConfirmDialogSpec spec;
+        spec.title = l10n::Pick(L"无法保存设置", L"Could not save settings");
+        spec.fit_to_work_area = true;
+        if (app::AppPrefsSaveBlocked()) {
+            spec.message = l10n::Pick(L"未能读取 app.json，已保留原文件。最近的更改不会保存。",
+                L"Could not load app.json. The original file is preserved. Recent changes will be lost.");
+            spec.confirm_text = l10n::Get(l10n::StringId::TrayExit);
+            spec.hide_cancel = true;
+            ui::ShowConfirmDialog(s.hwnd, spec, s.darkMode, s.accentColor);
+            break;
+        }
+        spec.message = l10n::Pick(L"直接退出可能丢失最近的更改。请检查配置目录的写入权限和可用空间，然后重试。",
+            L"Exiting now may lose recent changes. Check write access and free space in the settings folder, then retry.");
+        spec.confirm_text = l10n::Get(l10n::StringId::LockedItemRetry);
+        spec.cancel_text = l10n::Pick(L"直接退出", L"Exit anyway");
+        if (!ui::ShowConfirmDialog(s.hwnd, spec, s.darkMode, s.accentColor)) break;
+    }
+}
+
 bool CompleteApplicationExit(AppState& s) {
     if (!s.exit_requested || !s.exit_stop_finished.load(std::memory_order_acquire)) return false;
     // Extraction owns a nested message loop. Let it observe cancellation and
     // unwind before destroying its AppState or joining the general I/O worker.
     if (!s.archive_operations.empty()) return false;
     if (s.exit_thread.joinable()) s.exit_thread.join();
+    // The retry dialog pumps messages, including timers and WM_EXIT_READY.
+    s.exit_stop_finished = false;
     // Apply final metadata/clipboard completions before the teardown snapshot,
     // even when this check ran on a timer ahead of a queued operation notification.
     SendMessageW(s.hwnd, WM_OPS_NOTIFY, 0, 0);
+    if (s.core.windows.Count() == 1 && !s.isolatedTest && !s.shot.active && !s.menushot)
+        SaveAppPrefsBeforeExit(s);
     DestroyWindow(s.hwnd);
     return true;
 }

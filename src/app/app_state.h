@@ -95,6 +95,7 @@ class TextDiffWindow;
 }
 
 struct FolderSizesUiCache;
+struct FileCheckForm;
 struct LinkCreationForm;
 struct PaneToolsState;
 
@@ -220,6 +221,7 @@ struct AppState : AppCoreOwner {
     std::shared_ptr<WindowResultMailbox<app::ExternalOpenResult>> external_open_mailbox;
     std::shared_ptr<WindowResultMailbox<app::DetailsAttributeResult>> details_attribute_mailbox;
     std::shared_ptr<LinkCreationForm> link_creation;
+    std::shared_ptr<FileCheckForm> file_check;
     std::unordered_map<std::wstring, size_t> details_attribute_pending;
     uint64_t external_open_issued_sequence = 0;
     std::shared_ptr<WindowResultMailbox<std::vector<index::VolumeInfo>>> dup_volumes_mailbox;
@@ -539,7 +541,8 @@ struct AppState : AppCoreOwner {
     bool searchScopeOpen = false;
     bool searchOptionsOpen = false;
     bool searchScopePending = false;
-    bool sidebarResizing = false;
+    enum class SidebarSplitter { None, Tabs, Navigation };
+    SidebarSplitter sidebarSplitter = SidebarSplitter::None;
     bool addressSearchComposing = false;
     ULONGLONG addressLiveDue = 0;
     ULONGLONG addressHistoryDue = 0;

@@ -40,6 +40,16 @@ Pulse 是 Win32 文件管理器。主窗口负责会话、交互与显示，进�
 
 查询语法、文件类型词表和拼音匹配由 `pulse_search_language` 提供，源码归属 `src/model`。列表过滤、名称高亮和索引引擎共用同一套匹配规则。现有 `pulse::index` 查询符号沿用原命名，索引存储、查询执行和进程客户端仍由索引模块负责。 [查询语法](../src/model/search_expression.h) · [词表](../src/model/search_kinds.h) · [拼音匹配](../src/model/filename_pinyin.h)
 
+## 文件操作如何排队
+
+每个 [OpsManager](../src/ops/ops_manager.cpp) 最多同时运行两个文件任务。普通复制优先交给传输线程，另一条线程可处理独立的新建、普通单文件删除和重命名。两次复制并行仍限于所涉本地卷互不重叠的普通文件复制。同卷大批传输可能争用磁盘，相关取舍可参考 [Directory Opus 的复制队列说明](https://docs.dopus.com/doku.php?id=file_operations:copying_moving_and_deleting_files:copy_queues)。
+
+[调度器](../src/ops/operation_scheduler.cpp) 最多查看 8 项（含正在执行的复制），每项最多让行 4 次。短操作要同时避开复制源、目标及准备越过的所有任务。重命名保留整个父目录，防止冲突处理时改名越界。移动、撤销、恢复、重试及无法确认路径的任务会停止向后查找。暂停复制保留路径占用。
+
+判断路径重叠时，工作线程用[句柄解析最终路径和卷 GUID](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)。[硬链接](https://learn.microsoft.com/en-us/windows/win32/fileio/hard-links-and-junctions)让同一文件拥有多个路径，因此多链接文件的删除和重命名按队列顺序执行。调度检查只决定执行顺序，执行阶段仍需原有的身份校验和用户确认。
+
+用 `pulse_ops_test --filter scheduler-routing` 检查让行、冲突、去重和关闭。用 `--filter scheduler` 验证包括 Shell 实际操作在内的流程，设置 `PULSE_TEST_SCHEDULER_PEER` 为另一本地固定卷上的夹具目录可覆盖双卷场景。
+
 ## 新依赖放在哪里
 
 - `app` 把具体的导航、文件操作和搜索能力接进窗口。公共 UI 接收渲染数据或回调。`pulse_ui_dependency_check` 检查 `ui` 直接或间接包含 `app` 的情况。 [检查脚本](../tools/check_ui_dependencies.py)

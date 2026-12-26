@@ -19,9 +19,10 @@ inline constexpr float kFilterLeadingDip = 34.0f;
 inline constexpr float kFilterClearInsetDip = 34.0f;
 inline constexpr float kFilterMinInputDip = 40.0f;
 
-inline auto LayoutNavigationButtons(float left, float top, float scale, float available) {
+inline auto LayoutNavigationButtons(float left, float top, float scale, float available, float back_center = 0) {
     std::array<D2D1_RECT_F, kNavigationGlyphs.size()> buttons{};
     const float step = available < 500.0f * scale ? 28.0f * scale : 34.0f * scale;
+    if (back_center > 0) left = back_center - (step - 4 * scale) * 0.5f;
     for (auto& button : buttons) {
         button = {left, top, left + step - 4.0f * scale, top + 32.0f * scale};
         left += step;
@@ -38,7 +39,8 @@ struct NavigationLayout {
     bool compact_search = false;
 };
 
-inline NavigationLayout MakeNavigationLayout(float width, float scale, float top, float margin, float left) {
+inline NavigationLayout MakeNavigationLayout(float width, float scale, float top, float margin, float left,
+                                             float back_center = 0) {
     NavigationLayout out;
     const float available = width - left;
     out.compact_search = available < 480 * scale;
@@ -54,7 +56,7 @@ inline NavigationLayout MakeNavigationLayout(float width, float scale, float top
     out.expanded_search = out.search;
     if (out.compact_search) out.expanded_search.left = left + margin;
     out.address = {left + margin, field_top, out.search.left - gap, field_bottom};
-    out.navigation = LayoutNavigationButtons(left + margin, top + 6 * scale, scale, available);
+    out.navigation = LayoutNavigationButtons(left + margin, top + 6 * scale, scale, available, back_center);
     // Leave the path editable even with two icon rails and window controls.
     for (auto& button : out.navigation) {
         const float next = button.right + 10 * scale;

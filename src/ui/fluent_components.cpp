@@ -269,6 +269,7 @@ void Painter::SetCompositor(Compositor* compositor) noexcept {
     body_format_.reset();
     nav_format_.reset();
     caption_format_.reset();
+    code_format_.reset();
     small_icon_format_.reset();
     micro_icon_format_.reset();
     ellipsis_sign_.reset();
@@ -284,6 +285,7 @@ void Painter::SetScale(float scale) noexcept {
         body_format_.reset();
         nav_format_.reset();
         caption_format_.reset();
+        code_format_.reset();
         small_icon_format_.reset();
         micro_icon_format_.reset();
         ellipsis_sign_.reset();
@@ -343,6 +345,7 @@ void Painter::EnsureTextFormats() {
     body_format_.reset();
     nav_format_.reset();
     caption_format_.reset();
+    code_format_.reset();
     small_icon_format_.reset();
     micro_icon_format_.reset();
     ellipsis_sign_.reset();
@@ -569,6 +572,29 @@ void Painter::DrawTextWithBrush(std::wstring_view text, const D2D1_RECT_F& bound
     if (!layout) return;
     dc_->DrawTextLayout(D2D1::Point2F(snapped.left, snapped.top), layout,
                         text_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+IDWriteTextFormat* Painter::CodeFormat() const {
+    if (!code_format_.get() && compositor_) {
+        typography::CreateTextFormat(compositor_->DwriteFactory(),
+            {typography::FontRole::Text, Px(18.0f), DWRITE_FONT_WEIGHT_NORMAL}, &code_format_);
+    }
+    return code_format_.get() ? code_format_.get() : BodyFormat();
+}
+
+float Painter::MeasureWrappedCodeHeight(std::wstring_view text, float width) const {
+    IDWriteTextLayout* layout = GetWrappedTextLayout(compositor_, CodeFormat(), text, width);
+    DWRITE_TEXT_METRICS metrics{};
+    if (!layout || FAILED(layout->GetMetrics(&metrics))) return 0.0f;
+    return std::ceil(metrics.height);
+}
+
+void Painter::DrawWrappedCode(std::wstring_view text, D2D1_POINT_2F origin, float width,
+                                 const D2D1_COLOR_F& color) {
+    if (!dc_) return;
+    IDWriteTextLayout* layout = GetWrappedTextLayout(compositor_, CodeFormat(), text, width);
+    ID2D1SolidColorBrush* brush = ScratchBrush(color);
+    if (layout && brush) compositor_->DrawTextLayout(origin, layout, brush);
 }
 
 float Painter::MeasureWrappedCaptionHeight(std::wstring_view text, float width) const {
@@ -2159,7 +2185,7 @@ void Painter::DrawSplitButton(const SplitButtonSpec& spec) {
     StrokeRoundedRect(spec.bounds, radius,
                       high_contrast_ ? theme_->stroke_card : MultiplyAlpha(fill, 0.86f));
 
-    const float menu_width = Px(34.0f);
+    const float menu_width = Px(SplitButtonSpec::MenuWidthDip);
     const float divider_x = spec.bounds.right - menu_width;
     if (spec.menu_state.enabled && (spec.menu_state.hovered || spec.menu_state.pressed)) {
         const auto menu_fill = D2D1::RectF(divider_x, spec.bounds.top + Px(1.0f),
@@ -2328,6 +2354,7 @@ void Painter::InvalidateTypography() noexcept {
     body_format_.reset();
     nav_format_.reset();
     caption_format_.reset();
+    code_format_.reset();
     small_icon_format_.reset();
     micro_icon_format_.reset();
     ellipsis_sign_.reset();

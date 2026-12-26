@@ -100,25 +100,30 @@ bool CopyInputFile(const fs::path& source, const fs::path& target, const std::at
 }
 
 bool PrepareInput(const fs::path& source, const fs::path& target, const std::atomic_bool* cancel,
-    std::wstring& error) {
+    std::wstring& error, uint64_t* input_bytes = nullptr) {
     if (Cancelled(cancel)) return false;
-    const DWORD attrs = GetFileAttributesW(source.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(source.c_str(), GetFileExInfoStandard, &data)) {
         error = WinError(GetLastError(), source);
         return false;
     }
+    const auto attrs = data.dwFileAttributes;
     if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) || !IsSafeArchiveMember(source.filename().wstring())) {
         error = l10n::Get(l10n::StringId::ArchiveUnsafeEntries) + L"\n" + source.wstring();
         return false;
     }
     if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (input_bytes) {
+            const auto size = (uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow;
+            *input_bytes += (std::min)(size, UINT64_MAX - *input_bytes);
+        }
         if (target.empty() || CopyInputFile(source, target, cancel)) return true;
         error = WinError(GetLastError(), source);
         return false;
     }
     if (!target.empty()) fs::create_directory(target);
     for (const auto& child : fs::directory_iterator(source)) {
-        if (!PrepareInput(child.path(), target.empty() ? fs::path{} : target / child.path().filename(), cancel, error))
+        if (!PrepareInput(child.path(), target.empty() ? fs::path{} : target / child.path().filename(), cancel, error, input_bytes))
             return false;
     }
     if (!target.empty()) fs::last_write_time(target, fs::last_write_time(source));
@@ -300,12 +305,13 @@ ArchiveWriteResult CreateArchive(const std::wstring& path, const std::vector<std
         if (!common_parent) fs::create_directory(input_dir);
         std::vector<std::wstring> names;
         std::wstring error;
+        uint64_t input_bytes = 0;
         for (const auto& source : inputs) {
             const auto name = source.filename().wstring();
             if (std::ranges::any_of(names, [&](const auto& existing) { return Equal(existing, name); }))
                 return WriteError(cancel, Pick(L"所选项目包含同名文件或文件夹。\n",
                     L"The selection contains duplicate names.\n") + name);
-            if (!PrepareInput(source, common_parent ? fs::path{} : input_dir / name, cancel, error))
+            if (!PrepareInput(source, common_parent ? fs::path{} : input_dir / name, cancel, error, progress ? &input_bytes : nullptr))
                 return WriteError(cancel, std::move(error));
             names.push_back(name);
         }
@@ -315,7 +321,7 @@ ArchiveWriteResult CreateArchive(const std::wstring& path, const std::vector<std
         auto args = CompressionArguments(options);
         args.insert(args.end(), {L"-i@" + list.wstring(), L"--", staged.wstring()});
         auto created = Result(RunArchiveTool(std::move(args), cancel, progress,
-            path::StripExtendedPathPrefix(input_dir.wstring()), options.password));
+            path::StripExtendedPathPrefix(input_dir.wstring()), options.password, input_bytes));
         if (created.outcome != ArchiveOutcome::Success) return {std::move(created), {}};
         auto tested = TestArchive(staged.wstring() + (options.volume_bytes ? L".001" : L""),
             options.password, cancel);

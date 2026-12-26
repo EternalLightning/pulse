@@ -27,11 +27,15 @@ jobs:
           if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$' -or $env:RELEASE_REF -ne "refs/tags/v$version") {
             throw 'Push or select a version tag matching version.txt, for example v1.1.4.0.'
           }
-      - name: Build, test and package
+      - name: Run release checks, build production binaries and compile installer
+        shell: pwsh
+        run: ./scripts/build_release_ci.ps1
+      - name: Package portable archive
+        shell: pwsh
+        run: ./scripts/package_portable.ps1 -BuildDir build-ci
+      - name: Verify portable contents and record installer identity
         shell: pwsh
         run: |
-          ./scripts/build_release_ci.ps1
-          ./scripts/package_portable.ps1 -BuildDir build-ci
           $version = (Get-Content version.txt -Raw).Trim()
           ./scripts/verify_release_artifacts.ps1 -BuildDir build-ci `
             -ZipPath "dist/Pulse-$version-portable-win-x64.zip" `
@@ -51,6 +55,8 @@ jobs:
           path: |
             bench_data/selftest_1b2_last.log
             build-ci/*.log
+            build-ci/core-checks/results.json
+            build-ci/core-checks/*.log
             build-ci/release-artifacts.json
           if-no-files-found: ignore
 

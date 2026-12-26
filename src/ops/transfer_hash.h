@@ -16,13 +16,12 @@
 
 namespace pulse::ops {
 
-inline bool Sha256File(const std::wstring& path, const std::atomic<bool>& cancel,
-                      const std::atomic<bool>& pause, std::array<uint8_t, 32>& digest,
-                      std::wstring& error) {
+inline bool Sha256Handle(HANDLE file, const std::wstring& path, const std::atomic<bool>& cancel,
+                         const std::atomic<bool>& pause, std::array<uint8_t, 32>& digest,
+                         std::wstring& error, std::vector<uint8_t>& buffer) {
     if (cancel.load()) return false;
     struct CloseAlgorithm { void operator()(BCRYPT_ALG_HANDLE value) const noexcept { BCryptCloseAlgorithmProvider(value, 0); } };
     struct CloseHash { void operator()(BCRYPT_HASH_HANDLE value) const noexcept { BCryptDestroyHash(value); } };
-    struct CloseFile { void operator()(HANDLE value) const noexcept { CloseHandle(value); } };
     const auto fail = [&](HRESULT code) {
         if (error.empty()) error = format::FileOperationErrorText(code) + L" | " + path;
         return false;
@@ -48,15 +47,7 @@ inline bool Sha256File(const std::wstring& path, const std::atomic<bool>& cancel
         error = l10n::Get(l10n::StringId::OperationHashInitializeFailed);
         return false;
     }
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        const DWORD code = GetLastError();
-        return fail(HRESULT_FROM_WIN32(code));
-    }
-    UniqueResource<HANDLE, nullptr, CloseFile> file_owner(file);
-    std::vector<uint8_t> buffer(1024 * 1024);
+    if (buffer.empty()) buffer.resize(1024 * 1024);
     while (!cancel.load()) {
         while (pause.load() && !cancel.load()) Sleep(20);
         if (cancel.load()) break;
@@ -69,11 +60,28 @@ inline bool Sha256File(const std::wstring& path, const std::atomic<bool>& cancel
         const NTSTATUS hashed = BCryptHashData(hash, buffer.data(), read, 0);
         if (hashed < 0) return fail(HRESULT_FROM_NT(hashed));
     }
-    file_owner.reset();
     if (cancel.load()) return false;
     const NTSTATUS finished = BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0);
     if (finished < 0) return fail(HRESULT_FROM_NT(finished));
     return !cancel.load();
+}
+
+inline bool Sha256File(const std::wstring& path, const std::atomic<bool>& cancel,
+                      const std::atomic<bool>& pause, std::array<uint8_t, 32>& digest,
+                      std::wstring& error) {
+    if (cancel.load()) return false;
+    struct CloseFile { void operator()(HANDLE value) const noexcept { CloseHandle(value); } };
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        if (error.empty()) error = format::FileOperationErrorText(HRESULT_FROM_WIN32(code)) + L" | " + path;
+        return false;
+    }
+    UniqueResource<HANDLE, nullptr, CloseFile> file_owner(file);
+    std::vector<uint8_t> buffer;
+    return Sha256Handle(file, path, cancel, pause, digest, error, buffer);
 }
 
 } // namespace pulse::ops

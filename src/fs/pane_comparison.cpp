@@ -5,15 +5,43 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 
 namespace pulse::fs {
 namespace {
 using D = PaneDifference;
 
-struct NameLess {
-    bool operator()(std::wstring_view a, std::wstring_view b) const {
+struct NameEqual {
+    bool operator()(std::wstring_view a, std::wstring_view b) const noexcept {
         return CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
-            b.data(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
+            b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+    }
+};
+
+// Assign each distinct UTF-16 unit a token using the same ordinal comparison
+// as equality. Locale-dependent case conversions need not agree with Windows.
+struct OrdinalTokens {
+    struct Less {
+        bool operator()(wchar_t a, wchar_t b) const noexcept {
+            return CompareStringOrdinal(&a, 1, &b, 1, TRUE) == CSTR_LESS_THAN;
+        }
+    };
+    std::map<wchar_t, unsigned, Less> classes;
+    std::vector<unsigned> ids = std::vector<unsigned>(65536);
+
+    unsigned Token(wchar_t c) {
+        auto& id = ids[c];
+        if (!id) id = classes.try_emplace(c, static_cast<unsigned>(classes.size() + 1)).first->second;
+        return id;
+    }
+};
+
+struct NameHash {
+    OrdinalTokens* tokens;
+    size_t operator()(std::wstring_view name) const {
+        size_t hash = 14695981039346656037ull;
+        for (wchar_t c : name) hash = (hash ^ tokens->Token(c)) * 1099511628211ull;
+        return hash;
     }
 };
 
@@ -36,6 +64,9 @@ File OpenFileForComparison(const std::wstring& parent, const DirEntry& row) {
     auto path = NormalizePath(parent);
     if (!path.ends_with(L'\\')) path += L'\\';
     path += row.name;
+    const auto attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || IsCloudPlaceholder(attrs) ||
+        (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) return File{};
     const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN |
         FILE_FLAG_OPEN_NO_RECALL, nullptr);
@@ -44,7 +75,6 @@ File OpenFileForComparison(const std::wstring& parent, const DirEntry& row) {
 
 D CompareBytes(const std::array<std::wstring, 2>& paths, const DirEntry& a, const DirEntry& b,
                std::vector<char>& buffer, const std::atomic_bool& cancelled) {
-    if (a.cloud_recall || b.cloud_recall || IsCloudPlaceholder(a.attrs | b.attrs)) return D::Unverified;
     const auto left = OpenFileForComparison(paths[0], a);
     if (!left.get() || !StillCurrent(left.get(), a) || cancelled.load()) return D::Unverified;
     const auto right = OpenFileForComparison(paths[1], b);
@@ -71,7 +101,10 @@ PaneComparison ComparePaneSnapshots(const std::array<SnapshotPtr, 2>& snapshots,
         std::array<size_t, 2> index{SIZE_MAX, SIZE_MAX};
         bool ambiguous = false;
     };
-    std::map<std::wstring_view, Pair, NameLess> pairs;
+    if (cancelled.load()) return {};
+    OrdinalTokens tokens;
+    std::unordered_map<std::wstring_view, Pair, NameHash, NameEqual> pairs(0, NameHash{&tokens});
+    pairs.reserve(std::max(snapshots[0]->size(), snapshots[1]->size()));
     for (size_t side = 0; side < 2; ++side) {
         const auto& rows = *snapshots[side];
         result.sides[side].rows.resize(rows.size(), D::Ambiguous);
@@ -100,6 +133,8 @@ PaneComparison ComparePaneSnapshots(const std::array<SnapshotPtr, 2>& snapshots,
             else if (a.is_reparse || b.is_reparse || ((a.attrs | b.attrs) & FILE_ATTRIBUTE_REPARSE_POINT))
                 value = D::Unverified;
             else if (a.is_dir) value = D::BothFolders;
+            else if (content && (a.cloud_recall || b.cloud_recall || IsCloudPlaceholder(a.attrs | b.attrs)))
+                value = D::Unverified;
             else if (a.size != b.size) value = content ? D::Content : D::Size;
             else if (content) value = CompareBytes(paths, a, b, buffer, cancelled);
             else {
@@ -112,6 +147,7 @@ PaneComparison ComparePaneSnapshots(const std::array<SnapshotPtr, 2>& snapshots,
         if (IsDifference(value)) ++result.differences;
         if (IsUnverified(value)) ++result.unverified;
     }
+    if (cancelled.load()) return {};
     return result;
 }
 } // namespace pulse::fs

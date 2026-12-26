@@ -2,6 +2,7 @@
 #include "app_internal.h"
 #include "../ui/file_operation_dialog.h"
 #include "link_creation_tool.h"
+#include "file_check_tool.h"
 #include "settings_input.h"
 #include "settings_value_dialog.h"
 #include "system_ctx_model.h"
@@ -27,6 +28,11 @@ bool SameControl(const H& a, const H& b) {
 
 bool SameTarget(const H& a, const H& b) {
     return SameControl(a, b) && a.path == b.path;
+}
+
+void DiscardDuplicateResults(app::DuplicateScanSession& scan) {
+    ++scan.generation;
+    scan.ResetResults();
 }
 
 bool PreviewDrag(const H& hit) {
@@ -69,7 +75,7 @@ void ScrollToFocus(AppState& state) {
         else if (bounds.bottom > content.bottom - margin)
             offset += (std::min)(bounds.bottom - content.bottom + margin, bounds.top - content.top - margin);
         const float maximum = state.renderer.SettingsMaxScroll(vm, rect.right, rect.bottom);
-        if (vm.settings_page == 12) {
+        if (vm.settings_page == 12 || vm.settings_page == 13) {
             if (const float delta = std::clamp(offset, 0.0f, maximum) - current; delta != 0.0f)
                 StartSmoothScroll(state, delta);
         } else state.settings.SetScroll(offset, maximum);
@@ -247,7 +253,9 @@ bool ActivateSettingsControl(AppState& state, const ui::HitTestResult& hit, bool
         s->settings.DiagnosticsAction(hit.index);
         InvalidateRect(hwnd, nullptr, FALSE);
     } else if (hit.region == ui::HitTestResult::SettingsDupScope) {
-        if (!s->duplicateScan.scanning && hit.index >= 0 && hit.index <= 2) {
+        if (!s->duplicateScan.scanning && hit.index >= 0 && hit.index <= 2 &&
+            hit.index != static_cast<int>(s->duplicateScan.scope)) {
+            DiscardDuplicateResults(s->duplicateScan);
             s->duplicateScan.scope = static_cast<app::DuplicateScanScope>(hit.index);
             s->duplicateScan.minimum_file_bytes =
                 app::DuplicateScanSession::DefaultMinimumBytes(s->duplicateScan.scope);
@@ -260,8 +268,10 @@ bool ActivateSettingsControl(AppState& state, const ui::HitTestResult& hit, bool
             for (const auto& volume : s->dup_volume_cache) {
                 if (volume.mount_point.empty()) continue;
                 if (n == hit.index) {
-                    s->duplicateScan.drive_root =
-                        app::DuplicateScanSession::NormalizeDriveRoot(volume.mount_point);
+                    auto root = app::DuplicateScanSession::NormalizeDriveRoot(volume.mount_point);
+                    if (root == s->duplicateScan.drive_root) break;
+                    DiscardDuplicateResults(s->duplicateScan);
+                    s->duplicateScan.drive_root = std::move(root);
                     PersistDuplicateScanPrefs(*s);
                     InvalidateRect(hwnd, nullptr, FALSE);
                     break;
@@ -272,7 +282,9 @@ bool ActivateSettingsControl(AppState& state, const ui::HitTestResult& hit, bool
     } else if (hit.region == ui::HitTestResult::SettingsDupBrowse) {
         if (!s->duplicateScan.scanning) {
             std::wstring path;
-            if (PickFolder(hwnd, path, l10n::Get(l10n::StringId::DupFolderPlaceholder).c_str())) {
+            if (PickFolder(hwnd, path, l10n::Get(l10n::StringId::DupFolderPlaceholder).c_str()) &&
+                path != s->duplicateScan.folder_path) {
+                DiscardDuplicateResults(s->duplicateScan);
                 s->duplicateScan.folder_path = std::move(path);
                 PersistDuplicateScanPrefs(*s);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -280,12 +292,15 @@ bool ActivateSettingsControl(AppState& state, const ui::HitTestResult& hit, bool
         }
     } else if (hit.region == ui::HitTestResult::SettingsDupSkipSmallFiles) {
         if (!s->duplicateScan.scanning) {
+            DiscardDuplicateResults(s->duplicateScan);
             s->duplicateScan.skip_small_files = !s->duplicateScan.skip_small_files;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
     } else if (hit.region == ui::HitTestResult::SettingsDupMinSize) {
         static constexpr uint64_t kBytes[] = {1024ull, 1024ull * 1024ull, 10ull * 1024ull * 1024ull};
-        if (!s->duplicateScan.scanning && s->duplicateScan.skip_small_files && hit.index >= 0 && hit.index < 3) {
+        if (!s->duplicateScan.scanning && s->duplicateScan.skip_small_files && hit.index >= 0 && hit.index < 3 &&
+            s->duplicateScan.minimum_file_bytes != kBytes[hit.index]) {
+            DiscardDuplicateResults(s->duplicateScan);
             s->duplicateScan.minimum_file_bytes = kBytes[hit.index];
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -328,7 +343,7 @@ bool BeginSettingsPointer(AppState& state, const H& hit) {
     state.settings_input.keyboard = false;
     CancelSettingsPointer(state);
     if (!settings || !IsSetting(hit.region)) return false;
-    const auto targets = state.renderer.SettingsControls(BuildVm(state, false), WindowBounds(state));
+    const auto targets = state.renderer.SettingsControls(BuildVm(state, false), WindowBounds(state), false);
     const auto target = std::find_if(targets.begin(), targets.end(), [&](const H& item) {
         return SameControl(item, hit);
     });
@@ -355,7 +370,7 @@ bool EndSettingsPointer(AppState& state, int x, int y) {
     const auto vm = BuildVm(state, false);
     const auto rect = WindowBounds(state);
     const auto hit = state.renderer.HitTest(vm, rect, static_cast<float>(x), static_cast<float>(y));
-    for (const auto& target : state.renderer.SettingsControls(vm, rect)) {
+    for (const auto& target : state.renderer.SettingsControls(vm, rect, false)) {
         if (SameControl(target, hit) && SameTarget(target, pressed)) {
             ActivateSettingsControl(state, target);
             state.hitTestVmValid = false;
@@ -385,12 +400,8 @@ bool HandleSettingsKey(AppState& state, WPARAM key, LPARAM flags) {
     const bool ctrl = GetKeyState(VK_CONTROL) < 0;
     const bool alt = GetKeyState(VK_MENU) < 0;
     if (ctrl || alt) return false;
-    const auto targets = state.renderer.SettingsControls(BuildVm(state, false), WindowBounds(state));
-    if (targets.empty()) return key == VK_TAB;
-    const auto found = std::find_if(targets.begin(), targets.end(), [&](const H& item) {
-        return SameTarget(item, input.focus);
-    });
-    if (input.page == 12 && (key == VK_PRIOR || key == VK_NEXT || key == VK_HOME || key == VK_END)) {
+    if ((input.page == 4 || input.page == 12 || input.page == 13) &&
+        (key == VK_PRIOR || key == VK_NEXT || key == VK_HOME || key == VK_END)) {
         const auto vm = BuildVm(state, false);
         const auto rect = WindowBounds(state);
         const auto content = state.renderer.SettingsContentBounds(vm, rect);
@@ -404,6 +415,11 @@ bool HandleSettingsKey(AppState& state, WPARAM key, LPARAM flags) {
         InvalidateRect(state.hwnd, nullptr, FALSE);
         return true;
     }
+    const auto targets = state.renderer.SettingsControls(BuildVm(state, false), WindowBounds(state));
+    if (targets.empty()) return key == VK_TAB;
+    const auto found = std::find_if(targets.begin(), targets.end(), [&](const H& item) {
+        return SameTarget(item, input.focus);
+    });
     if (key == VK_TAB || (input.keyboard && (key == VK_UP || key == VK_DOWN ||
         key == VK_LEFT || key == VK_RIGHT))) {
         CancelSettingsPointer(state);
@@ -415,6 +431,7 @@ bool HandleSettingsKey(AppState& state, WPARAM key, LPARAM flags) {
         SetFocus(state.hwnd);
         ScrollToFocus(state);
         FocusLinkCreationPath(state, input.focus);
+        FocusFileCheckPath(state, input.focus);
         return true;
     }
     if (input.keyboard && (key == VK_SPACE || key == VK_RETURN)) {

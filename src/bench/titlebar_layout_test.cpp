@@ -13,6 +13,7 @@
 #include "../app/app_internal.h"
 #include "../app/tab_shortcuts.h"
 #include "../app/tab_drag.h"
+#include "../app/sidebar_resize.h"
 #include "../common/user_storage.h"
 #include <algorithm>
 #include <cmath>
@@ -351,7 +352,7 @@ void VerticalTabs() {
         s.compositor.RecreateTextFormats(scale);
         s.renderer.SetScale(scale);
         s.renderer.InvalidateTypography();
-        for (const float dip : {320.0f, 480.0f, 960.0f, 1100.0f}) {
+        for (const float dip : {320.0f, 480.0f, 960.0f, 1100.0f, 2118.0f}) {
             const auto rect = D2D1::RectF(0, 0, dip * scale, 720 * scale);
             SetWindowPos(s.hwnd, nullptr, 0, 0, static_cast<int>(rect.right), static_cast<int>(rect.bottom),
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -368,6 +369,29 @@ void VerticalTabs() {
                 view.tabs.back().active = false;
                 view.tabs[3].active = true;
                 s.renderer.SetVerticalTabs(view, rect.bottom);
+                using Splitter = AppState::SidebarSplitter;
+                const int edge = static_cast<int>(s.renderer.VerticalTabsWidth(rect.right));
+                Check(SidebarResizeHit(s, edge, 100) == (rail ? Splitter::None : Splitter::Tabs) &&
+                    SidebarResizeHit(s, edge, 10) == Splitter::None &&
+                    SidebarResizeHit(s, edge, static_cast<int>(rect.bottom) - 5) == Splitter::None,
+                    "only the expanded tab divider below the caption and above status is draggable");
+                if (!rail && dark) {
+                    const auto navigation = s.renderer.NavigationWidth(rect.right);
+                    auto pointer = [&](UINT message, int x) {
+                        return HandleSidebarResize(&s, s.hwnd, message, MAKELPARAM(x, 100));
+                    };
+                    const int resized = static_cast<int>(256 * scale);
+                    Check(pointer(WM_LBUTTONDOWN, edge - 2) && pointer(WM_MOUSEMOVE, 5000) &&
+                        s.renderer.VerticalTabsWidth(rect.right) <= (dip - 800) * scale &&
+                        pointer(WM_MOUSEMOVE, 0) && s.renderer.VerticalTabsWidth(rect.right) == ui::kSidebarMinWidthDip * scale &&
+                        pointer(WM_MOUSEMOVE, resized) && pointer(WM_LBUTTONUP, resized) &&
+                        !pointer(WM_MOUSEMOVE, 100) && GetCapture() != s.hwnd &&
+                        s.renderer.VerticalTabsWidth(rect.right) == resized &&
+                        s.renderer.NavigationWidth(rect.right) == navigation &&
+                        SidebarResizeHit(s, resized + static_cast<int>(navigation), 100) == Splitter::Navigation &&
+                        restored.FromJson(s.appPrefs.ToJson()) && restored.vertical_tabs_width == 256,
+                        "tab splitter clamps, reverses, releases and saves independently in DIPs");
+                }
                 const auto strip = s.renderer.ComputeTabStrip(view, rect.right);
                 const auto sidebar = s.renderer.SidebarRect(rect.right, rect.bottom);
                 const auto content = s.renderer.ContentRect(rect.right, rect.bottom);
@@ -406,7 +430,18 @@ void VerticalTabs() {
                     ClientToScreen(s.hwnd, &point);
                     return WndProcImpl(s.hwnd, WM_NCHITTEST, 0, MAKELPARAM(point.x, point.y));
                 };
-                Check(frame_hit(sidebar.left + 6 * scale, 24 * scale) == HTCAPTION &&
+                const auto home = s.renderer.SidebarHomeRect(rect.right);
+                const auto back = nav.navigation.front();
+                const float home_center = (std::min)(home.left + 18 * scale, (home.left + home.right) * 0.5f);
+                if (dip >= 480) {
+                    Check(back.right > back.left && std::abs((back.left + back.right) * 0.5f - home_center) < 0.1f &&
+                        center(back).region == Hit::NavBack, "Back is centred over the Home icon and clickable");
+                }
+                const float minimize_left = rect.right - 138 * scale;
+                const float gap = minimize_left - nav.operations.right;
+                Check((dip < 480 ? gap > 0 && nav.address.right - nav.address.left >= 60 * scale :
+                    std::abs(gap - 46 * scale) < 0.1f), "right caption gap reserves one button when space permits");
+                Check(frame_hit(nav.operations.right + gap * 0.5f, 24 * scale) == HTCAPTION &&
                     frame_hit(nav.address.left + 4 * scale, 24 * scale) == HTCLIENT &&
                     frame_hit(nav.search.left + 4 * scale, 24 * scale) == HTCLIENT,
                     "window drags from the caption gap and keeps both fields interactive");
@@ -438,6 +473,7 @@ void VerticalTabs() {
                 const auto name = std::to_wstring(static_cast<int>(dip)) + L"-" +
                     std::to_wstring(static_cast<int>(scale * 100)) + (dark ? L"-dark.png" : L"-light.png");
                 Check(s.compositor.SaveSnapshot((output / name).c_str()), "save vertical tab fixture");
+                s.renderer.SetVerticalTabsWidthDip(0);
             }
         }
     }

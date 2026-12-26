@@ -54,6 +54,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
 
 ## 日常增量构建与定向验证
 
+同一构建目录在同一版本内复用 `pulse_build_id.txt`。修改 `version.txt` 后，CMake 在下一次配置时更新构建 ID，关于页和诊断记录使用新版本的构建时间。显式传入的 `PULSE_BUILD_ID` 优先。
+
 日常开发使用独立的 `build-dev`。首次配置时保留优化和调试符号，启用增量链接。脚本负责初始化 VS2022 x64、固定工具和构建锁。
 
 ```powershell
@@ -80,6 +82,25 @@ if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
 `build_d2d.bat` 使用同一工具入口和 Ninja，在独立 `build-d2d` 目录构建 `pulse_d2d_list`。
 
 测试配置示例：`& .\scripts\build.ps1 -BuildDir build-test -Configure -ArchitectureFixtures -Targets pulse_pane_animation_application_test`。内嵌自测另外显式指定 `-EnableSelfTests`。`-CMakeArgs` 支持显式指定 LumaText 源码树或 SDK；脚本不再自动借用相邻项目的 `_deps` 缓存。
+
+### 核心用例
+
+在仓库根目录的 PowerShell 7.2+ 会话中运行 [verify_core.ps1](../scripts/verify_core.ps1)。日常按改动选择用例，脚本会先调用 `build.ps1` 增量构建相关目标。要验证垂直标签栏，先在上面的首次配置命令中加上 `-ArchitectureFixtures`，已有开发目录也可用同一配置命令开启。
+
+```powershell
+# 只检查双栏比较和查重模型
+.\scripts\verify_core.ps1 -Cases compare,duplicates -Parallel 8
+# 在中完整性 PowerShell 中复制并校验程序及依赖后，用隔离文件实测回收与撤销
+.\scripts\verify_core.ps1 -Cases recycle -StageBinaries
+# 在开发目录执行六组发布前检查
+.\scripts\verify_core.ps1 -Release -StageBinaries -Parallel 8
+```
+
+可选用例为 `vertical-tabs`、`multi-sort`、`photos`、`compare`、`scheduler`、`duplicates` 和单独执行的 `recycle`。`-Release` 选中前六组，沿用指定目录的配置，不生成安装包。对带低完整性标签的程序使用 `-StageBinaries`，在新开的中完整性会话中运行。脚本按 SHA-256 核对临时副本，结束后清理本次复制的文件。
+
+跨卷调度需将 `$env:PULSE_TEST_SCHEDULER_PEER` 指向另一固定卷上已有、可写的测试目录。主夹具位于构建目录上一级的 `bench_data`，暂存模式下位于调用时临时目录的 `bench_data`。未设置时只跳过跨卷分支，指定后该分支必须通过。
+
+默认查看 `build-dev/core-checks/results.json`。按本轮记录的 `log` 查阅对应输出，目录内可能保留此前其他用例的日志。报告分列构建、执行、退出码和通过项数，并记录跨卷、真机和云盘检查的执行条件。发布流程见[发布指南](../scripts/RELEASE.md)。
 
 直接运行 CMake/Ninja 会绕过构建锁，避免同时对同一目录使用直接命令和统一入口。环境专项检查：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test_build_environment.ps1`。
 

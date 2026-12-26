@@ -180,6 +180,7 @@ struct Tab {
         bool retry_missing = false;
         bool waiting_for_projection = false;
     } pending_launched_file;
+    std::wstring pending_template_rename;
     std::wstring pending_created_name;
     std::vector<std::wstring> pending_created_names;
     std::vector<EntryRenameHint> held_renames;

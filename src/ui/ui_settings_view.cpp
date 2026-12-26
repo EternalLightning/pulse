@@ -56,7 +56,7 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
 
     static constexpr const wchar_t* kNavIcon[] = {
         L"\xE790", kIconSearch, kIconSettings, kIconInfo, kIconCopy, kIconSettings,
-        L"\xED25", L"\xE737", L"\xE7E8", L"\xE8DE", L"\xE765", L"\xE8B7", L"\xE71B"
+        L"\xED25", L"\xE737", L"\xE7E8", L"\xE8DE", L"\xE765", L"\xE8B7", L"\xE71B", L"\xE73E"
     };
     static constexpr l10n::StringId nav_groups[] = {l10n::StringId::SettingsNavPersonal,
         l10n::StringId::SettingsNavBrowse,l10n::StringId::SettingsNavSystem,
@@ -163,6 +163,86 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
         DrawSettingsCore(vm, rect, theme);
     } else if (vm.settings_page == 11) {
         DrawSettingsHomeQuickAccess(vm, rect, theme);
+    } else if (vm.settings_page == 13) {
+        using l10n::Pick;
+        for (int i = 0; i < 2; ++i) {
+            const auto& card = lay.checks[i];
+            const auto& form = vm.settings_file_check[i];
+            painter_.FillRoundedRect(card.bounds, 8 * scale_, vm.dark && !IsHighContrast() ? theme.fill_input : theme.surface_card);
+            painter_.StrokeRoundedRect(card.bounds, 8 * scale_, theme.stroke_card);
+            const bool compact = card.title.right - card.title.left < 240 * scale_;
+            painter_.DrawText(i ? Pick(L"校验文件", L"Verify file") :
+                compact ? Pick(L"生成", L"Generate") : Pick(L"生成哈希与签名", L"Generate hashes and signatures"),
+                card.title, compositor_->HeaderFormat(), theme.text);
+            const auto control = [&](int action) {
+                fluent::ControlState state{};
+                state.enabled = form.Enabled(action, i);
+                state.hovered = state.enabled && IsHovered(vm, HitTestResult::SettingsFileCheck, action, i);
+                return state;
+            };
+            const auto button = [&](int action, std::wstring_view label) {
+                DrawSettingsButton(vm, {card.actions[action], label, {},
+                    action == CheckRun ? fluent::ButtonKind::Primary : fluent::ButtonKind::Standard, control(action)});
+            };
+            {
+                painter_.DrawText(Pick(L"哈希类型", L"Hash algorithm"), card.algorithm_label, compositor_->TextFormat(), theme.text);
+                const auto algorithm = i && form.reference.find_first_of(L"\\/:.") != std::wstring::npos ?
+                    Pick(L"自动识别", L"Automatic") : kCheckAlgorithms[form.algorithm];
+                fluent::ButtonSpec choice{card.actions[CheckAlgorithm], algorithm, {},
+                    fluent::ButtonKind::Standard, control(CheckAlgorithm)};
+                choice.drop_down = true;
+                DrawSettingsButton(vm, choice);
+            }
+            for (int path = 0; path < 2; ++path) {
+                const auto label = !path ? Pick(L"选择文件", L"File") :
+                    !i ? Pick(L"签名保存位置", L"Signature path") :
+                    compact ? Pick(L"哈希值或文件", L"Hash or file") :
+                    Pick(L"哈希值、校验文件或签名", L"Hash value, checksum file or signature");
+                painter_.DrawText(label, card.path_label[path], compositor_->TextFormat(), theme.text);
+                const int field = path ? CheckReferencePath : CheckFilePath;
+                fluent::TextFieldSpec edit{};
+                edit.bounds = card.actions[field];
+                edit.text = path ? form.reference : form.file;
+                edit.state = control(field);
+                edit.state.focused = form.focused_path == path;
+                painter_.DrawTextField(edit);
+                button(path ? CheckReference : CheckFile, l10n::Get(l10n::StringId::DupBrowse));
+            }
+            const auto reveal = [&](D2D1_RECT_F bounds, float progress, auto draw) {
+                if (progress <= 0 || bounds.bottom <= bounds.top) return;
+                if (progress < 1) {
+                    dc->PushAxisAlignedClip(bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+                    dc->PushLayer(D2D1::LayerParameters1(bounds, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        D2D1::IdentityMatrix(), progress), nullptr);
+                }
+                draw();
+                if (progress < 1) {
+                    dc->PopLayer();
+                    dc->PopAxisAlignedClip();
+                }
+            };
+            reveal(card.hash, form.hash_progress, [&] {
+                painter_.DrawWrappedCode(form.DisplayHash(), D2D1::Point2F(card.hash.left, card.hash.top),
+                    card.hash.right - card.hash.left, theme.text);
+            });
+            reveal(card.status, form.status_progress, [&] {
+                painter_.DrawWrappedCaption(form.DisplayStatus(), D2D1::Point2F(card.status.left, card.status.top),
+                    card.status.right - card.status.left, theme.text);
+            });
+            if (!i) {
+                if (!form.DisplayHash().empty()) {
+                    auto bounds = card.bounds;
+                    bounds.top = std::max(card.status.bottom, card.hash.bottom);
+                    reveal(bounds, form.hash_progress, [&] {
+                        button(CheckCopy, Pick(L"复制哈希", L"Copy hash"));
+                        button(CheckSave, Pick(L"保存哈希…", L"Save hash…"));
+                    });
+                }
+                button(CheckSign, Pick(L"生成签名", L"Sign file"));
+            }
+            if (form.busy) button(CheckCancel, Pick(L"取消", L"Cancel"));
+            else button(CheckRun, i ? Pick(L"开始校验", L"Verify") : Pick(L"计算哈希", L"Hash file"));
+        }
     } else if (vm.settings_page == 12) {
         using I = l10n::StringId;
         for (int card = 0; card < LinkCardCount; ++card) {
@@ -824,8 +904,9 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
         caption(vm.dup_empty, lay.dup_empty);
         const auto groups = vm.DuplicateGroups();
         size_t visible_file = 0;
-        for (size_t g = 0; g < groups.size() && g < lay.dup_group_cards.size(); ++g) {
-            const auto& card = lay.dup_group_cards[g];
+        for (size_t i = 0; i < lay.dup_group_cards.size(); ++i) {
+            const size_t g = lay.dup_first_group + i;
+            const auto& card = lay.dup_group_cards[i];
             if (!VisibleInContent(card, lay.content)) continue;
             draw_card(card);
             MakeBrush(dc, theme.text, brText_);
@@ -862,32 +943,28 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
                     brTextSecondary_.get(), file.detail, open_rc.left, open_rc.top + 18 * scale_,
                     open_rc.right - open_rc.left, 18 * scale_);
             }
-            if (g < lay.dup_group_ignore.size() &&
-                VisibleInContent(lay.dup_group_ignore[g], lay.content)) {
+            if (VisibleInContent(lay.dup_group_ignore[i], lay.content)) {
                 fluent::ControlState ignore{};
                 ignore.enabled = !vm.dup_scanning;
                 ignore.hovered = ignore.enabled &&
                     IsHovered(vm, HitTestResult::SettingsDupGroupIgnore, static_cast<int>(g));
-                button(lay.dup_group_ignore[g], pulse::l10n::Get(I::DupIgnoreGroup),
+                button(lay.dup_group_ignore[i], pulse::l10n::Get(I::DupIgnoreGroup),
                     fluent::ButtonKind::Standard, ignore);
             }
-            if (g < lay.dup_group_delete.size() &&
-                VisibleInContent(lay.dup_group_delete[g], lay.content)) {
+            if (VisibleInContent(lay.dup_group_delete[i], lay.content)) {
                 fluent::ControlState del{};
-                del.enabled = !vm.dup_scanning;
+                del.enabled = vm.dup_can_recycle;
                 del.hovered = del.enabled &&
                     IsHovered(vm, HitTestResult::SettingsDupGroupDelete, static_cast<int>(g));
-                button(lay.dup_group_delete[g], pulse::l10n::Get(I::DupDeleteExtras),
+                button(lay.dup_group_delete[i], RecycleDuplicateGroupLabel(),
                     fluent::ButtonKind::Danger, del);
             }
         }
         if (vm.dup_show_delete_all) {
             fluent::ControlState all{};
-            all.enabled = !vm.dup_scanning;
+            all.enabled = vm.dup_can_recycle;
             all.hovered = all.enabled && IsHovered(vm, HitTestResult::SettingsDupDeleteAll);
-            button(lay.dup_delete_all, vm.dup_delete_all.empty()
-                ? std::wstring_view(pulse::l10n::Get(I::DupDeleteAllExtras))
-                : std::wstring_view(vm.dup_delete_all), fluent::ButtonKind::Danger, all);
+            button(lay.dup_delete_all, vm.dup_delete_all, fluent::ButtonKind::Danger, all);
         }
     }
     dc->PopAxisAlignedClip();
@@ -906,7 +983,7 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
     });
     surface_animating_ |= settings_content_surface_.pending;
     if (vm.settings_focus_region != HitTestResult::None) {
-        for (const auto& target : SettingsControls(vm, rect)) {
+        for (const auto& target : SettingsControls(vm, rect, false)) {
             if (target.region != vm.settings_focus_region || target.index != vm.settings_focus_index ||
                 target.sub_index != vm.settings_focus_sub_index || target.path != vm.settings_focus_key) continue;
             const bool navigation = target.region == HitTestResult::SettingsNav;
@@ -935,6 +1012,7 @@ float MainRenderer::SettingsDestinationOffset(const WindowViewModel& vm, int set
     using I=l10n::StringId;
     D2D1_RECT_F target{};
     switch(static_cast<I>(setting_id)) {
+    case I::SettingsFileCheck: target=l.checks[0].title;break;
     case I::SettingsCreateLink: target=l.link_cards[LinkManualCard].bounds;break;
     case I::SettingsLinkMigration: target=l.link_cards[LinkMigrationCard].bounds;break;
     case I::SettingsTextRender: target=l.text_render_card;break;

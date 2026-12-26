@@ -17,12 +17,13 @@ D2D1_RECT_F MainRenderer::SettingsContentBounds(const WindowViewModel& vm, const
     return content;
 }
 
-std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel& vm, const D2D1_RECT_F& rect) const {
+std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel& vm, const D2D1_RECT_F& rect,
+                                                         bool include_offscreen) const {
     using H = HitTestResult;
     std::vector<H> controls;
     if (!vm.settings_open) return controls;
     const auto l = MakeSettingsLayout(vm, rect, scale_, title_bar_height_, status_height_, &painter_,
-        EffectiveSidebarWidth(rect.right), true);
+        EffectiveSidebarWidth(rect.right), include_offscreen);
     auto add = [&](D2D1_RECT_F bounds, H::Region region, int index = -1, int sub_index = -1,
                    bool enabled = true, const std::wstring& identity = std::wstring()) {
         if (!enabled || bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
@@ -93,6 +94,21 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
             i, -1, i == 0 || !vm.settings_storage_pending);
         for (int i = 0; i < 2 + static_cast<int>(vm.settings_transfer_pending); ++i)
             add(l.transfer_action[i], H::SettingsDiagnosticsAction, i + 3, -1, !vm.settings_transfer_busy);
+    } else if (vm.settings_page == 13) {
+        const float offset = settings_content_surface_.IncomingOffset(L"13").value_or(0.0f);
+        for (int i = 0; i < 2; ++i) {
+            const auto append = [&](int action) {
+                const auto& card = l.checks[i];
+                auto bounds = card.actions[action];
+                if (action == CheckCopy || action == CheckSave) {
+                    bounds.top = std::max({bounds.top, card.hash.bottom, card.status.bottom});
+                }
+                bounds.left += offset;
+                bounds.right += offset;
+                add(bounds, H::SettingsFileCheck, action, i, vm.settings_file_check[i].Enabled(action, i));
+            };
+            for (int action = CheckFilePath; action < CheckActionCount; ++action) append(action);
+        }
     } else if (vm.settings_page == 12) {
         const float offset = settings_content_surface_.IncomingOffset(L"12").value_or(0.0f);
         for (int card = 0; card < LinkCardCount; ++card) {
@@ -207,18 +223,15 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
             add(l.dup_keep[i], H::SettingsDupKeep, group, file, !vm.dup_scanning, path);
             add(l.dup_open[i], H::SettingsDupOpen, group, file, true, path);
         }
-        std::wstring all_groups;
-        for (size_t i = 0; i < groups.size(); ++i) {
-            std::wstring identity;
-            for (const auto& file : groups[i].files) identity += file.path + L'\n';
-            all_groups += identity;
-            add(l.dup_group_ignore[i], H::SettingsDupGroupIgnore, static_cast<int>(i), -1,
-                !vm.dup_scanning, identity);
-            add(l.dup_group_delete[i], H::SettingsDupGroupDelete, static_cast<int>(i), -1,
-                !vm.dup_scanning, identity);
+        // A changed keeper also invalidates a pending group or bulk press.
+        const auto identity = std::to_wstring(vm.dup_result_epoch);
+        for (size_t i = 0; i < l.dup_group_cards.size(); ++i) {
+            const int group = static_cast<int>(l.dup_first_group + i);
+            add(l.dup_group_ignore[i], H::SettingsDupGroupIgnore, group, -1, !vm.dup_scanning, identity);
+            add(l.dup_group_delete[i], H::SettingsDupGroupDelete, group, -1, vm.dup_can_recycle, identity);
         }
         add(l.dup_delete_all, H::SettingsDupDeleteAll, -1, -1,
-            vm.dup_show_delete_all && !vm.dup_scanning, all_groups);
+            vm.dup_show_delete_all && vm.dup_can_recycle, identity);
     } else if (vm.settings_page == 5) {
         const auto& o = l.sysctx;
         const auto* v = vm.settings_sysctx.get();

@@ -14,4 +14,6 @@ void RequestApplicationExit(AppState& state, const std::function<bool()>& before
 void RequestAppWindowClose(AppState& state);
 void RequestWindowClose(AppState& state);
 bool CompleteApplicationExit(AppState& state);
+bool ShowAppPrefsSaveFailure(AppState& state);
+void SaveAppPrefsBeforeExit(AppState& state);
 }

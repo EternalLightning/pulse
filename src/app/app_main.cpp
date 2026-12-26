@@ -16,6 +16,7 @@
 #include "file_dialog_bridge_host.h"
 #include "file_picker_tabs.h"
 #include "link_creation_tool.h"
+#include "file_check_tool.h"
 #include "../common/file_dialog_registration.h"
 #include "../ops/operation_journal_paths.h"
 #include "drive_label_rename.h"
@@ -242,6 +243,8 @@ bool Render(AppState& s, bool schedule_frame) {
     const bool address_animating = TickAddressSearchAnimation(s, animation_now);
     if (s.showFps) UpdateProcessMetrics(s);
     PrepareViewState(s);
+    const bool check_animating = TickFileCheck(s, animation_now, s.renderer.MotionEnabled() && !hc &&
+        IsSettingsTab(ActiveTab(s)) && s.settings.page() == 13);
     ui::WindowViewModel vm = BuildVm(s);
     s.renderer.TickDetailsSections(vm, animation_now, static_cast<float>(s.compositor.Width()),
         s.renderer.MotionEnabled() && !hc);
@@ -254,7 +257,7 @@ bool Render(AppState& s, bool schedule_frame) {
     RefreshStationaryHover(s, vm);
 
     D2D1_RECT_F rect = D2D1::RectF(0, 0, (float)s.compositor.Width(), (float)s.compositor.Height());
-    if (vm.settings_open && vm.settings_page == 12 && vm.settings_scroll > 0.0f) {
+    if (vm.settings_open && (vm.settings_page == 4 || vm.settings_page == 12 || vm.settings_page == 13) && vm.settings_scroll > 0.0f) {
         s.settings.SetScroll(vm.settings_scroll, s.renderer.SettingsMaxScroll(vm, rect.right, rect.bottom));
         vm.settings_scroll = s.settings.scroll();
     }
@@ -298,6 +301,7 @@ bool Render(AppState& s, bool schedule_frame) {
     if (s.addressEditing) LayoutAddressEditor(s);
     if (s.filterEditing) LayoutFilterEditor(s);
     LayoutLinkCreationEditor(s);
+    LayoutFileCheckEditor(s);
     CompleteFilterFocus(s);
 
     if (s.shot.active && !s.timing.first_frame_recorded) {
@@ -331,7 +335,7 @@ bool Render(AppState& s, bool schedule_frame) {
     s.ui_schedule.animation_active = tray_animating || pane_animating || visual_animating || terminal_animating ||
         s.sidebarProjectAnimation.Pending() || s.sidebarStarredAnimation.Pending() ||
         s.stagingTrayAnimation.Pending() ||
-        address_animating || s.scrollAnimating || surface_scroll_animating || column_scroll_animating ||
+        check_animating || address_animating || s.scrollAnimating || surface_scroll_animating || column_scroll_animating ||
         s.renderer.SurfaceScrollAnimating() || s.renderer.TabIndicatorAnimating() || s.renderer.TabCloseAnimating() ||
         s.renderer.DetailsPreviewAnimating() || s.renderer.SettingsSwitchAnimating() ||
         s.renderer.SurfaceAnimating() || s.notification_toast.Animating();
@@ -377,13 +381,15 @@ static app::WindowSessionSnapshot CaptureWindowPreferences(AppState& s, HWND hwn
     return snap;
 }
 
-static void SaveApplicationPreferences(AppState& s, HWND hwnd, bool save_window) {
+static void SaveApplicationPreferences(AppState& s, HWND hwnd, bool save_window, bool session_end = false) {
     if (s.shot.active || s.menushot || s.isolatedTest) return;
     if (save_window && s.core.session_preferences_saves_enabled)
         app::SaveSessionPreferences(CaptureWindowPreferences(s, hwnd));
     s.places.Save();
     s.ctxMenuPrefs.Save();
-    s.appPrefs.Save();
+    // Normal exit flushes shared app.json before destroying the last window.
+    // System shutdown and direct destruction still need their final snapshot.
+    if (session_end || (save_window && !s.exit_requested)) s.appPrefs.Save();
 }
 
 static void CloseWindowMailboxes(AppState& s) {
@@ -393,6 +399,7 @@ static void CloseWindowMailboxes(AppState& s) {
     if (s.clipboard_paste_mailbox) s.clipboard_paste_mailbox->Close();
     if (s.details_attribute_mailbox) s.details_attribute_mailbox->Close();
     CloseLinkCreation(s);
+    CloseFileCheck(s);
     if (s.shortcut_drop_mailbox) s.shortcut_drop_mailbox->Close();
     if (s.external_open_mailbox) s.external_open_mailbox->Close();
     if (s.dup_volumes_mailbox) s.dup_volumes_mailbox->Close();
@@ -589,6 +596,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         s->renderer.SetRowHeightDip(static_cast<float>(s->appPrefs.row_height));
         s->renderer.SetListStyle(s->appPrefs.list_smart_date, s->appPrefs.list_zebra_rows,
                                  s->appPrefs.list_size_bar);
+        s->renderer.SetVerticalTabsWidthDip(static_cast<float>(s->appPrefs.vertical_tabs_width));
         s->renderer.SetSidebarWidthDip(static_cast<float>(s->appPrefs.sidebar_width));
         ApplyAccentFromPrefs(*s);
         ApplyAppWindowChrome(*s);
@@ -1009,7 +1017,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (s && (msg == WM_QUERYENDSESSION || wParam) && s->core.global_ui_owner == hwnd) {
             AppState* recent = s->core.windows.MostRecent();
             AppState& source = recent ? *recent : *s;
-            SaveApplicationPreferences(source, source.hwnd, true);
+            SaveApplicationPreferences(source, source.hwnd, true, true);
         }
         return msg == WM_QUERYENDSESSION ? TRUE : 0;
 
@@ -1147,6 +1155,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (s->hwndTagRenameEdit) SendMessageW(s->hwndTagRenameEdit, WM_SETFONT, (WPARAM)s->editFont, TRUE);
         if (s->hwndFilterEdit) SendMessageW(s->hwndFilterEdit, WM_SETFONT, (WPARAM)s->editFont, TRUE);
         UpdateLinkCreationEditorFont(*s);
+        UpdateFileCheckEditorFont(*s);
         if (s->addressEditing) LayoutAddressEditor(*s);
         if (!s->tagRenameId.empty()) LayoutTagRenameOverlay(*s);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1414,6 +1423,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             const ULONGLONG now = GetTickCount64();
             PollUnwatchedDirectories(*s, now);
             if (RunUiDeadlines(*s, now)) dirty = true;
+            if (ShowAppPrefsSaveFailure(*s)) dirty = true;
             // Probe stalled animation presentation at maintenance rate, never
             // spin WM_PAINT when the swap chain is occluded or unavailable.
             if (IsWindowVisible(hwnd) && !IsIconic(hwnd) &&
@@ -1460,7 +1470,8 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         POINT pt{};
         GetCursorPos(&pt);
         ScreenToClient(hwnd, &pt);
-        if (s->sidebarResizing || s->columnResize.drag.Active() || SidebarResizeHit(*s, pt.x, pt.y)) {
+        if (s->sidebarSplitter != AppState::SidebarSplitter::None || s->columnResize.drag.Active() ||
+            SidebarResizeHit(*s, pt.x, pt.y) != AppState::SidebarSplitter::None) {
             SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
             return TRUE;
         }
@@ -1635,7 +1646,8 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return HandleKeyDown(s, hwnd, msg, wParam, lParam);
 
     case WM_COMMAND: {
-        if (s && lParam && HIWORD(wParam) == EN_CHANGE && SyncLinkCreationEdit(*s, reinterpret_cast<HWND>(lParam)))
+        if (s && lParam && HIWORD(wParam) == EN_CHANGE &&
+            (SyncLinkCreationEdit(*s, reinterpret_cast<HWND>(lParam)) || SyncFileCheckEdit(*s, reinterpret_cast<HWND>(lParam))))
             return 0;
         if (s && reinterpret_cast<HWND>(lParam) == s->hwndFilterEdit &&
             HIWORD(wParam) == EN_CHANGE) {
@@ -1724,6 +1736,10 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_PANE_TOOLS_RESULT:
         if (s) ApplyPaneToolsResults(*s, wParam);
+        return 0;
+
+    case WM_FILE_CHECK_RESULT:
+        if (s) ApplyFileCheck(*s, wParam);
         return 0;
 
     case WM_LINK_CREATION_RESULT:

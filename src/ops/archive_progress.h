@@ -24,12 +24,13 @@ struct ArchiveProgress {
     uint64_t total_items = 0;
     uint64_t completed_items = 0;
     double bytes_per_second = 0;
+    double peak_bytes_per_second = 0;
     uint64_t eta_seconds = 0;
     std::wstring current_item;
 };
 using ArchiveProgressCallback = std::function<void(const ArchiveProgress&)>;
 
-// Worker-owned. 7-Zip emits integer percentages, so extraction byte rates are estimates.
+// Worker-owned. 7-Zip emits integer percentages, so byte rates are estimates.
 class ArchiveProgressTracker {
 public:
     void Begin(ArchivePhase phase, uint64_t bytes, uint64_t items, ULONGLONG tick) {
@@ -106,6 +107,7 @@ private:
     void Observe(ULONGLONG tick) {
         rate_.Observe(tick, status_.processed_bytes, status_.total_bytes);
         status_.bytes_per_second = rate_.speed();
+        status_.peak_bytes_per_second = (std::max)(status_.peak_bytes_per_second, status_.bytes_per_second);
         status_.eta_seconds = rate_.eta_seconds();
     }
     ArchiveProgress status_;

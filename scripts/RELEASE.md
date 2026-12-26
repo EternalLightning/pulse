@@ -19,6 +19,10 @@ pwsh -NoProfile -File .\scripts\package_portable.ps1 -BuildDir build-release
 
 `scripts/build_release_ci.ps1` 使用 PowerShell 7.2+、Visual Studio 2022 v143、Ninja 和 Inno Setup 6，默认构建目录为 `build-ci`，且要求位于仓库内。它先校验固定的 LumaText SDK，再启用内嵌自测构建并运行脚本列出的回归用例，最后关闭内嵌自测、重建主程序并编译安装包。`pulse` 的依赖会带上五个辅助程序，文档提取依赖通过 CMake 的 `foreach(document_target ...)` 声明。测试清单以脚本为准，不在此文档复制。
 
+测试配置同时开启架构夹具，运行 [核心用例](../docs/build-and-package.md#核心用例) 后继续原有回归。构建失败、测试退出码异常、没有通过记录或关键检查报告失败、跳过、阻塞时，脚本中止。生产配置关闭内嵌自测和架构夹具。
+
+Actions 始终尝试归档 `build-ci/core-checks/results.json` 和测试日志。`build-ci/delivery.log` 分别记录生产构建与载荷检查、安装包编译结果，并注明实际安装需另备隔离环境。便携包生成和交付物校验各有独立步骤。任一步骤失败，依赖构建任务的发布任务都不会执行。
+
 需要运行这一回归流程时，在仓库根目录执行：
 
 ```powershell

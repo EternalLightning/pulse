@@ -5,6 +5,7 @@
 
 #include "app_internal.h"
 #include "link_creation_tool.h"
+#include "file_check_tool.h"
 #include "app_file_picker.h"
 #include "app_terminal.h"
 #include "../ui/typography.h"
@@ -77,7 +78,7 @@ constexpr SettingDestination destinations[]={
     {I::GlobalSearch,1,0},{I::GlobalSearchHotkey,10,0},{I::SearchPinyin,1,0},
     {I::ContentIndexManage,1,0},{I::IndexLocation,1,2},{I::LocalDrives,1,2},
     {I::Exclusions,1,2},{I::ServerFolders,1,2},{I::SettingsContextMenu,2,0},
-    {I::SettingsDuplicates,4,0},{I::SettingsCreateLink,12,0},{I::SettingsLinkMigration,12,0},
+    {I::SettingsDuplicates,4,0},{I::SettingsCreateLink,12,0},{I::SettingsLinkMigration,12,0},{I::SettingsFileCheck,13,0},
     {I::SettingsAboutDiagnostics,3,0},{I::SettingsSystemContextMenu,5,0},
 };
 std::vector<ui::FluentMenuItem> FilterSettings(const std::wstring& query) {
@@ -86,7 +87,7 @@ std::vector<ui::FluentMenuItem> FilterSettings(const std::wstring& query) {
     const I pages[]={I::SettingsAppearance,I::SettingsSearchIndex,I::SettingsContextMenu,
         I::SettingsAboutDiagnostics,I::SettingsDuplicates,I::SettingsContextMenu,
         I::SettingsFileList,I::SettingsPageTabs,I::SettingsPageSystem,I::SettingsPageFileOps,
-        I::Settings,I::Settings,I::SettingsNavTools};
+        I::Settings,I::Settings,I::SettingsNavTools,I::SettingsNavTools};
     for(size_t i=0;i<std::size(destinations);++i) {
         auto item=Item(static_cast<int>(i)+1,destinations[i].title);
         item.shortcut=destinations[i].page == 10 ? l10n::Pick(L"快捷键", L"Shortcuts") : l10n::Get(pages[destinations[i].page]);
@@ -185,6 +186,7 @@ bool HandleSettingsControl(AppState& s,const H& hit) {
     switch(hit.region) {
     case H::SettingsHomeQuickAccess: HandleHomeQuickAccessSettingsAction(s, hit.index, hit.sub_index, hit.path); break;
     case H::SettingsShortcut: HandleShortcutSettingsAction(s, hit.index, hit.sub_index); break;
+    case H::SettingsFileCheck: ActivateFileCheck(s, hit); break;
     case H::SettingsCreateLink: ActivateLinkCreationControl(s, hit); break;
     case H::SettingsDiagnosticsAction:
         if (hit.index < 3 || hit.index > 5) return false;
@@ -303,7 +305,7 @@ bool HandleSettingsControl(AppState& s,const H& hit) {
                     window.appPrefs.external_open_mode=mode;
                     InvalidateRect(window.hwnd,nullptr,FALSE);
                 });
-                s.appPrefs.Save();
+                s.appPrefs.ScheduleSave(GetTickCount64());
             }
         } else if(hit.index==0) {
             const I labels[]={I::EffectNone,I::EffectAcrylic,I::EffectMica,I::EffectMicaAlt};

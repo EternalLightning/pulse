@@ -222,6 +222,7 @@ struct CommandSearchBoxSpec {
 };
 
 struct SplitButtonSpec {
+    static constexpr float MenuWidthDip = 34.0f;
     D2D1_RECT_F bounds{};
     std::wstring_view text;
     std::wstring_view glyph;
@@ -467,6 +468,8 @@ public:
                              bool drop_down = false) const;
     float MeasureButtonHeight() const;
     float MeasureWrappedButtonHeight(std::wstring_view text, float width) const;
+    float MeasureWrappedCodeHeight(std::wstring_view text, float width) const;
+    void DrawWrappedCode(std::wstring_view text, D2D1_POINT_2F origin, float width, const D2D1_COLOR_F& color);
     // Word-wrapped caption text (release notes): height for a width, and drawing.
     float MeasureWrappedCaptionHeight(std::wstring_view text, float width) const;
     void DrawWrappedCaption(std::wstring_view text, D2D1_POINT_2F origin, float width,
@@ -571,6 +574,8 @@ private:
     ComPtr<IDWriteTextFormat> body_format_;
     ComPtr<IDWriteTextFormat> nav_format_;
     ComPtr<IDWriteTextFormat> caption_format_;
+    mutable ComPtr<IDWriteTextFormat> code_format_;
+    IDWriteTextFormat* CodeFormat() const;
     ComPtr<IDWriteTextFormat> small_icon_format_;
     ComPtr<IDWriteTextFormat> micro_icon_format_;
     ComPtr<IDWriteInlineObject> ellipsis_sign_;

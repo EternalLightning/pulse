@@ -55,6 +55,7 @@ public:
         // RSP_CTX_ITEMS for a REQ_CTX_QUERY; id is the query id (== session id).
         std::function<void(uint32_t id, std::vector<CtxMenuItem> items, bool partial,
                            std::vector<std::wstring> slow_clsids)> ctx_items;
+        std::function<void(uint32_t id, std::wstring path)> ctx_created;
     };
 
     static ShellClient& Instance();

@@ -9,6 +9,7 @@
 #include "home_quick_access_ui.h"
 #include "index_volume_badge.h"
 #include "link_creation_tool.h"
+#include "file_check_tool.h"
 #include "pulse_version.h"
 #include "settings_transfer_ui.h"
 #include "shortcut_settings_ui.h"
@@ -243,6 +244,7 @@ void FillSettingsView(AppState& s, const app::Tab& tab, ui::WindowViewModel& vm)
     case 8: FillStartupSettings(s, vm); break;
     case 10: app::PopulateShortcutSettings(vm, prefs, s.settings.shortcut_filter()); break;
     case 11: app::PopulateHomeQuickAccessSettings(vm, prefs); break;
+    case 13: PopulateFileCheck(s, vm); break;
     case 12: PopulateLinkCreationView(s, vm); break;
     }
 

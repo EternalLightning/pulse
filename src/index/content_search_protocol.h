@@ -6,9 +6,13 @@
 #pragma once
 #include "../ipc/protocol.h"
 #include "content_index.h"
+#include <bit>
 namespace pulse::index::content {
 inline constexpr uint32_t kMagic = 0x43535051;
 inline constexpr size_t kMaximumPayload = 8 * 1024 * 1024;
+inline constexpr uint32_t kDuplicateProofFlag = 16u;
+inline constexpr uint32_t kSkippedCloudFlag = 32u;
+inline constexpr uint32_t kMaximumDuplicateHits = 10000;
 enum Message : uint32_t {
     REQ_SEARCH = 1, REQ_CONFIG = 2, REQ_CANCEL = 3, REQ_STATUS = 4,
     REQ_PAUSE = 5, REQ_RESUME = 6, REQ_REBUILD = 7, REQ_SHUTDOWN = 8,
@@ -67,7 +71,7 @@ inline bool ParseSearchRequest(const std::vector<uint8_t>& payload, ContentSearc
     if (mode > static_cast<uint32_t>(ContentSearchMode::Duplicates) ||
         request.root.size() > 32768 || request.needle.size() > 4096 ||
         request.maximum_file_bytes > 64ull * 1024ull * 1024ull ||
-        (mode == static_cast<uint32_t>(ContentSearchMode::Duplicates) && maximum_hits > 10000)) return false;
+        (mode == static_cast<uint32_t>(ContentSearchMode::Duplicates) && maximum_hits > kMaximumDuplicateHits)) return false;
     request.mode = static_cast<ContentSearchMode>(mode);
     request.recursive = (flags & 1) != 0;
     request.case_sensitive = (flags & 2) != 0;
@@ -139,6 +143,23 @@ inline bool ParseSearchRequest(const std::vector<uint8_t>& payload, ContentSearc
         request.task_scan = task_scan != 0;
     }
     return reader.remaining() == 0;
+}
+
+inline void PutDuplicateProof(ipc::PayloadWriter& writer, const DuplicateProof& proof) {
+    writer.PutU64(proof.volume);
+    for (auto word : std::bit_cast<std::array<uint64_t, 2>>(proof.file_id)) writer.PutU64(word);
+    for (auto word : std::bit_cast<std::array<uint64_t, 4>>(proof.sha256)) writer.PutU64(word);
+}
+inline bool GetDuplicateProof(ipc::PayloadReader& reader, DuplicateProof& proof) {
+    std::array<uint64_t, 2> id{};
+    std::array<uint64_t, 4> digest{};
+    if (!reader.GetU64(proof.volume) || !proof.volume) return false;
+    for (auto& word : id) if (!reader.GetU64(word)) return false;
+    for (auto& word : digest) if (!reader.GetU64(word)) return false;
+    if (id == decltype(id){} || digest == decltype(digest){}) return false;
+    proof.file_id = std::bit_cast<decltype(proof.file_id)>(id);
+    proof.sha256 = std::bit_cast<decltype(proof.sha256)>(digest);
+    return true;
 }
 
 inline void PutSubscriptionStatus(ipc::PayloadWriter& writer, const ContentSearchProgress& progress) {

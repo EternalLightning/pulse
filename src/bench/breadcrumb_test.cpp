@@ -20,7 +20,8 @@ int wmain() {
         std::printf("[%s] %s\n", passed ? "PASS" : "FAIL", label);
         if (!passed) ++failures;
     };
-    const auto archive_case = [&](const std::wstring& address, const std::wstring& title) {
+    const auto archive_case = [&](const std::wstring& address, const std::wstring& title,
+                                  std::initializer_list<std::wstring> folders = {}) {
         app::Pane pane;
         pane.NewTab(address);
         auto* tab = pane.ActiveTab();
@@ -28,18 +29,29 @@ int wmain() {
         ui::PaneViewModel vm;
         app::FillPaneViewModel(vm, pane, nullptr);
         check(vm.path == address, "archive pane preserves the full virtual address");
-        const auto crumbs = ui::SplitBreadcrumb(vm.path);
-        check(crumbs.size() == 1 && crumbs[0].text == title,
-              "archive breadcrumb keeps the filename and member prefix as its label");
-        check(crumbs.size() == 1 && crumbs[0].path == address &&
-              fs::NormalizePath(crumbs[0].path) == address,
+        const auto crumbs = ui::SplitBreadcrumb(vm.path, vm.header_text);
+        const auto separator = address.find(L'|');
+        auto target = separator == std::wstring::npos ? address : address.substr(0, separator + 1);
+        check(crumbs.size() == folders.size() + 1 && crumbs.front().text == title.substr(0, title.find(L" / ")) &&
+              crumbs.front().path == target, "archive filename navigates to the archive root");
+        size_t index = 1;
+        for (const auto& folder : folders) {
+            target += folder + L"/";
+            check(index < crumbs.size() && crumbs[index].text == folder &&
+                  fs::NormalizePath(crumbs[index].path) == target,
+                  "each member navigates to its exact case-sensitive archive prefix");
+            ++index;
+        }
+        check(!crumbs.empty() && crumbs.back().path == address && fs::NormalizePath(crumbs.back().path) == address,
               "archive click preserves the virtual address without CWD resolution");
         check(vm.header_text == title, "archive pane header retains its title");
     };
     archive_case(L"pulse:archive:\\\\?\\E:\\Downloads\\ATRI.zip|", L"ATRI.zip");
     archive_case(L"pulse:archive:\\\\?\\E:\\Downloads\\ATRI.zip|assets/images/",
-                 L"ATRI.zip / assets/images/");
-    archive_case(L"pulse:archive:\\\\?\\UNC\\server\\share\\ATRI.zip|folder/", L"ATRI.zip / folder/");
+                 L"ATRI.zip / assets/images/", {L"assets", L"images"});
+    archive_case(L"pulse:archive:\\\\?\\UNC\\server\\share\\ATRI.zip|folder/", L"ATRI.zip / folder/", {L"folder"});
+    archive_case(L"pulse:archive:E:\\下载\\课题3.zip|示波器数据/Settings/",
+                 L"课题3.zip / 示波器数据/Settings/", {L"示波器数据", L"Settings"});
     archive_case(L"pulse:archive:E:\\Downloads\\ATRI.zip", L"ATRI.zip");
     archive_case(L"pulse:archive:\\\\?\\E:\\Downloads\\" + std::wstring(280, L'x') + L"\\资料.zip|",
                  L"资料.zip");

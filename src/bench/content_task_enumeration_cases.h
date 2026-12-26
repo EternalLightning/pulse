@@ -7,6 +7,7 @@
 
 #include "../index/content_task_search.h"
 #include "../index/content_scope.h"
+#include "../fs/cloud_state.h"
 #include <set>
 
 int RunTaskEnumerationCases() {
@@ -68,6 +69,28 @@ int RunTaskEnumerationCases() {
     const bool narrow = run();
     Check(narrow && final.done && !final.error && hits.size() == 2 && !opened.contains(key(missing)) &&
         !opened.contains(key(other)), L"narrow task skips unrelated missing roots and sibling directories");
+    // Only the directory listing reports recall. A fresh metadata probe on
+    // these local fixtures would incorrectly admit both items.
+    auto mark_online = [](WIN32_FIND_DATAW& data) {
+        if (!wcscmp(data.cFileName, L"nested"))
+            data.dwFileAttributes |= pulse::fs::kAttrRecallOnOpen;
+        if (!wcscmp(data.cFileName, L"wanted.txt"))
+            data.dwFileAttributes |= pulse::fs::kAttrPinned | pulse::fs::kAttrRecallOnDataAccess;
+    };
+    hooks.first = [&](const auto& path, auto& data) {
+        HANDLE handle = normal_first(path, data);
+        if (handle != INVALID_HANDLE_VALUE) mark_online(data);
+        return handle;
+    };
+    hooks.next = [&](HANDLE find, auto& data) {
+        if (!FindNextFileW(find, &data)) return false;
+        mark_online(data);
+        return true;
+    };
+    Check(run() && !final.error && opened.contains(key(wanted)) && !opened.contains(key(nested)) &&
+        !final.total_files && hits.empty(), L"recall directories and pending pins do not enter the task reader queue");
+    hooks.first = normal_first;
+    hooks.next = {};
     request.recursive = false;
     const bool flat = run();
     Check(flat && !final.error && hits == std::set<std::wstring>{key(wanted / L"wanted.txt")} &&

@@ -2626,17 +2626,17 @@ void TestDragDropPure() {
     Check(ui::VolumeRoot(L"C:\\A\\B") == L"C:\\", L"dnd: volume root drive");
     Check(ui::VolumeRoot(L"\\\\srv\\share\\x") == L"\\\\srv\\share", L"dnd: volume root UNC");
     const DWORD both = DROPEFFECT_COPY | DROPEFFECT_MOVE;
-    Check(ui::ComputeDropEffect(0, L"C:\\a.txt", L"C:\\dst", both) == DROPEFFECT_MOVE,
+    Check(ui::ComputeDropEffect(0, true, both) == DROPEFFECT_MOVE,
           L"dnd: same volume defaults to move");
-    Check(ui::ComputeDropEffect(0, L"C:\\a.txt", L"D:\\dst", both) == DROPEFFECT_COPY,
+    Check(ui::ComputeDropEffect(0, false, both) == DROPEFFECT_COPY,
           L"dnd: cross volume defaults to copy");
-    Check(ui::ComputeDropEffect(MK_CONTROL, L"C:\\a.txt", L"C:\\dst", both) == DROPEFFECT_COPY,
+    Check(ui::ComputeDropEffect(MK_CONTROL, true, both) == DROPEFFECT_COPY,
           L"dnd: Ctrl forces copy");
-    Check(ui::ComputeDropEffect(MK_SHIFT, L"D:\\a.txt", L"C:\\dst", both) == DROPEFFECT_MOVE,
+    Check(ui::ComputeDropEffect(MK_SHIFT, false, both) == DROPEFFECT_MOVE,
           L"dnd: Shift forces move");
-    Check(ui::ComputeDropEffect(0, L"C:\\a.txt", L"C:\\dst", DROPEFFECT_COPY) == DROPEFFECT_COPY,
+    Check(ui::ComputeDropEffect(0, true, DROPEFFECT_COPY) == DROPEFFECT_COPY,
           L"dnd: falls back to allowed effect");
-    Check(ui::ComputeDropEffect(0, L"C:\\a.txt", L"C:\\dst", DROPEFFECT_LINK) == DROPEFFECT_LINK,
+    Check(ui::ComputeDropEffect(0, true, DROPEFFECT_LINK) == DROPEFFECT_LINK,
           L"dnd: no copy/move allowed -> link");
 
     Check(ui::FirstDroppableFolder({}).empty(), L"dnd: no sources -> no header folder");
@@ -4677,8 +4677,8 @@ void TestOpsThroughShell() {
     // effect computation the drop handler runs.
     {
         CreateDirectoryW((dir + L"\\dst").c_str(), nullptr);
-        DWORD effect = ui::ComputeDropEffect(0, dir + L"\\新建文本文档.txt", dir + L"\\dst",
-                                             DROPEFFECT_COPY | DROPEFFECT_MOVE);
+        const auto volume = ui::LocalDropVolume({dir + L"\\新建文本文档.txt", dir + L"\\dst"});
+        DWORD effect = ui::ComputeDropEffect(0, !volume.empty(), DROPEFFECT_COPY | DROPEFFECT_MOVE);
         ops::OpRequest r;
         r.type = effect == DROPEFFECT_MOVE ? ops::OpType::Move : ops::OpType::Copy;
         r.sources.push_back(dir + L"\\新建文本文档.txt");
@@ -4693,8 +4693,8 @@ void TestOpsThroughShell() {
         const std::wstring folder = dir + L"\\dst";
         const std::wstring file = folder + L"\\新建文本文档.txt";
         CreateDirectoryW(target.c_str(), nullptr);
-        const DWORD effect = ui::ComputeDropEffect(MK_CONTROL, file, target,
-                                                   DROPEFFECT_COPY | DROPEFFECT_MOVE);
+        const auto volume = ui::LocalDropVolume({file, folder, target});
+        const DWORD effect = ui::ComputeDropEffect(MK_CONTROL, !volume.empty(), DROPEFFECT_COPY | DROPEFFECT_MOVE);
         ops::OpRequest request;
         request.type = effect == DROPEFFECT_COPY ? ops::OpType::Copy : ops::OpType::Move;
         request.sources = {file, folder};
@@ -4704,7 +4704,7 @@ void TestOpsThroughShell() {
               Exists(target + L"\\新建文本文档.txt") &&
               Exists(target + L"\\dst\\新建文本文档.txt"),
               L"Ctrl-drop: copies files and folders while preserving sources");
-        Check(ui::ComputeDropEffect(0, file, target, DROPEFFECT_COPY | DROPEFFECT_MOVE)
+        Check(ui::ComputeDropEffect(0, !volume.empty(), DROPEFFECT_COPY | DROPEFFECT_MOVE)
               == DROPEFFECT_MOVE, L"Ctrl-drop: releasing Ctrl restores same-volume move");
     }
 

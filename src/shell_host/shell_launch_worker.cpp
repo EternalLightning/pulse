@@ -6,7 +6,6 @@
 #include "../common/localization.h"
 #include "shell_launch_process.h"
 #include "shell_interaction_worker.h"
-#include "open_with_dialog.h"
 #include "ctx_session_process.h"
 #include "../common/current_user_security.h"
 #include "../common/path_utils.h"
@@ -90,6 +89,18 @@ HWND ValidateOwner(const ipc::ShellLaunchRequest& request, DWORD ui_pid, uint64_
 HRESULT ShellError() {
     const DWORD error = GetLastError();
     return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
+}
+
+HRESULT OpenWithChooser(HWND owner, const std::wstring& path) {
+    SHELLEXECUTEINFOW chooser{sizeof(chooser)};
+    chooser.hwnd = owner;
+    chooser.lpVerb = L"openas";
+    chooser.lpFile = path.c_str();
+    chooser.nShow = SW_SHOWNORMAL;
+    // Resolve the system chooser independently of the file's current association.
+    chooser.fMask = SEE_MASK_CLASSNAME | SEE_MASK_NOASYNC;
+    chooser.lpClass = L"Unknown";
+    return ShellExecuteExW(&chooser) ? S_OK : ShellError();
 }
 
 std::wstring ErrorDetail(HRESULT error, const ipc::ShellLaunchRequest& request) {
@@ -284,15 +295,8 @@ HRESULT Execute(const ipc::ShellLaunchRequest& request, HWND owner, ComPtr<IData
         auto directory = !eject && request.directory.empty() && request.executable.empty()
             ? OpenWorkingDirectory(path) : request.directory;
         if (_wcsicmp(request.verb.c_str(), L"openas") == 0 || _wcsicmp(request.verb.c_str(), L"openwith") == 0) {
-            SHELLEXECUTEINFOW chooser{sizeof(chooser)};
-            chooser.hwnd = owner;
-            chooser.lpVerb = L"openas";
-            chooser.lpFile = path.c_str();
-            chooser.nShow = SW_SHOWNORMAL;
-            // Resolve the system chooser independently of the file's current association.
-            chooser.fMask = SEE_MASK_CLASSNAME | SEE_MASK_NOASYNC;
-            chooser.lpClass = L"Unknown";
-            if (!ShellExecuteExW(&chooser)) return ShellError();
+            const HRESULT result = OpenWithChooser(owner, path);
+            if (FAILED(result)) return result;
             continue;
         }
         if (properties && SHObjectProperties(owner, SHOP_FILEPATH, path.c_str(), nullptr)) continue;
@@ -326,7 +330,7 @@ HRESULT Execute(const ipc::ShellLaunchRequest& request, HWND owner, ComPtr<IData
             if (!ordinary_open || error != HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION)) return error;
         }
         if (!chooser_pending(true)) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-        const HRESULT result = ShowOpenWithDialog(path);
+        const HRESULT result = OpenWithChooser(nullptr, path);
         if (!chooser_pending(false)) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
         if (FAILED(result)) return result;
     }

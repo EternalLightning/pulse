@@ -15,6 +15,9 @@ struct NavigationMotionUiTest {
     static bool OutgoingReleased(const SurfaceTransition& surface) {
         return surface.pending && !surface.previous_.get();
     }
+    static bool ReusesOutgoing(const SurfaceTransition& surface) {
+        return surface.pending && surface.previous_.get() && surface.current_.get() == surface.previous_.get();
+    }
 };
 }
 
@@ -105,6 +108,12 @@ int main() {
         Check(draws == before + 1 && updated == direct() && updated != initial,
             "settled content updates remain live without replaying stale pixels");
         brush->SetColor(D2D1::ColorF(0, 0, 1));
+        bool reused = true;
+        for (int i = 0; i < 100; ++i) {
+            const auto pixels = frame(i % 2 ? L"A" : L"rapid", 1011 + i / 2);
+            reused &= NavigationMotionUiTest::ReusesOutgoing(surface) && pixels == updated;
+        }
+        Check(reused, "100 immediate switches retain one outgoing command list and its pixels");
         Check(frame(L"B", 1100) == updated && surface.pending, "navigation starts from the displayed outgoing content");
         Check(!surface.IncomingOffset(L"B") && !surface.IncomingOffset(L"another"),
             "the outgoing layer cannot be hit as an incoming file");

@@ -62,7 +62,6 @@ std::vector<std::wstring> PickArchiveInputs(AppState& state, HWND owner, const s
 
 bool PickPulsePath(AppState& state, HWND owner, ui::FilePickerSpec spec, std::wstring& path,
                    const std::function<bool(const std::wstring&)>& validate, bool resolve_shortcut) {
-    if (spec.mode == ui::PickerMode::Save) return false;
     ConfigureAppPicker(state, owner, spec);
 
     // Typed paths can reference another drive or network location.
@@ -76,6 +75,14 @@ bool PickPulsePath(AppState& state, HWND owner, ui::FilePickerSpec spec, std::ws
                 fs::DirEntry shortcut;
                 if (!app::ResolveLink(fs::NormalizePath(chosen), shortcut)) return std::wstring{};
                 chosen = path::FriendlyPathText(shortcut.link_target.Get());
+            }
+            if (mode == ui::PickerMode::Save) {
+                // The writer creates the new file exclusively after the dialog closes.
+                const auto parent = std::filesystem::path(chosen).parent_path();
+                const DWORD directory = GetFileAttributesW(fs::NormalizePath(parent.native()).c_str());
+                if (directory == INVALID_FILE_ATTRIBUTES || !(directory & FILE_ATTRIBUTE_DIRECTORY) ||
+                    (validate && !validate(chosen))) return std::wstring{};
+                return chosen;
             }
             const DWORD attrs = GetFileAttributesW(fs::NormalizePath(chosen).c_str());
             if (attrs == INVALID_FILE_ATTRIBUTES ||

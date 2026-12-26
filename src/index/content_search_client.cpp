@@ -52,7 +52,8 @@ HANDLE Connect(const std::wstring& token, HANDLE process, HANDLE cancel) {
     }
     return INVALID_HANDLE_VALUE;
 }
-bool ParseUpdate(const std::vector<uint8_t>& payload, ContentSearchUpdate& update) {
+bool ParseUpdate(const std::vector<uint8_t>& payload, ContentSearchUpdate& update,
+                 bool duplicates, uint32_t& duplicate_batch_size) {
     ipc::PayloadReader reader(payload.data(), payload.size());
     uint32_t flags = 0;
     uint32_t error = 0;
@@ -65,6 +66,7 @@ bool ParseUpdate(const std::vector<uint8_t>& payload, ContentSearchUpdate& updat
         !reader.GetU32(phase) || !reader.GetU64(update.progress.total_files) ||
         !reader.GetString(update.progress.current_root) || !reader.GetU32(count) ||
         count > 10000) return false;
+    if (((flags & content::kDuplicateProofFlag) != 0) != (duplicates && count != 0)) return false;
     update.progress.done = (flags & 1u) != 0;
     update.progress.truncated = (flags & 2u) != 0;
     update.progress.live = (flags & 4u) != 0;
@@ -87,6 +89,16 @@ bool ParseUpdate(const std::vector<uint8_t>& payload, ContentSearchUpdate& updat
         uint32_t identities=0;if(!reader.GetU32(identities)||identities!=update.hits.size()) return false;
         for(auto& hit:update.hits) if(!reader.GetU64(hit.file_id)) return false;
     }
+    if (duplicates && count) {
+        if (!reader.GetU32(duplicate_batch_size) || duplicate_batch_size < count ||
+            duplicate_batch_size > content::kMaximumDuplicateHits || update.progress.done) return false;
+        for (auto& hit : update.hits) {
+            auto proof = std::make_shared<DuplicateProof>();
+            if (!hit.group || hit.removed || !hit.modified || !content::GetDuplicateProof(reader, *proof)) return false;
+            hit.duplicate = std::move(proof);
+        }
+    }
+    if ((flags & content::kSkippedCloudFlag) && (!duplicates || !reader.GetU64(update.progress.skipped_cloud))) return false;
     return content::GetSubscriptionStatus(reader, update.progress);
 }
 
@@ -421,13 +433,29 @@ void ContentSearchClient::Run(ContentSearchRequest request, const std::shared_pt
         const auto payload = content::SerializeSearchRequest(request);
         const auto header = content::Header(persistent && request.subscribe ? content::REQ_SUBSCRIBE : content::REQ_SEARCH, static_cast<uint32_t>(payload.size()));
         bool ok = WriteAll(pipe, &header, sizeof(header), cancel_event) && WriteAll(pipe, payload.data(), static_cast<DWORD>(payload.size()), cancel_event);
+        const bool duplicates = request.mode == ContentSearchMode::Duplicates;
+        std::vector<ContentHit> pending;
+        uint32_t expected = 0;
         while (ok && running_ && WaitForSingleObject(cancel_event, 0) != WAIT_OBJECT_0) {
             ipc::MsgHeader response{};
             ok = ReadAll(pipe, &response, sizeof(response), cancel_event) && response.magic == content::kMagic && response.type == content::RSP_BATCH && response.payload_size <= content::kMaximumPayload;
             std::vector<uint8_t> bytes(ok ? response.payload_size : 0);
             if (ok) ok = ReadAll(pipe, bytes.data(), static_cast<DWORD>(bytes.size()), cancel_event);
             ContentSearchUpdate update;
-            if (!ok || !ParseUpdate(bytes, update) || update.progress.generation != request.generation) break;
+            uint32_t batch_size = 0;
+            if (!ok || !ParseUpdate(bytes, update, duplicates, batch_size) ||
+                update.progress.generation != request.generation) break;
+            // A broken pipe or cancellation discards any incomplete duplicate batch.
+            if (expected || batch_size > update.hits.size()) {
+                if (!expected) expected = batch_size;
+                if (batch_size != expected || pending.size() + update.hits.size() > expected) break;
+                pending.insert(pending.end(), std::make_move_iterator(update.hits.begin()),
+                               std::make_move_iterator(update.hits.end()));
+                if (pending.size() < expected) continue;
+                update.hits = std::move(pending);
+                pending.clear();
+                expected = 0;
+            }
             if (update.progress.done && !update.progress.live) request.subscribe = false;
             if (auto accepted = session.Accept(std::move(update), cancel_event))
                 Publish(std::move(*accepted));

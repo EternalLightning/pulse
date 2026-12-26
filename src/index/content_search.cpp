@@ -6,9 +6,11 @@
 #include "content_search.h"
 #include "content_scope.h"
 #include "document_reader.h"
+#include "../common/file_identity.h"
 #include "../common/text_decode.h"
 #include "../common/path_utils.h"
 #include "../common/unique_resource.h"
+#include "../fs/cloud_state.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -18,10 +20,12 @@
 #include <cstring>
 #include <cwctype>
 #include <deque>
+#include <future>
 #include <map>
 #include <set>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace pulse::index {
 namespace {
@@ -181,20 +185,37 @@ std::wstring Win32Path(const std::wstring& path) {
     return L"\\\\?\\" + path;
 }
 
-bool LoadCandidatePaths(const ContentSearchRequest& request,
+// A skipped directory counts as one entry. Its descendants are never listed.
+// Only overlapping roots or explicit candidate paths need a set of names.
+struct CloudSkips {
+    ContentSearchProgress& progress;
+    bool duplicates;
+    bool overlapping;
+    std::unordered_set<std::wstring> paths;
+
+    void Record(const std::wstring& path) {
+        if (duplicates && (!overlapping || paths.insert(path).second)) ++progress.skipped_cloud;
+    }
+};
+
+bool LoadCandidatePaths(const ContentSearchRequest& request, const std::atomic<bool>& cancelled, CloudSkips& skipped,
                         std::vector<Candidate>& files, ContentSearchProgress& progress,
                         const ContentBatchCallback& callback) {
     progress.current_root.clear();
     progress.total_files = request.candidate_paths.size();
     if (!callback(progress, {})) return false;
     for (const auto& path : request.candidate_paths) {
+        if (cancelled.load()) return false;
         if (request.skip_system_locations && ContentSystemPath(path)) continue;
         WIN32_FILE_ATTRIBUTE_DATA data{};
         if (!GetFileAttributesExW(Win32Path(path).c_str(), GetFileExInfoStandard, &data))
             continue;
+        if (fs::IsCloudPlaceholder(data.dwFileAttributes)) {
+            skipped.Record(path);
+            continue;
+        }
         if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
-                                     FILE_ATTRIBUTE_DEVICE) ||
-            text::IsOfflinePlaceholder(data.dwFileAttributes)) continue;
+                                     FILE_ATTRIBUTE_DEVICE)) continue;
         ULARGE_INTEGER size{data.nFileSizeLow, data.nFileSizeHigh};
         if (size.QuadPart < request.minimum_file_bytes) continue;
         Candidate candidate;
@@ -215,8 +236,7 @@ bool IsDotOrDotDot(const wchar_t* name) {
 bool ReadCandidate(const std::wstring& path, const WIN32_FIND_DATAW& data,
                    uint64_t minimum_file_bytes, Candidate& out) {
     if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
-                                 FILE_ATTRIBUTE_DEVICE) ||
-        text::IsOfflinePlaceholder(data.dwFileAttributes)) return false;
+                                 FILE_ATTRIBUTE_DEVICE)) return false;
     ULARGE_INTEGER size{data.nFileSizeLow, data.nFileSizeHigh};
     if (size.QuadPart < minimum_file_bytes) return false;
     out.path = path;
@@ -224,20 +244,6 @@ bool ReadCandidate(const std::wstring& path, const WIN32_FIND_DATAW& data,
     out.size = size.QuadPart;
     out.modified = FileTimeValue(data.ftLastWriteTime);
     return true;
-}
-
-void EnsureFileId(Candidate& file) {
-    if (file.volume) return;
-    HANDLE handle = CreateFileW(Win32Path(file.path).c_str(), FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return;
-    FILE_ID_INFO info{};
-    if (GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof(info))) {
-        file.volume = info.VolumeSerialNumber;
-        memcpy(file.file_id.data(), info.FileId.Identifier, file.file_id.size());
-    }
-    CloseHandle(handle);
 }
 
 HANDLE OpenDirectoryListing(const std::wstring& dir, WIN32_FIND_DATAW& data) {
@@ -250,7 +256,7 @@ HANDLE OpenDirectoryListing(const std::wstring& dir, WIN32_FIND_DATAW& data) {
 }
 
 bool EnumerateCandidates(const ContentSearchRequest& request,
-                         const std::atomic<bool>& cancelled,
+                         const std::atomic<bool>& cancelled, CloudSkips& skipped,
                          std::vector<Candidate>& files, ContentSearchProgress& progress,
                          const ContentBatchCallback& callback,
                          const ContentSearchEnumerationHooks* hooks) {
@@ -282,6 +288,11 @@ bool EnumerateCandidates(const ContentSearchRequest& request,
             const auto dir = std::move(queue.front());
             queue.pop_front();
             if (request.skip_system_locations && ContentSystemPath(dir)) continue;
+            const DWORD directory_attrs = GetFileAttributesW(Win32Path(dir).c_str());
+            if (directory_attrs != INVALID_FILE_ATTRIBUTES && fs::IsCloudPlaceholder(directory_attrs)) {
+                skipped.Record(dir);
+                continue;
+            }
             WIN32_FIND_DATAW data{};
             HANDLE find = hooks && hooks->first ? hooks->first(dir, data) : OpenDirectoryListing(dir, data);
             if (find == INVALID_HANDLE_VALUE) {
@@ -299,6 +310,10 @@ bool EnumerateCandidates(const ContentSearchRequest& request,
                 const bool is_dir = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 const auto path = JoinContentPath(dir, data.cFileName);
                 if (request.skip_system_locations && ContentSystemPath(path)) continue;
+                if (fs::IsCloudPlaceholder(attributes)) {
+                    skipped.Record(path);
+                    continue;
+                }
                 if (is_dir) {
                     if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
                     if (request.recursive)
@@ -328,91 +343,147 @@ bool EnumerateCandidates(const ContentSearchRequest& request,
     return !cancelled.load();
 }
 
-uint64_t SampleHash(const Candidate& file) {
-    HANDLE handle = CreateFileW(Win32Path(file.path).c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return 0;
-    HashFileOwner file_owner(handle);
-    constexpr DWORD kSample = 64 * 1024;
-    std::vector<uint8_t> bytes(kSample * 2);
-    DWORD first = 0;
-    bool ok = ReadFile(handle, bytes.data(), kSample, &first, nullptr) != FALSE;
-    DWORD last = 0;
-    if (ok && file.size > kSample) {
-        LARGE_INTEGER offset{};
-        offset.QuadPart = static_cast<LONGLONG>(file.size - kSample);
-        ok = SetFilePointerEx(handle, offset, nullptr, FILE_BEGIN) &&
-             ReadFile(handle, bytes.data() + kSample, kSample, &last, nullptr);
+struct HashRead {
+    uint64_t bytes = 0;
+    bool cloud = false;
+    bool started = false;
+    bool complete = false;
+    std::array<uint8_t, 32> digest{};
+
+    bool SkipCloud(DWORD attrs) {
+        cloud = attrs != INVALID_FILE_ATTRIBUTES && fs::IsCloudPlaceholder(attrs);
+        return cloud;
     }
-    file_owner.reset();
-    if (!ok) return 0;
+};
+
+// File identity is fixed for the lifetime of this handle. Check it again on
+// a new open after sampling, and check mutable metadata after every full read.
+bool CheckHashFile(HANDLE handle, Candidate& file, HashRead& read, bool opening) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(handle, &info) || read.SkipCloud(info.dwFileAttributes) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) ||
+        !file.modified || FileTimeValue(info.ftLastWriteTime) != file.modified ||
+        ((static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow) != file.size) return false;
+    if (!opening) return true;
+    FileIdentity identity;
+    if (!ReadFileIdentity(handle, identity) || !identity.extended || !identity.Valid() ||
+        !identity.value.VolumeSerialNumber) return false;
+    if (file.volume) return file.volume == identity.value.VolumeSerialNumber &&
+        std::memcmp(file.file_id.data(), identity.value.FileId.Identifier, file.file_id.size()) == 0;
+    file.volume = identity.value.VolumeSerialNumber;
+    std::memcpy(file.file_id.data(), identity.value.FileId.Identifier, file.file_id.size());
+    return true;
+}
+
+HashFileOwner OpenHashFile(Candidate& file, DWORD flags, HashRead& read) {
+    const auto path = Win32Path(file.path);
+    const auto attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || read.SkipCloud(attrs) ||
+        (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)))
+        return HashFileOwner{};
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL | flags, nullptr);
+    HashFileOwner owner(handle == INVALID_HANDLE_VALUE ? nullptr : handle);
+    if (!owner.get()) read.SkipCloud(GetFileAttributesW(path.c_str()));
+    else if (!CheckHashFile(handle, file, read, true)) owner.reset();
+    return owner;
+}
+
+constexpr DWORD kSample = 64 * 1024;
+struct HashWorkspace {
+    HashAlgorithmOwner algorithm;
+    std::vector<uint8_t> object;
+    std::vector<uint8_t> bytes;
+    HashOwner ready;
+    bool reusable = false;
+
+    bool OpenProvider(ULONG flags) {
+        BCRYPT_ALG_HANDLE provider = nullptr;
+        if (BCryptOpenAlgorithmProvider(&provider, BCRYPT_SHA256_ALGORITHM, nullptr, flags) < 0) return false;
+        algorithm.reset(provider);
+        DWORD size = 0, returned = 0;
+        if (BCryptGetProperty(provider, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&size),
+                              sizeof(size), &returned, 0) < 0) return false;
+        object.resize(size);
+        return true;
+    }
+
+    bool Initialize() {
+        reusable = OpenProvider(BCRYPT_HASH_REUSABLE_FLAG);
+        return reusable || OpenProvider(0);
+    }
+
+    HashOwner BeginHash() {
+        if (ready.get()) return std::move(ready);
+        BCRYPT_HASH_HANDLE hash = nullptr;
+        if (reusable) {
+            if (BCryptCreateHash(algorithm.get(), &hash, object.data(), static_cast<ULONG>(object.size()),
+                                 nullptr, 0, BCRYPT_HASH_REUSABLE_FLAG) >= 0) return HashOwner(hash);
+            reusable = false;
+            if (!OpenProvider(0)) return HashOwner{};
+        }
+        if (BCryptCreateHash(algorithm.get(), &hash, object.data(), static_cast<ULONG>(object.size()),
+                             nullptr, 0, 0) < 0) return HashOwner{};
+        return HashOwner(hash);
+    }
+};
+
+uint64_t SampleHash(Candidate& file, HashWorkspace& workspace, const std::atomic<bool>& cancelled,
+                    HashRead& result) {
+    auto owner = OpenHashFile(file, FILE_FLAG_RANDOM_ACCESS, result);
+    if (!owner.get()) return 0;
+    auto& bytes = workspace.bytes;
+    if (bytes.size() < 2 * kSample) bytes.resize(2 * kSample);
+    auto read_sample = [&](uint8_t* target) {
+        DWORD read = 0;
+        if (cancelled.load() || !ReadFile(owner.get(), target, kSample, &read, nullptr)) return false;
+        result.bytes += read;
+        return read == kSample;
+    };
+    LARGE_INTEGER offset{};
+    offset.QuadPart = static_cast<LONGLONG>(file.size - kSample);
+    if (!read_sample(bytes.data()) || !SetFilePointerEx(owner.get(), offset, nullptr, FILE_BEGIN) ||
+        !read_sample(bytes.data() + kSample)) {
+        if (!cancelled.load()) CheckHashFile(owner.get(), file, result, false);
+        return 0;
+    }
+    owner.reset();
     uint64_t hash = 1469598103934665603ull;
-    for (size_t i = 0; i < static_cast<size_t>(first + last); ++i) {
+    for (size_t i = 0; i < 2 * kSample; ++i) {
         hash ^= bytes[i];
         hash *= 1099511628211ull;
     }
     return hash;
 }
 
-bool FullSha256(const Candidate& file, const std::atomic<bool>& cancelled,
-                std::array<uint8_t, 32>& output) {
-    BCRYPT_ALG_HANDLE algorithm = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    DWORD object_size = 0;
-    DWORD returned = 0;
-    const NTSTATUS algorithm_status = BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
-    HashAlgorithmOwner algorithm_owner(algorithm);
-    if (algorithm_status < 0 || BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH,
-        reinterpret_cast<PUCHAR>(&object_size), sizeof(object_size), &returned, 0) < 0) return false;
-    std::vector<uint8_t> object(object_size);
-    if (BCryptCreateHash(algorithm, &hash, object.data(), object_size, nullptr, 0, 0) < 0) return false;
-    HashOwner hash_owner(hash);
-    HANDLE handle = CreateFileW(Win32Path(file.path).c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    bool ok = handle != INVALID_HANDLE_VALUE;
-    HashFileOwner file_owner(ok ? handle : nullptr);
-    std::vector<uint8_t> bytes(1024 * 1024);
-    while (ok && !cancelled.load()) {
+bool FullSha256(Candidate& file, HashWorkspace& workspace, const std::atomic<bool>& cancelled,
+                HashRead& result) {
+    auto owner = OpenHashFile(file, FILE_FLAG_SEQUENTIAL_SCAN, result);
+    if (!owner.get()) return false;
+    auto hash = workspace.BeginHash();
+    if (!hash.get()) return false;
+    auto& bytes = workspace.bytes;
+    const auto capacity = std::min<uint64_t>(file.size, 1024 * 1024);
+    if (bytes.size() < capacity) bytes.resize(capacity);
+    uint64_t remaining = file.size;
+    while (remaining && !cancelled.load()) {
         DWORD read = 0;
-        if (!ReadFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr)) {
-            ok = false;
-            break;
-        }
-        if (!read) break;
-        if (BCryptHashData(hash, bytes.data(), read, 0) < 0) { ok = false; break; }
+        if (!ReadFile(owner.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr)) break;
+        result.bytes += read;
+        if (!read || read > remaining || BCryptHashData(hash.get(), bytes.data(), read, 0) < 0) break;
+        remaining -= read;
     }
-    file_owner.reset();
-    if (ok && !cancelled.load() && BCryptFinishHash(hash, output.data(),
-        static_cast<ULONG>(output.size()), 0) < 0) ok = false;
-    return ok && !cancelled.load();
-}
-
-std::wstring DigestKey(const std::array<uint8_t, 32>& digest) {
-    static constexpr wchar_t digits[] = L"0123456789abcdef";
-    std::wstring key;
-    key.reserve(digest.size() * 2);
-    for (uint8_t byte : digest) {
-        key.push_back(digits[byte >> 4]);
-        key.push_back(digits[byte & 15]);
-    }
-    return key;
-}
-
-std::wstring FileIdentity(const Candidate& file) {
-    if (!file.volume) return file.path;
-    std::wstring value = std::to_wstring(file.volume) + L":";
-    static constexpr wchar_t digits[] = L"0123456789abcdef";
-    for (uint8_t byte : file.file_id) {
-        value.push_back(digits[byte >> 4]);
-        value.push_back(digits[byte & 15]);
-    }
-    return value;
+    // Only a successful finish resets a reusable hash. Any early return
+    // destroys the partial hash before this workspace handles the next file.
+    if (cancelled.load() || !CheckHashFile(owner.get(), file, result, false) || remaining ||
+        BCryptFinishHash(hash.get(), result.digest.data(), static_cast<ULONG>(result.digest.size()), 0) < 0)
+        return false;
+    if (workspace.reusable) workspace.ready = std::move(hash);
+    return true;
 }
 
 bool RunDuplicateSearch(const ContentSearchRequest& request,
-                        const std::atomic<bool>& cancelled,
+                        const std::atomic<bool>& cancelled, CloudSkips& skipped,
                         std::vector<Candidate>& files,
                         ContentSearchProgress& progress,
                         const ContentBatchCallback& callback) {
@@ -425,10 +496,28 @@ bool RunDuplicateSearch(const ContentSearchRequest& request,
     progress.total_files = hash_work;
     progress.scanned_files = 0;
     if (!callback(progress, {})) return false;
+    HashWorkspace workspace;
+    if (hash_work && !workspace.Initialize()) {
+        progress.error = ERROR_GEN_FAILURE;
+        return false;
+    }
+    constexpr size_t min_parallel = 128;
+    constexpr size_t max_chunk = 512;
+    constexpr size_t max_readers = 4;
+    std::array<HashWorkspace, max_readers - 1> helpers;
+    bool parallel = std::any_of(by_size.begin(), by_size.end(), [](const auto& bucket) {
+        return bucket.first <= 2 * kSample && bucket.second.size() >= min_parallel;
+    }) && std::all_of(helpers.begin(), helpers.end(), [](auto& helper) { return helper.Initialize(); });
+    std::array<HashRead, max_chunk> reads{};
+    const auto account = [&](const Candidate& file, const HashRead& read) {
+        progress.scanned_bytes += read.bytes;
+        if (read.cloud) skipped.Record(file.path);
+    };
+    constexpr auto progress_interval = std::chrono::milliseconds(250);
     auto last_progress = std::chrono::steady_clock::now();
     auto publish_progress = [&] {
         const auto now = std::chrono::steady_clock::now();
-        if (now - last_progress < std::chrono::milliseconds(250)) return true;
+        if (now - last_progress < progress_interval) return true;
         last_progress = now;
         return callback(progress, {});
     };
@@ -439,32 +528,90 @@ bool RunDuplicateSearch(const ContentSearchRequest& request,
         if (cancelled.load()) return false;
         if (candidates.size() < 2) continue;
         std::map<uint64_t, std::vector<Candidate*>> by_sample;
-        for (Candidate* candidate : candidates)
-            by_sample[SampleHash(*candidate)].push_back(candidate);
+        // The two samples would cover the entire file. Hash it once instead.
+        if (size <= 2 * kSample) {
+            by_sample.emplace(1, std::move(candidates));
+        } else {
+            for (Candidate* candidate : candidates) {
+                if (cancelled.load()) return false;
+                HashRead read;
+                const auto sample = SampleHash(*candidate, workspace, cancelled, read);
+                account(*candidate, read);
+                by_sample[sample].push_back(candidate);
+                if (!publish_progress()) return false;
+            }
+        }
         for (auto& [sample, sampled] : by_sample) {
             if (sampled.size() < 2 || sample == 0) {
                 progress.scanned_files += sampled.size();
                 if (!publish_progress()) return false;
                 continue;
             }
-            std::map<std::wstring, std::vector<Candidate*>> exact;
-            for (Candidate* candidate : sampled) {
-                std::array<uint8_t, 32> digest{};
-                if (FullSha256(*candidate, cancelled, digest))
-                    exact[DigestKey(digest)].push_back(candidate);
-                progress.scanned_files++;
-                progress.scanned_bytes += candidate->size;
-                if (!publish_progress()) return false;
+            std::map<std::array<uint8_t, 32>, std::vector<Candidate*>> exact;
+            size_t chunk_limit = min_parallel;
+            for (size_t start = 0; start < sampled.size();) {
+                if (cancelled.load()) return false;
+                // Only the scan thread publishes progress and groups, in original order.
+                const auto remaining = sampled.size() - start;
+                const size_t count = parallel && size <= 2 * kSample && remaining >= min_parallel
+                    ? (std::min)(remaining, chunk_limit) : 1;
+                const auto began = std::chrono::steady_clock::now();
+                std::fill_n(reads.begin(), count, HashRead{});
+                const auto read_range = [&](size_t first, size_t end, HashWorkspace& buffers) {
+                    for (size_t i = first; i < end && !cancelled.load(); ++i) {
+                        reads[i].started = true;
+                        reads[i].complete = FullSha256(*sampled[start + i], buffers, cancelled, reads[i]);
+                    }
+                };
+                std::array<std::future<void>, max_readers - 1> background;
+                size_t foreground_end = count;
+                if (count > 1) {
+                    try {
+                        // Assign from the end so a launch failure leaves a contiguous
+                        // prefix for the caller without re-reading any assigned files.
+                        for (size_t i = 0; i < helpers.size(); ++i) {
+                            const size_t first = foreground_end - count / max_readers;
+                            background[i] = std::async(std::launch::async, read_range,
+                                first, foreground_end, std::ref(helpers[i]));
+                            foreground_end = first;
+                        }
+                    } catch (const std::system_error&) {
+                        parallel = false;
+                    }
+                }
+                read_range(0, foreground_end, workspace);
+                for (auto& task : background) if (task.valid()) task.get();
+                for (size_t i = 0; i < count; ++i) {
+                    if (!reads[i].started) continue;
+                    Candidate* candidate = sampled[start + i];
+                    account(*candidate, reads[i]);
+                    if (reads[i].complete) exact[reads[i].digest].push_back(candidate);
+                    ++progress.scanned_files;
+                }
+                start += count;
+                if (cancelled.load() || !publish_progress()) return false;
+                if (count > 1) {
+                    // Keep slow storage on shorter batches to bound progress gaps.
+                    const auto elapsed = std::chrono::steady_clock::now() - began;
+                    if (elapsed > progress_interval / 2) chunk_limit = min_parallel;
+                    else if (elapsed < progress_interval / 4) chunk_limit = max_chunk;
+                }
             }
             for (auto& [digest, matches] : exact) {
+                if (cancelled.load()) return false;
                 if (matches.size() < 2) continue;
-                std::set<std::wstring> identities;
+                std::set<std::pair<uint64_t, std::array<uint8_t, 16>>> identities;
                 std::vector<Candidate*> unique;
                 for (Candidate* match : matches) {
-                    EnsureFileId(*match);
-                    if (identities.insert(FileIdentity(*match)).second) unique.push_back(match);
+                    if (identities.emplace(match->volume, match->file_id).second) unique.push_back(match);
                 }
                 if (unique.size() < 2) continue;
+                // Reaching the limit is exact until another whole group is known.
+                if (request.maximum_hits && unique.size() > request.maximum_hits - total_hits) {
+                    progress.truncated = true;
+                    break;
+                }
+                total_hits += unique.size();
                 for (const Candidate* match : unique) {
                     ContentHit hit;
                     hit.path = match->path;
@@ -472,21 +619,20 @@ bool RunDuplicateSearch(const ContentSearchRequest& request,
                     hit.size = match->size;
                     hit.modified = match->modified;
                     hit.group = group_id;
+                    hit.duplicate = std::make_shared<DuplicateProof>(match->volume, match->file_id, digest);
                     batch.push_back(std::move(hit));
-                    if (++total_hits >= request.maximum_hits && request.maximum_hits) progress.truncated = true;
-                    if (batch.size() >= 64) {
-                        if (!callback(progress, std::move(batch))) return false;
-                        batch.clear();
-                    }
-                    if (progress.truncated) break;
                 }
                 ++group_id;
-                if (progress.truncated) break;
+                if (batch.size() >= 64) {
+                    if (cancelled.load() || !callback(progress, std::move(batch))) return false;
+                    batch.clear();
+                }
             }
             if (progress.truncated) break;
         }
         if (progress.truncated) break;
     }
+    if (cancelled.load()) return false;
     if (!batch.empty() && !callback(progress, std::move(batch))) return false;
     return !cancelled.load();
 }
@@ -547,23 +693,25 @@ bool RunContentSearch(const ContentSearchRequest& request, const std::atomic<boo
         return false;
     }
     std::vector<Candidate> files;
+    CloudSkips skipped{progress, request.mode == ContentSearchMode::Duplicates,
+        request.roots.size() > 1 || request.candidate_paths.size() > 1, {}};
     if (has_candidates) {
-        if (!LoadCandidatePaths(request, files, progress, callback)) {
+        if (!LoadCandidatePaths(request, cancelled, skipped, files, progress, callback)) {
             progress.done = true;
             if (cancelled.load()) progress.error = ERROR_CANCELLED;
             callback(progress, {});
             return false;
         }
-    } else if (!EnumerateCandidates(request, cancelled, files, progress, callback, hooks)) {
+    } else if (!EnumerateCandidates(request, cancelled, skipped, files, progress, callback, hooks)) {
         progress.done = true;
         if (cancelled.load()) progress.error = ERROR_CANCELLED;
         callback(progress, {});
         return false;
     }
     if (request.mode == ContentSearchMode::Duplicates) {
-        const bool ok = RunDuplicateSearch(request, cancelled, files, progress, callback);
+        const bool ok = RunDuplicateSearch(request, cancelled, skipped, files, progress, callback);
         progress.done = true;
-        if (!ok && cancelled.load()) progress.error = ERROR_CANCELLED;
+        if (cancelled.load() || (!ok && !progress.error)) progress.error = ERROR_CANCELLED;
         callback(progress, {});
         return ok && progress.error == ERROR_SUCCESS;
     }

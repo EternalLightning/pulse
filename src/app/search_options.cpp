@@ -206,7 +206,11 @@ void ShowSearchOptions(AppState& s, bool management) {
         bool search = false;
         if (command == 20 || command == 21) { s.addressSearchCurrent = command == 21; search = true; }
         else if (command == 1 || command == 2) { s.addressSearchContent = command == 2; search = true; }
-        else if (command == 3) { s.appPrefs.search_pinyin = !s.appPrefs.search_pinyin; s.appPrefs.Save(); search = editing; }
+        else if (command == 3) {
+            s.appPrefs.search_pinyin = !s.appPrefs.search_pinyin;
+            s.appPrefs.ScheduleSave(GetTickCount64());
+            search = editing;
+        }
         else if (command == 4 && tab) { tab->search_relevance = true; search = editing; }
         if (s.addressSearching && IsWindow(s.hwndAddressEdit)) {
             SetForegroundWindow(GetAncestor(s.hwndAddressEdit, GA_ROOT));

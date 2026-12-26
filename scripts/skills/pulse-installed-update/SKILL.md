@@ -1,6 +1,6 @@
 ---
 name: pulse-installed-update
-description: Replace an installed Pulse payload with hash-verified backup and rollback when the user asks to update or replace their installed Pulse. Does not build installers or publish releases.
+description: Replace an installed Pulse payload with hash verification when the user asks to update or replace their installed Pulse. Does not build installers or publish releases.
 ---
 
 # Pulse installed update
@@ -13,10 +13,10 @@ Use the maintained script at `E:/Projects/pulse/scripts/replace_installed.ps1`. 
 4. Plan using:
 
    ```powershell
-   pwsh -NoProfile -File E:/Projects/pulse/scripts/replace_installed.ps1 -PayloadDir <stage> -InstallDir <installation>
+   pwsh -NoProfile -File E:/Projects/pulse/scripts/replace_installed.ps1 -PayloadDir <stage> -InstallDir <installation> -NoBackup
    ```
 
-5. For an authorized installed replacement, run the same command with `-Apply`. Existing authorization suffices; do not ask again without a concrete reason. If the UI is resident, ask the user to exit; WM_CLOSE may merely hide it. Never force-kill it. The script preflights changed files for locks, backs up the existing files represented in the payload, verifies backup hashes, copies only changed files, verifies all payload hashes and checks service/index-agent state. It leaves configuration, uninstaller files and files outside the payload untouched. It never stops/restarts services or processes. If an index/helper file is locked, stop here and resolve the required lifecycle action within the user's authorization; do not disable this check. Service/helper stop/restart is outside this script's automated scope.
-6. Read the compact result. On failure, `result.json` records rollback errors and the backup path; do not retry a partial rollback blindly. On success, preserve the backup. Start the installed UI only if requested or appropriate to restoring the user's prior session; launch at the user's ordinary integrity, not from an elevated shell. Run a focused installed smoke check. Hash and service checks alone do not establish UI correctness.
+5. For an authorized installed replacement, run the same command with `-Apply`. Existing authorization suffices; do not ask again without a concrete reason. If the UI is resident, ask the user to exit; WM_CLOSE may merely hide it. Never force-kill it. The script preflights changed files for locks, copies only changed files, verifies all payload hashes and checks service/index-agent state. It leaves configuration, uninstaller files and files outside the payload untouched. It never stops/restarts services or processes. If an index/helper file is locked, stop here and resolve the required lifecycle action within the user's authorization; do not disable this check. Service/helper stop/restart is outside this script's automated scope.
+6. Read the compact result. If replacement fails, inspect the installed hashes and rerun the plan to identify any remaining changes. Start the installed UI only if requested or appropriate to restoring the user's prior session. Launch at the user's ordinary integrity. Run a focused installed smoke check. Hash and service checks alone do not establish UI correctness.
 
-Report changed/verified counts, backup path, installed smoke outcome and any limitations. Do not push or delete backup/evidence unless requested. Do not load old validation logs or rediscover payload lists for routine runs; use script output, and inspect history only on a concrete failure.
+Report changed and verified counts, installed smoke outcome and any limitations. Do not push or delete evidence unless requested.

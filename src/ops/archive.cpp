@@ -432,13 +432,14 @@ ArchiveResult ParseArchiveListingForTest(const std::wstring& output, DWORD exit_
 }
 #endif
 ArchiveToolResult RunArchiveTool(std::vector<std::wstring> args, const std::atomic_bool* cancel,
-    const ArchiveProgressCallback& progress, const std::wstring& directory, const std::wstring& password) {
+    const ArchiveProgressCallback& progress, const std::wstring& directory, const std::wstring& password,
+    uint64_t input_bytes) {
     if (args.empty()) return {};
     args.insert(args.begin() + 1, L"-sccUTF-8");
     if (!progress) return Run(args, cancel, Runtime(), 1024 * 1024, {}, directory, password);
     args.insert(args.begin() + 1, {L"-bso2", L"-bse2", L"-bsp1"});
     ArchiveProgressTracker tracker;
-    tracker.Begin(ArchivePhase::Extracting, 0, 0, GetTickCount64());
+    tracker.Begin(ArchivePhase::Extracting, input_bytes, 0, GetTickCount64());
     return Run(args, cancel, Runtime(), 1024 * 1024, [&](std::string_view chunk) {
         tracker.Feed(chunk, GetTickCount64());
         progress(tracker.Status());

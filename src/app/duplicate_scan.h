@@ -7,6 +7,7 @@
 
 #include "../index/content_search.h"
 #include "../index/index_config.h"
+#include "../ops/duplicate_batch.h"
 
 #include <chrono>
 #include <cstdint>
@@ -33,6 +34,7 @@ struct DuplicateFile {
     std::wstring name;
     uint64_t size = 0;
     uint64_t modified = 0;
+    std::shared_ptr<const index::DuplicateProof> proof;
 };
 
 struct DuplicateGroup {
@@ -57,6 +59,7 @@ struct DuplicateScanSession {
     uint64_t scanned_files = 0;
     uint64_t total_files = 0;
     uint64_t scanned_bytes = 0;
+    uint64_t skipped_cloud = 0;
     std::wstring current_root;
     double files_per_second = 0;
     double megabytes_per_second = 0;
@@ -71,6 +74,8 @@ struct DuplicateScanSession {
         const std::vector<index::VolumeInfo>& volumes);
 
     void ResetResults();
+    bool CanRecycle() const noexcept { return !scanning && completed && error == ERROR_SUCCESS; }
+    std::shared_ptr<const ops::DuplicateBatch> PrepareRecycle(size_t group = SIZE_MAX);
     void ApplyUpdate(const index::ContentSearchProgress& progress,
                      const std::vector<index::ContentHit>& hits);
     void SetKeep(size_t group, size_t file);
@@ -81,6 +86,8 @@ struct DuplicateScanSession {
     size_t ExtraCount() const;
 
 private:
+    void ResultsChanged();
+    std::weak_ptr<ops::DuplicateBatch> pending_recycle_;
     void AppendHits(const std::vector<index::ContentHit>& hits);
     void SortGroups();
     void RebuildGroupIndex();

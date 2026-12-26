@@ -385,6 +385,16 @@ uint64_t OpsManager::Submit(OpRequest req) {
     {
         std::lock_guard lock(mutex_);
         if (!accepting_) return 0;
+        if (SingleSelectionDelete(item.req)) {
+            const auto& path = item.req.sources.front();
+            if (dequeued_task_status_ && deleting_path_ == path && !path.empty() &&
+                (status_.task_id != dequeued_task_status_->task_id || !IsFinishedTask(status_)))
+                return dequeued_task_status_->task_id;
+            for (const auto& pending : queue_) {
+                if (SingleSelectionDelete(pending.req) && pending.req.sources.front() == path)
+                    return pending.seq;
+            }
+        }
         seq = next_seq_++;
         item.seq = seq;
         queue_.push_back(std::move(item));
@@ -416,7 +426,13 @@ void OpsManager::CreateDuringCopy(QueueItem item) {
     }
     {
         std::lock_guard lock(mutex_);
-        parallel_item_.reset();
+        if (parallel_item_ && parallel_item_->seq == item.seq) {
+            parallel_item_.reset();
+        } else {
+            active_item_.reset();
+            file_operation_in_flight_ = false;
+            dequeued_task_status_.reset();
+        }
         if (created) {
             auto done = QueuedTaskStatus(item.req, item.seq);
             done.phase = OpPhase::Completed;
@@ -746,7 +762,8 @@ uint64_t OpsManager::ResumeIncompleteTransfer(uint64_t task_id) {
 OpStatus OpsManager::Status(uint64_t preferred_task_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (parallel_copy_ && parallel_item_ && parallel_item_->req.type == OpType::Copy &&
-        (!status_.active || preferred_task_id == parallel_item_->seq)) {
+        (!status_.active || preferred_task_id == parallel_item_->seq ||
+            (!preferred_task_id && status_.type == OpType::Copy && parallel_item_->seq < status_.task_id))) {
         auto other = parallel_copy_->Status();
         if (other.active && other.task_id == parallel_item_->seq) {
             other.completed_ops = status_.completed_ops;
@@ -1747,6 +1764,12 @@ void OpsManager::StartShellClient() {
         shell_activity_tick_ = GetTickCount64();
         OnShellDone(id, ShellCompletion{hr, cancelled, std::move(error)});
     };
+    cb.ctx_created = [this](uint32_t id, std::wstring path) {
+        shell_activity_tick_ = GetTickCount64();
+        ShellCompletion result;
+        result.menu_created_path = std::move(path);
+        OnShellDone(id, std::move(result));
+    };
     cb.produced_done = [this](uint32_t id, uint32_t hr, bool cancelled, std::wstring error,
                               std::vector<FileIdentity> identities) {
         shell_activity_tick_ = GetTickCount64();
@@ -1785,6 +1808,7 @@ void OpsManager::WorkerThread() {
     uint64_t seen = 0;
     for (;;) {
         QueueItem item;
+        bool short_create = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             const auto ready = [&] {
@@ -1812,18 +1836,30 @@ void OpsManager::WorkerThread() {
                 // A short create may have exposed another eligible request
                 // while the other worker is still occupied.
                 ++schedule_revision_;
+                // Start ordinary copies on the transfer worker. Only the owner
+                // can present delete confirmations and maintain mutation retries.
+                // A pending owner retry must be retired by ExecuteFileOperation
+                // on that same worker before its status can be reused.
+                if (!shared && item.req.type == OpType::Copy && Schedulable(item) &&
+                    !lock_retry_ && !elevation_retry_ && !stopping_.load()) {
+                    if (!scheduler_thread_.joinable()) {
+                        try { scheduler_thread_ = std::thread([this] { SchedulerThread(); }); }
+                        catch (const std::system_error&) {} // fall back to serial execution
+                    }
+                    if (scheduler_thread_.joinable()) {
+                        parallel_item_ = std::move(item);
+                        copy_handoff_ = true;
+                        scheduler_cv_.notify_one();
+                        continue;
+                    }
+                }
                 file_operation_in_flight_ = item.open_path.empty();
                 if (item.open_path.empty()) dequeued_task_status_ = QueuedTaskStatus(item.req, item.seq);
+                if (SingleSelectionDelete(item.req)) deleting_path_ = item.req.sources.front();
                 if (item.open_path.empty() && !IsDeleteOperation(item.req.type)) {
                     active_item_ = item;
                     primary_copy_shared_ = shared && item.req.type == OpType::Copy;
-                    if (item.req.type == OpType::Copy && !stopping_.load()) {
-                        if (!scheduler_thread_.joinable()) {
-                            try { scheduler_thread_ = std::thread([this] { SchedulerThread(); }); }
-                            catch (const std::system_error&) {} // serialized execution remains available
-                        }
-                        scheduler_cv_.notify_one();
-                    }
+                    short_create = shared && IsCreateOperation(item.req.type);
                     if (item.recovery_sequence != 0) {
                         std::erase_if(pending_recovery_, [&](const RecoveryEntry& entry) {
                             return entry.sequence == item.recovery_sequence;
@@ -1839,6 +1875,11 @@ void OpsManager::WorkerThread() {
         // Opens/verbs run on OpenThread — never block transfers.
         if (!item.open_path.empty()) continue;
 
+        if (short_create) {
+            CreateDuringCopy(std::move(item));
+            PersistJournal();
+            continue;
+        }
         ExecuteFileOperation(item);
         RefreshRecycleUndoValidity();
         {
@@ -1846,6 +1887,7 @@ void OpsManager::WorkerThread() {
             active_item_.reset();
             primary_copy_shared_ = false;
             file_operation_in_flight_ = false;
+            deleting_path_.clear();
             dequeued_task_status_.reset();
         }
         scheduler_cv_.notify_one();
@@ -1947,6 +1989,7 @@ void OpsManager::FinishShellMenuInvoke(std::wstring_view action, const ShellComp
     {
         std::lock_guard lock(menu_mutex_);
         ctx_invoke_done_.finished = true;
+        if (!result.menu_created_path.empty()) ctx_invoke_done_.created_path = result.menu_created_path;
         if (!detail.empty()) {
             if (!ctx_invoke_done_.errors.empty()) ctx_invoke_done_.errors += L"\n\n";
             ctx_invoke_done_.errors += detail;

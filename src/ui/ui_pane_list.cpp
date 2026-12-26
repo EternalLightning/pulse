@@ -1160,7 +1160,7 @@ void MainRenderer::DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewM
     }
 
     using I = pulse::l10n::StringId;
-    const PaneEmptyLayout layout = MakePaneEmptyLayout(bounds, scale_, pane.can_create && !pane.is_recycle);
+    const PaneEmptyLayout layout = MakeEmptyFolderLayout(bounds, scale_, pane.can_create && !pane.is_recycle);
     const float svgOpacity = theme.bg.r > 0.5f ? 0.68f : 1.0f;
     if (pane.is_recycle) {
         if (IsHighContrast() || !painter_.DrawSvgResource(
@@ -1184,12 +1184,13 @@ void MainRenderer::DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewM
                           fluent::HorizontalAlignment::Center);
     }
     if (layout.show_action) {
-        fluent::ButtonSpec action;
-        action.bounds = layout.action;
-        action.text = pulse::l10n::Get(pulse::l10n::StringId::NewFolder);
-        action.state.hovered = vm.hover_region == static_cast<int>(HitTestResult::PaneEmptyNewFolder) &&
-                               vm.hover_control_index == pane_index;
-        painter_.DrawButton(action);
+        auto label = l10n::Get(I::NewFolder);
+        if (!label.ends_with(L"…")) label += L"…";
+        fluent::SplitButtonSpec action{layout.action, label, L"\xE710"};
+        const bool hovered = vm.hover_control_index == pane_index;
+        action.primary_state.hovered = hovered && vm.hover_region == HitTestResult::PaneEmptyNewFolder;
+        action.menu_state.hovered = hovered && vm.hover_region == HitTestResult::PaneEmptyNewMenu;
+        painter_.DrawSplitButton(action);
     }
 }
 

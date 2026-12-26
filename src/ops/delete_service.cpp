@@ -71,9 +71,10 @@ DeletePreparation DeleteService::Prepare(DeletePlan plan) {
     // Only a fully validated batch becomes the retained snapshot. Never wrap a token.
     plan_.emplace(std::move(plan));
     current_token_ = ++last_token_;
-    state_ = has_permanent ? State::AwaitingConfirmation : State::Accepted;
+    const bool confirm = has_permanent || plan_->duplicate_groups != 0;
+    state_ = confirm ? State::AwaitingConfirmation : State::Accepted;
     return {
-        has_permanent ? DeleteDecision::AwaitingConfirmation : DeleteDecision::Admitted,
+        confirm ? DeleteDecision::AwaitingConfirmation : DeleteDecision::Admitted,
         current_token_,
         {}
     };

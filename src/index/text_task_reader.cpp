@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "text_task_reader.h"
+#include "../common/content_file.h"
 #include <algorithm>
 #include <array>
 #include <cwctype>
@@ -149,7 +150,7 @@ bool Stable(HANDLE file, const std::wstring& path, const BY_HANDLE_FILE_INFORMAT
         return false;
     File path_file{CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL, nullptr)};
     return path_file.handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle(path_file.handle, &current) &&
         GetFileInformationByHandleEx(path_file.handle, FileBasicInfo, &current_basic, sizeof(current_basic)) &&
         current.nFileIndexHigh == before.nFileIndexHigh && current.nFileIndexLow == before.nFileIndexLow &&
@@ -193,18 +194,13 @@ bool TaskTextLiteralReader::Read(const std::wstring& path, uint64_t maximum_byte
     const auto& needle = impl_->pattern.needle;
     if (needle.empty() || needle.size() > (std::numeric_limits<size_t>::max)() - kContext)
         return fail(ERROR_INVALID_PARAMETER);
-    File file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
-    if (file.handle == INVALID_HANDLE_VALUE) return fail(GetLastError());
     BY_HANDLE_FILE_INFORMATION before{};
+    File file{text::OpenLocalContentFile(path.c_str(), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, before)};
+    if (file.handle == INVALID_HANDLE_VALUE) return fail(GetLastError());
     FILE_BASIC_INFO before_basic{};
-    if (!GetFileInformationByHandle(file.handle, &before) ||
-        !GetFileInformationByHandleEx(file.handle, FileBasicInfo, &before_basic, sizeof(before_basic)))
+    if (!GetFileInformationByHandleEx(file.handle, FileBasicInfo, &before_basic, sizeof(before_basic)))
         return fail(GetLastError());
     const uint64_t size = (uint64_t(before.nFileSizeHigh) << 32) | before.nFileSizeLow;
-    constexpr DWORD unsafe = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
-        FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_OFFLINE | 0x00040000 | 0x00400000;
-    if (before.dwFileAttributes & unsafe) return fail(ERROR_ACCESS_DENIED);
     if (size > maximum_bytes) return fail(ERROR_FILE_TOO_LARGE);
     wchar_t version[64]{};
     swprintf_s(version, L"%lu:%lu:%lu:%lld", before.dwVolumeSerialNumber, before.nFileIndexHigh,

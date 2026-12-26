@@ -88,17 +88,26 @@ bool EndDetailsPanelResize(AppState& s) {
     return true;
 }
 
-DWORD FileDropEffect(const AppState& s, const std::vector<std::wstring>& sources,
+DWORD FileDropEffect(AppState& s, const std::vector<std::wstring>& sources,
                      const std::wstring& destination, DWORD keys, DWORD allowed, DWORD preferred) {
     if (sources.empty()) return DROPEFFECT_NONE;
+    constexpr DWORD transfers = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    const DWORD preference = preferred & transfers;
     if (app::ShortcutDropRequested(keys)) {
         if (!app::CanCreateDropShortcuts(sources, destination)) return DROPEFFECT_NONE;
         if (allowed & DROPEFFECT_LINK) return DROPEFFECT_LINK;
     }
-    DWORD effect = ui::ComputeDropEffect(keys, sources.front(), destination,
-        allowed & (DROPEFFECT_COPY | DROPEFFECT_MOVE), preferred);
+    const bool same_volume = s.dropTarget && (allowed & transfers) == transfers &&
+        (preference == 0 || preference == transfers) &&
+        s.dropTarget->SameDropVolume(sources, destination, [&s](std::function<bool()> probe) {
+            s.worker.EnqueueIo([hwnd = s.hwnd, probe = std::move(probe)] {
+                if (probe()) PostMessageW(hwnd, WM_HEADER_DROP_RESULT, 0, 0);
+            });
+        });
+    DWORD effect = ui::ComputeDropEffect(keys, same_volume, allowed, preferred);
+    if (effect == DROPEFFECT_LINK && !app::CanCreateDropShortcuts(sources, destination)) return DROPEFFECT_NONE;
     if (effect != DROPEFFECT_MOVE || internal_file_drag || s.trayDrag.active ||
-        !(allowed & DROPEFFECT_COPY) || (keys & MK_SHIFT) || preferred == DROPEFFECT_MOVE) return effect;
+        !(allowed & DROPEFFECT_COPY) || (keys & MK_SHIFT) || preference == DROPEFFECT_MOVE) return effect;
     const auto temp = ops::TempDirectory();
     const auto stage = ops::DropStageRoot();
     if (!temp.empty() && std::all_of(sources.begin(), sources.end(), [&](const auto& source) {
@@ -2197,6 +2206,12 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 ClientToScreen(hwnd, &point);
                 ShowItemContextMenu(*s, point);
             }
+        } else if (hit.region == ui::HitTestResult::PaneEmptyNewMenu) {
+            if (s->menu && s->menu->IsOpen()) s->menu->RequestDismiss();
+            else {
+                ShowNewDropdown(*s, hit.control_bounds);
+                if (s->menu) s->menu->SetToggleRect({});
+            }
         } else if (hit.region == ui::HitTestResult::PaneEmptyNewFolder) {
             CreateNewItem(*s, true);
         } else if (hit.region == ui::HitTestResult::PaneEmptyRetry ||
@@ -3410,7 +3425,7 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         } else if (wParam == VK_F1) {
             s->appPrefs.show_status_performance = !s->appPrefs.show_status_performance;
             s->showFps = s->forceStatusPerformance || s->appPrefs.show_status_performance;
-            s->appPrefs.Save();
+            s->appPrefs.ScheduleSave(GetTickCount64());
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (wParam == VK_SPACE) {
             if (!(lParam & (1LL << 30))) ToggleQuickPreview(*s);

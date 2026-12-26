@@ -21,11 +21,13 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pulse::ui {
 
 struct ShellIdListState;
+struct DropVolumeProbe;
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-testable, no OLE).
@@ -36,9 +38,15 @@ std::wstring VolumeRoot(const std::wstring& path);
 
 // Modifiers win; an unambiguous source preference overrides the volume default.
 // COPY|MOVE means either is fine, as published by Pulse's own drags.
-DWORD ComputeDropEffect(DWORD key_state, const std::wstring& source_sample,
-                        const std::wstring& dest_dir, DWORD allowed,
+DWORD ComputeDropEffect(DWORD key_state, bool confirmed_same_volume, DWORD allowed,
                         DWORD preferred_effect = 0);
+
+// Compare the drive mapping with the NT path returned by an open handle.
+bool OnLocalDropDevice(std::wstring_view device, std::wstring_view resolved_path);
+
+// Blocking. Returns an empty identity if any item is unknown or on another volume.
+std::wstring LocalDropVolume(const std::vector<std::wstring>& paths,
+                             const std::function<bool()>& cancelled = {});
 
 // First source that is a real directory (not a file or broken path).
 // Used when dropping onto a pane header to navigate instead of copy/move.
@@ -170,6 +178,9 @@ public:
     WindowDropTarget(HWND hwnd, DropTargetCallbacks cb);
     bool HasActiveDrag() const { return drag_allowed_ != DROPEFFECT_NONE; }
     DWORD RefreshDragFeedback();
+    using QueueProbe = std::function<void(std::function<bool()>)>;
+    bool SameDropVolume(const std::vector<std::wstring>& sources, const std::wstring& destination,
+                        const QueueProbe& queue);
 
     IFACEMETHODIMP QueryInterface(REFIID riid, void** out) override;
     IFACEMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
@@ -181,11 +192,15 @@ public:
 
 private:
     POINT ClientPoint(POINTL pt) const;
+    void ResetVolumeProbes();
 
     LONG ref_ = 1;
     HWND hwnd_ = nullptr;
     DropTargetCallbacks cb_;
     std::vector<std::wstring> sources_; // cached from DragEnter
+    std::shared_ptr<DropVolumeProbe> source_volume_, dest_volume_;
+    std::wstring volume_destination_;
+    bool same_volume_shown_ = false;
     DWORD preferred_ = 0;
     POINT drag_point_{};
     DWORD drag_keys_ = 0;

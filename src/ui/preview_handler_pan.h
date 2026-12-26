@@ -5,6 +5,7 @@
 
 #pragma once
 #include "preview_grab_cursor.h"
+#include "../common/windows_compat.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -279,8 +280,13 @@ private:
         RECT client{};
         if (!GetClientRect(target, &client)) return false;
         POINT local = point;
-        ScreenToClient(target, &local);
-        if (!PtInRect(&client, local)) return false; // Native scrollbar/border.
+        if (!ScreenToClient(target, &local) || !PtInRect(&client, local)) return false;
+        // Office can paint the scrollbar inside its canvas. Reserve the host's
+        // right edge on press so crossing into the page never starts a pan.
+        RECT viewport{};
+        if (!GetClientRect(host, &viewport) || !ScreenToClient(host, &point)) return false;
+        const int width = compat::SystemMetricsForDpi(SM_CXVSCROLL, compat::WindowDpi(host));
+        if (point.x >= viewport.right - width) return false;
         for (HWND window = target; window && window != host; window = GetParent(window)) {
             wchar_t name[128]{};
             GetClassNameW(window, name, ARRAYSIZE(name));
@@ -316,6 +322,7 @@ private:
         }
         if (!host) return false;
         if (message == WM_LBUTTONDOWN && !input.active) {
+            input.pending = false;
             HWND target = WindowFromPoint(point);
             if (IsWindowVisible(host) && CanGrabContent(host, target, point))
                 TrackPress(input, host, target, point);

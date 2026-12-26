@@ -24,7 +24,7 @@ namespace {
 
 constexpr std::wstring_view kPageNames[] = {
     L"general", L"index", L"context", L"about", L"duplicates", L"system-menu", L"files",
-    L"tabs", L"startup", L"operations", L"shortcuts", L"quick-access", L"create-link"
+    L"tabs", L"startup", L"operations", L"shortcuts", L"quick-access", L"create-link", L"file-check"
 };
 constexpr int kPageCount = static_cast<int>(std::size(kPageNames));
 
@@ -334,7 +334,7 @@ void SettingsController::Apply(SettingsEffect effect) const {
 }
 
 void SettingsController::SaveAndApply(SettingsEffect effect) const {
-    prefs_->Save();
+    prefs_->ScheduleSave(GetTickCount64());
     Apply(effect);
 }
 

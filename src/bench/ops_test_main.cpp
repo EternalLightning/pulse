@@ -37,6 +37,34 @@ using namespace pulse;
 
 namespace pulse::ops {
 struct TransferIntegrationProbe {
+    static size_t BesideCopy(const OpRequest& copy, const std::vector<OpRequest>& requests,
+                             unsigned bypasses) {
+        OpsManager manager;
+        manager.running_ = true;
+        auto& active = manager.parallel_item_.emplace();
+        active.req = copy;
+        active.seq = 1;
+        for (const auto& req : requests) {
+            auto& item = manager.queue_.emplace_back();
+            item.req = req;
+            item.seq = manager.queue_.size() + 1;
+        }
+        manager.queue_.front().bypasses = bypasses;
+        std::unique_lock lock(manager.mutex_);
+        return manager.SelectTask(lock, true);
+    }
+    static bool CompletionAfterFailure() {
+        OpsManager manager, peer;
+        manager.status_.task_id = 1;
+        manager.status_.phase = OpPhase::Failed;
+        manager.finished_tasks_.push_back(manager.status_);
+        peer.status_.task_id = 2;
+        peer.status_.phase = OpPhase::Completed;
+        manager.CompleteParallelCopy(peer);
+        const auto tasks = manager.TaskStatuses();
+        return manager.Status().task_id == 2 && tasks.size() == 2 &&
+            tasks.front().phase == OpPhase::Failed && tasks.back().phase == OpPhase::Completed;
+    }
     static bool ParallelPermissionFailures(bool peer_first) {
         OpsManager manager, peer;
         manager.running_ = peer.running_ = true;
@@ -1133,7 +1161,7 @@ int RunNetworkIdentityRegressions() {
     return g_fail ? 1 : 0;
 }
 
-int RunSchedulerFixture(bool fail_cleanup) {
+int RunSchedulerFixture(bool fail_cleanup, bool routing_only) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const auto suffix = L"pulse-schedule-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
         std::to_wstring(GetTickCount64());
@@ -1189,6 +1217,59 @@ int RunSchedulerFixture(bool fail_cleanup) {
     };
     const auto first_id = copy(first, dest);
     Check(wait([] { return g_ops.Status().phase == ops::OpPhase::Paused; }), L"first copy paused");
+    if (routing_only) {
+        Check(ops::TransferIntegrationProbe::CompletionAfterFailure(),
+            L"previous failure remains in history without hiding the next completed copy");
+        using ops::OpType;
+        const auto side = root + L"\\side";
+        const auto file = side + L"\\note.txt", other = side + L"\\taken.txt";
+        MakeDir(side);
+        Check(MakePatternFile(file, 123) && MakePatternFile(other, 321), L"independent files created");
+        const auto transfer = SimpleOp(OpType::Copy, {first.c_str()}, dest.c_str());
+        const auto blocked = SimpleOp(OpType::RealDelete, {first.c_str()});
+        const auto independent = SimpleOp(OpType::RealDelete, {file.c_str()});
+        const auto rename = SimpleOp(OpType::Rename, {file.c_str()}, nullptr, L"renamed.txt");
+        const auto target = SimpleOp(OpType::CreateTextFile, {overlapping.c_str()});
+        const auto select = ops::TransferIntegrationProbe::BesideCopy;
+        Check(select(transfer, {blocked, rename}, 0) == 1 && select(transfer, {target, independent}, 0) == 1,
+            L"independent short work can pass a blocked source or destination");
+        Check(select(transfer, {blocked, independent}, 4) == SIZE_MAX &&
+            select(transfer, {SimpleOp(OpType::Move, {bulk.c_str()}, dest.c_str()), independent}, 0) == SIZE_MAX,
+            L"bypass limit and move barrier preserved");
+        auto collision = rename;
+        collision.new_name = L"taken.txt";
+        const auto batch = SimpleOp(OpType::Copy, {first.c_str(), file.c_str()}, dest.c_str());
+        Check(select(transfer, {collision}, 0) == SIZE_MAX && select(batch, {rename}, 0) == SIZE_MAX &&
+            select(batch, {independent}, 0) == SIZE_MAX,
+            L"existing rename target and every copy source protected");
+        const HWND owner = CreateWindowExW(0, L"STATIC", L"Routing fixture", 0,
+            0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+        g_ops.SetUiWindow(owner);
+        const auto waiting = g_ops.Submit(blocked);
+        const auto create = g_ops.Submit(SimpleOp(OpType::CreateTextFile, {created.c_str()}));
+        Check(wait([&] { return FinishedTask(create).has_value(); }) && Exists(created) && !FinishedTask(waiting),
+            L"create bypasses blocked delete during file copy");
+        const auto id = g_ops.Submit(independent);
+        Check(wait([&] { return g_ops.Status(id).task_id == id && g_ops.PendingDeleteConfirmation(); }) &&
+            g_ops.Status(first_id).phase == ops::OpPhase::Paused && g_ops.Submit(independent) == id,
+            L"independent delete reaches confirmation once while source delete waits");
+        if (const auto confirmation = g_ops.PendingDeleteConfirmation())
+            g_ops.ResolveDeleteConfirmation(confirmation->token, false);
+        Check(wait([&] { return FinishedTask(id).has_value(); }) && !FinishedTask(waiting) &&
+            Exists(first) && Exists(file), L"rejecting deletion leaves both files intact");
+        g_ops.BeginShutdown();
+        g_ops.Stop();
+        Check(!g_ops.HasPendingFileOperations(), L"shutdown releases both workers and queued deletion");
+        if (owner) DestroyWindow(owner);
+        const auto alias = side + L"\\alias.txt";
+        if (CreateHardLinkW(alias.c_str(), first.c_str(), nullptr)) {
+            Check(select(transfer, {blocked, independent}, 0) == SIZE_MAX &&
+                select(transfer, {SimpleOp(OpType::RecycleDelete, {alias.c_str()})}, 0) == SIZE_MAX &&
+                select(transfer, {SimpleOp(OpType::Rename, {alias.c_str()}, nullptr, L"new.txt")}, 0) == SIZE_MAX,
+                L"hard-linked delete and rename stay queued");
+        } else wprintf(L"[LIMIT] hard links unavailable (%lu)\n", GetLastError());
+        return 0;
+    }
     const auto bulk_id = copy(bulk, dest);
     const auto tiny_id = copy(tiny, dest);
     const auto create_id = g_ops.Submit(SimpleOp(ops::OpType::CreateTextFile, {created.c_str()}));
@@ -1289,12 +1370,59 @@ int RunSchedulerFixture(bool fail_cleanup) {
                 FileHash(source) == FileHash(remote + L"\\peer.bin"), L"both retries preserve source contents");
         }
     }
+    const auto folder = root + L"\\data", sibling = dest + L"\\data-input";
+    const auto inside = folder + L"\\source.bin", outside = sibling + L"\\config.json";
+    MakeDir(folder);
+    MakeDir(sibling);
+    Check(MakePatternFile(inside, 4096) && MakePatternFile(outside, 128), L"folder copy fixtures created");
+    pause_next.store(true);
+    const auto folder_id = copy(folder, dest);
+    Check(wait([&] { return g_ops.Status(folder_id).phase == ops::OpPhase::Paused; }), L"folder copy paused");
+    const auto before = sibling + L"\\before.txt", after = sibling + L"\\after.txt";
+    Check(MakePatternFile(before, 256), L"rename fixture created");
+    const auto original_hash = FileHash(before);
+    const auto renamed = g_ops.Submit(SimpleOp(ops::OpType::Rename, {before.c_str()}, nullptr, L"after.txt"));
+    Check(wait([&] { return FinishedTask(renamed).has_value(); }) &&
+        FinishedTask(renamed)->phase == ops::OpPhase::Completed && !Exists(before) && Exists(after) &&
+        FileHash(after) == original_hash && g_ops.Status(folder_id).phase == ops::OpPhase::Paused,
+        L"independent file rename preserves content while folder copy stays paused");
+    const HWND owner = CreateWindowExW(0, L"STATIC", L"Parallel delete fixture", 0,
+        0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+    g_ops.SetUiWindow(owner);
+    const auto permanent = SimpleOp(ops::OpType::RealDelete, {outside.c_str()});
+    const auto confirm_id = g_ops.Submit(permanent);
+    Check(wait([] { return g_ops.PendingDeleteConfirmation().has_value(); }) &&
+        g_ops.Status(folder_id).phase == ops::OpPhase::Paused && g_ops.Submit(permanent) == confirm_id,
+        L"independent delete reaches confirmation once during paused folder copy");
+    if (const auto confirmation = g_ops.PendingDeleteConfirmation())
+        g_ops.ResolveDeleteConfirmation(confirmation->token, false);
+    Check(wait([&] { return FinishedTask(confirm_id).has_value(); }) && Exists(outside),
+        L"declining independent delete preserves the file");
+    g_ops.SetUiWindow(nullptr);
+    if (owner) DestroyWindow(owner);
+    const auto recycle = g_ops.Submit(SimpleOp(ops::OpType::RecycleDelete, {outside.c_str()}));
+    const bool recycled = recycle != confirm_id && wait([&] { return FinishedTask(recycle).has_value(); }) &&
+        !Exists(outside) && FinishedTask(recycle)->phase == ops::OpPhase::Completed;
+    Check(recycled && g_ops.Status(folder_id).phase == ops::OpPhase::Paused,
+        L"sibling file recycled during paused folder copy");
+    const auto remove = SimpleOp(ops::OpType::RealDelete, {inside.c_str()});
+    const auto deferred = g_ops.Submit(remove);
+    Check(deferred && g_ops.Submit(remove) == deferred, L"repeated delete returns the queued task");
+    Sleep(100);
+    Check(!FinishedTask(deferred) && Exists(inside), L"source subtree deletion stays queued");
+    Check(g_ops.CancelTask(folder_id) && wait([] { return !g_ops.HasPendingFileOperations(); }),
+        L"cancelling folder copy releases pending delete");
+    if (recycled) {
+        Check(wait([] { return g_ops.CanUndo(); }) && g_ops.Undo() &&
+            wait([&] { return Exists(outside) && !g_ops.HasPendingFileOperations(); }) && FileSize(outside) == 128,
+            L"parallel recycle retains undo");
+    }
     g_ops.Stop();
     return 0;
 }
 
-int TestOperationScheduler(bool fail_cleanup) {
-    const int result = RunSchedulerFixture(fail_cleanup);
+int TestOperationScheduler(bool fail_cleanup, bool routing_only) {
+    const int result = RunSchedulerFixture(fail_cleanup, routing_only);
     if (result) return result;
     return g_fail ? 1 : 0;
 }
@@ -1796,8 +1924,8 @@ int RunOpsTests(int argc, wchar_t** argv) {
     }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--filter") {
         const std::wstring filter = argv[2];
-        if (filter == L"scheduler" || filter == L"scheduler-cleanup-failure")
-            return TestOperationScheduler(filter == L"scheduler-cleanup-failure");
+        if (filter == L"scheduler" || filter == L"scheduler-cleanup-failure" || filter == L"scheduler-routing")
+            return TestOperationScheduler(filter == L"scheduler-cleanup-failure", filter == L"scheduler-routing");
         if (filter == L"terminal-arguments") return RunTerminalArgumentTests();
         if (filter == L"case-sensitive-transfer") return RunCaseSensitiveTransferRegressions();
         if (filter == L"batch-replacement") return RunBatchReplacementRegressions();

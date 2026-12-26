@@ -149,7 +149,7 @@ void MainRenderer::DrawSidebar(const WindowViewModel& vm, const D2D1_RECT_F& rec
         painter_.FillRoundedRect(home, theme.radius_control * scale_, home_fill);
     const bool home_rail = SidebarRailLayout(NavigationWidth(rect.right), scale_);
     const float home_icon_size = (home_rail ? 20 : 16) * scale_;
-    const float home_icon_left = home_rail ? (home.left + home.right - home_icon_size) * 0.5f : home.left + 10 * scale_;
+    const float home_icon_left = HomeIconCenterX(home, home_rail, scale_) - home_icon_size * 0.5f;
     const float home_icon_top = (home.top + home.bottom - home_icon_size) * 0.5f;
     const auto home_icon = D2D1::RectF(home_icon_left, home_icon_top,
         home_icon_left + home_icon_size, home_icon_top + home_icon_size);

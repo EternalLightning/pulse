@@ -595,6 +595,77 @@ void TestTargetSession() {
     DestroyWindow(window);
 }
 
+void TestVolumeFeedback() {
+    using namespace pulse::ui;
+    const auto root = std::filesystem::current_path().wstring();
+    constexpr DWORD both = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    Check(!LocalDropVolume({root, L"\\\\?\\" + root}).empty(),
+        L"existing plain and extended paths resolve to one local device");
+    Check(OnLocalDropDevice(LR"(\Device\HarddiskVolume1)", LR"(\Device\HarddiskVolume1\dir)") &&
+          !OnLocalDropDevice(LR"(\Device\HarddiskVolume1)", LR"(\Device\HarddiskVolume12\mounted)") &&
+          !OnLocalDropDevice(LR"(\Device\Mup)", LR"(\Device\Mup\server\share)") &&
+          !OnLocalDropDevice(LR"(\??\D:\alias)", LR"(\??\D:\alias\folder)") &&
+          !OnLocalDropDevice(LR"(\Device\Volume{abc})", LR"(\Device\Volume{abc}\cloud)"),
+          L"mounted volumes, mapped providers, substituted drives and cloud devices cannot confirm a move");
+    Check(LocalDropVolume({LR"(\\host\share\a)", LR"(\\host\share\b)"}).empty() &&
+          LocalDropVolume({L"X:relative"}).empty() &&
+          LocalDropVolume({root, root + L"\\missing-drop-volume-test-item"}).empty(),
+        L"UNC, relative and unresolved sources never establish a shared local volume");
+    for (bool reverse : {false, true}) {
+        std::vector<std::wstring> paths{LR"(D:\source\a)", LR"(E:\source\b)"};
+        if (reverse) std::swap(paths[0], paths[1]);
+        paths.emplace_back(LR"(D:\target)");
+        Check(ComputeDropEffect(0, !LocalDropVolume(paths).empty(), both) == DROPEFFECT_COPY,
+              L"mixed sources copy to D regardless of order");
+    }
+    Check(ComputeDropEffect(0, false, both, DROPEFFECT_MOVE) == DROPEFFECT_MOVE &&
+          ComputeDropEffect(0, false, both, both) == DROPEFFECT_COPY &&
+          ComputeDropEffect(MK_SHIFT, false, both, DROPEFFECT_COPY) == DROPEFFECT_MOVE &&
+          ComputeDropEffect(0, false, both | DROPEFFECT_LINK, DROPEFFECT_LINK) == DROPEFFECT_LINK &&
+          ComputeDropEffect(MK_CONTROL | MK_SHIFT, false, both | DROPEFFECT_LINK) == DROPEFFECT_LINK,
+          L"explicit source preferences and modifiers take precedence over an unknown volume");
+
+    WindowDropTarget* target = nullptr;
+    std::vector<std::function<bool()>> work;
+    std::wstring destination = root;
+    const auto resolve = [&](const auto& paths, POINT, DWORD keys, DWORD allowed, DWORD preferred) {
+        const bool same = target->SameDropVolume(paths, destination,
+            [&](auto task) { work.push_back(std::move(task)); });
+        return ComputeDropEffect(keys, same, allowed, preferred);
+    };
+    DropTargetCallbacks cb;
+    cb.drag_over = resolve;
+    cb.drop = resolve;
+    target = new WindowDropTarget(nullptr, std::move(cb));
+    auto* data = FileDataObject::Create({root});
+    const auto enter = [&] {
+        work.clear();
+        DWORD effect = both;
+        target->DragEnter(data, 0, {}, &effect);
+        return effect == DROPEFFECT_COPY && work.size() == 2;
+    };
+    DWORD effect = both;
+    const bool late = enter() && work[0]() && work[1]();
+    target->Drop(data, 0, {}, &effect);
+    Check(late && effect == DROPEFFECT_COPY, L"late volume completion cannot silently upgrade a displayed copy");
+    Check(enter() && work[0]() && work[1]() && target->RefreshDragFeedback() == DROPEFFECT_MOVE &&
+          work.size() == 2, L"confirmed same-volume feedback reuses both probes");
+    destination = root + L"\\other";
+    Check(target->RefreshDragFeedback() == DROPEFFECT_COPY && work.size() == 3,
+          L"changing target invalidates only the destination probe");
+    target->DragLeave();
+    Check(work.size() == 3 && !work.back()(), L"leaving cancels the pending volume probe");
+    destination = root;
+    auto* changed = FileDataObject::Create({root, LR"(\\host\share\file)"});
+    const bool confirmed = enter() && work[0]() && work[1]() && target->RefreshDragFeedback() == DROPEFFECT_MOVE;
+    effect = both;
+    target->Drop(changed, 0, {}, &effect);
+    Check(confirmed && effect == DROPEFFECT_COPY, L"changed final HDROP cannot reuse the previous source volume");
+    changed->Release();
+    data->Release();
+    target->Release();
+}
+
 int wmain(int argc, wchar_t** argv) {
     using namespace pulse::ui;
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -623,12 +694,15 @@ int wmain(int argc, wchar_t** argv) {
         wprintf(L"drag/drop Shell compatibility: %d passed, %d failed\n", passed, failed);
         return failed ? 1 : 0;
     }
-    TestDragPreparation();
+    const bool effects_only = argc == 2 && wcscmp(argv[1], L"--effects-only") == 0;
+    if (!effects_only) TestDragPreparation();
     if (argc > 1 && wcscmp(argv[1], L"--drag-out") == 0) {
         OleUninitialize();
         wprintf(L"drag/drop preparation: %d passed, %d failed\n", passed, failed);
         return failed ? 1 : 0;
     }
+    testing::SetShellIdListRenderer(FailedRenderer);
+    TestVolumeFeedback();
     const DWORD both = DROPEFFECT_COPY | DROPEFFECT_MOVE;
     for (DWORD preference : {DWORD(0), DWORD(DROPEFFECT_COPY), DWORD(DROPEFFECT_MOVE), both,
                              DWORD(DROPEFFECT_COPY | DROPEFFECT_LINK)}) {
@@ -640,8 +714,8 @@ int wmain(int argc, wchar_t** argv) {
             bool observed = true;
             DropTargetCallbacks callbacks;
             auto compute = [&](const auto& paths, POINT, DWORD state, DWORD allowed, DWORD preferred) {
-                observed = observed && allowed == both && preferred == preference;
-                return ComputeDropEffect(state, paths.front(), L"C:\\target", allowed, preferred);
+                observed = observed && allowed == both && preferred == preference && paths.size() == 1;
+                return ComputeDropEffect(state, true, allowed, preferred);
             };
             callbacks.drag_over = [&](const auto& p, POINT pt, DWORD k, DWORD a, DWORD pref) {
                 ++overs; return compute(p, pt, k, a, pref);
@@ -679,16 +753,16 @@ int wmain(int argc, wchar_t** argv) {
               L"drop entry points reject null effect pointers");
         target->Release(); entering->Release(); dropped->Release();
     }
-    Check(ComputeDropEffect(0, L"C:\\a", L"D:\\b", both) == DROPEFFECT_COPY, L"cross-volume default copies");
-    Check(ComputeDropEffect(MK_CONTROL, L"C:\\a", L"C:\\b", DROPEFFECT_MOVE) == DROPEFFECT_MOVE,
+    Check(ComputeDropEffect(0, false, both) == DROPEFFECT_COPY, L"cross-volume default copies");
+    Check(ComputeDropEffect(MK_CONTROL, true, DROPEFFECT_MOVE) == DROPEFFECT_MOVE,
           L"source allowed mask constrains modifiers");
     for (DWORD allowed : {DWORD(DROPEFFECT_COPY), DWORD(DROPEFFECT_MOVE)}) {
         auto* data = new PreferringDataObject(DROPEFFECT_MOVE);
         bool observed = true;
         DropTargetCallbacks callbacks;
         const auto constrained = [&](const auto& paths, POINT, DWORD keys, DWORD mask, DWORD preferred) {
-            observed = observed && mask == allowed;
-            return ComputeDropEffect(keys, paths.front(), L"C:\\target", mask, preferred);
+            observed = observed && mask == allowed && paths.size() == 1;
+            return ComputeDropEffect(keys, true, mask, preferred);
         };
         callbacks.drag_over = constrained;
         callbacks.drop = constrained;
@@ -704,6 +778,8 @@ int wmain(int argc, wchar_t** argv) {
     Check(!pulse::ops::PreferredEffectIsCut(both), L"COPY|MOVE clipboard preference never deletes originals");
     Check(!pulse::ops::PreferredEffectIsCut(DROPEFFECT_COPY), L"COPY is not a clipboard cut");
     Check(!pulse::ops::PreferredEffectIsCut(0), L"absent preference is not a clipboard cut");
+    Check(testing::WaitForShellIdListWorker(2000), L"optional Shell format worker finishes");
+    testing::SetShellIdListRenderer(nullptr);
     OleUninitialize();
     wprintf(L"drag/drop: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

@@ -15,21 +15,17 @@
 namespace pulse {
 
 static void RefreshDuplicateGroupViews(AppState& s) {
-    constexpr size_t kMaxGroups = 80, kMaxFiles = 40;
     auto snapshot = std::make_shared<ui::DuplicateGroupList>();
     const auto& groups = s.duplicateScan.groups;
-    const size_t count = std::min(groups.size(), kMaxGroups);
-    snapshot->reserve(count);
-    for (size_t g = 0; g < count; ++g) {
-        const auto& group = groups[g];
+    snapshot->reserve(groups.size());
+    for (const auto& group : groups) {
         auto& view = snapshot->emplace_back();
         wchar_t title[128]{};
         swprintf_s(title, l10n::Get(l10n::StringId::DupGroupFormat).c_str(),
             format::ByteSize(group.size).c_str(), static_cast<int>(group.files.size()));
         view.title = title;
-        const auto files = std::min(group.files.size(), kMaxFiles);
-        view.files.reserve(files);
-        for (size_t f = 0; f < files; ++f) {
+        view.files.reserve(group.files.size());
+        for (size_t f = 0; f < group.files.size(); ++f) {
             const auto& file = group.files[f];
             const FILETIME time{static_cast<DWORD>(file.modified), static_cast<DWORD>(file.modified >> 32)};
             view.files.push_back({file.name, file.path, file.path + L"  " + format::LocalFileTime(time),
@@ -102,36 +98,51 @@ void PopulateDuplicateSettings(AppState& s, ui::WindowViewModel& vm) {
         swprintf_s(speed, l10n::Get(l10n::StringId::DupFilesPerSecFormat).c_str(), files_per_second.c_str());
     }
     vm.dup_speed = speed;
-    if (!scan.scanning && scan.completed) {
-        if (scan.groups.empty() &&
-            scan.error == ERROR_SUCCESS)
-            vm.dup_empty = l10n::Get(l10n::StringId::DupNoResults);
-        if (scan.truncated)
-            vm.dup_empty = l10n::Get(l10n::StringId::DupTruncated);
-        if (scan.error != ERROR_SUCCESS &&
-            scan.error != ERROR_CANCELLED) {
+    vm.dup_empty.clear();
+    if (scan.scanning && !scan.groups.empty()) {
+        vm.dup_empty = l10n::Pick(L"扫描中，分组尚未完成。", L"Scanning. Groups may still change.");
+    } else if (scan.completed) {
+        if (scan.error == ERROR_CANCELLED) {
+            vm.dup_empty = l10n::Pick(L"扫描已取消，分组可能不完整。请重新扫描后再回收。",
+                L"Scan cancelled. Groups may be incomplete. Scan again to recycle files.");
+        } else if (scan.error != ERROR_SUCCESS) {
             wchar_t error[64]{};
             swprintf_s(error, l10n::Get(l10n::StringId::ErrorCodeFormat).c_str(),
                        scan.error);
-            vm.dup_empty = error;
+            vm.dup_empty = std::wstring(error) + l10n::Pick(L"。扫描未完成，请重新扫描后再回收。",
+                L". Scan incomplete. Scan again to recycle files.");
+        } else if (scan.truncated) {
+            vm.dup_empty = l10n::Pick(L"已达扫描上限，结果已截断。未完成的分组已排除。",
+                L"Scan limit reached. Results are truncated. Incomplete groups were excluded.");
+        } else if (scan.groups.empty()) {
+            vm.dup_empty = l10n::Get(l10n::StringId::DupNoResults);
         }
     }
-    if (s.dup_view_epoch != scan.result_epoch ||
+    if (scan.skipped_cloud) {
+        if (!vm.dup_empty.empty()) vm.dup_empty += L" ";
+        vm.dup_empty += l10n::Pick(L"已跳过 ", L"Skipped ");
+        vm.dup_empty += format::GroupedInt(scan.skipped_cloud);
+        vm.dup_empty += l10n::Pick(L" 个未下载的云端项目。",
+            scan.skipped_cloud == 1 ? L" online-only item." : L" online-only items.");
+    }
+    if (!s.dup_view_cache || s.dup_view_epoch != scan.result_epoch ||
         s.dup_view_language != s.appPrefs.language) {
         RefreshDuplicateGroupViews(s);
     }
     vm.dup_groups = s.dup_view_cache;
-    const size_t extras = scan.scanning ? 0 : scan.ExtraCount();
+    vm.dup_result_epoch = scan.result_epoch;
+    vm.dup_can_recycle = scan.CanRecycle();
+    const size_t extras = vm.dup_can_recycle ? scan.ExtraCount() : 0;
     vm.dup_show_delete_all = extras > 0;
-    if (extras) vm.dup_delete_all = l10n::Get(l10n::StringId::DupDeleteAllExtras) +
-        L" (" + format::GroupedInt(extras) + L")";
+    if (extras) vm.dup_delete_all = std::wstring(l10n::Pick(L"回收全部多余副本", L"Recycle all extras")) +
+        L" (" + format::GroupedInt(extras) + L")…";
 }
 
 void PersistDuplicateScanPrefs(AppState& s) {
     s.appPrefs.duplicate_scan_scope = static_cast<int>(s.duplicateScan.scope);
     s.appPrefs.duplicate_scan_folder = s.duplicateScan.folder_path;
     s.appPrefs.duplicate_scan_drive = s.duplicateScan.drive_root;
-    s.appPrefs.Save();
+    s.appPrefs.ScheduleSave(GetTickCount64());
 }
 
 void RequestDuplicateVolumeCache(AppState& s, bool force) {
@@ -156,6 +167,7 @@ void ApplyDuplicateVolumeCache(AppState& s, std::vector<index::VolumeInfo> volum
 
 void StartDuplicateScan(AppState& s) {
     auto& session = s.duplicateScan;
+    if (session.scanning) return;
     if (session.scope == app::DuplicateScanScope::AllFixed && s.dup_volume_cache.empty()) {
         RequestDuplicateVolumeCache(s, true);
         return;
@@ -195,29 +207,34 @@ void StartDuplicateScan(AppState& s) {
 }
 
 void CancelDuplicateScan(AppState& s) {
+    auto& session = s.duplicateScan;
+    if (!session.scanning) return;
     s.duplicateSearch.Cancel();
-    s.duplicateScan.scanning = false;
+    ++session.generation;
+    session.scanning = false;
+    session.completed = true;
+    session.error = ERROR_CANCELLED;
+    ++session.result_epoch;
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
 
-void RecycleDuplicateGroup(AppState& s, size_t group) {
-    auto paths = s.duplicateScan.FilesToDelete(group);
-    if (paths.empty()) return;
+static void SubmitDuplicateRecycle(AppState& s, size_t group) {
     ops::OpRequest req;
+    req.duplicate_batch = s.duplicateScan.PrepareRecycle(group);
+    if (!req.duplicate_batch) return;
     req.type = ops::OpType::RecycleDelete;
     req.delete_origin = ops::DeleteOrigin::Duplicates;
-    req.sources = std::move(paths);
+    for (const auto& set : req.duplicate_batch->groups)
+        for (const auto& file : set.extras) req.sources.push_back(file.path);
     s.ops.Submit(std::move(req));
 }
 
+void RecycleDuplicateGroup(AppState& s, size_t group) {
+    if (group < s.duplicateScan.groups.size()) SubmitDuplicateRecycle(s, group);
+}
+
 void RecycleAllDuplicateExtras(AppState& s) {
-    auto paths = s.duplicateScan.AllFilesToDelete();
-    if (paths.empty()) return;
-    ops::OpRequest req;
-    req.type = ops::OpType::RecycleDelete;
-    req.delete_origin = ops::DeleteOrigin::Duplicates;
-    req.sources = std::move(paths);
-    s.ops.Submit(std::move(req));
+    SubmitDuplicateRecycle(s, SIZE_MAX);
 }
 
 void OpenDuplicateLocation(AppState& s, size_t group, size_t file) {

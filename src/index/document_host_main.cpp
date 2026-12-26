@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "document_protocol.h"
+#include "../common/content_file.h"
 #include "document_filter.h"
 #include "office_ooxml.h"
 #include "pdfium_text.h"
@@ -33,17 +34,12 @@ DWORD Extract(const std::wstring& path, uint64_t maximum_bytes, std::wstring& bo
               bool& began, HANDLE output, HANDLE ready) {
     // Keep the checked file stable while OPC/IFilter reopen it by name. File
     // access itself is inside the parent's cancellation and timeout boundary.
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    BY_HANDLE_FILE_INFORMATION info{};
+    HANDLE file = pulse::text::OpenLocalContentFile(path.c_str(), FILE_SHARE_READ, info);
     if (file == INVALID_HANDLE_VALUE) return GetLastError();
     struct File { HANDLE value; ~File() { CloseHandle(value); } } owner{file};
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file, &info)) return GetLastError();
     if (pulse::index::document::QueryFileVersion(file, info, begin.version)) begin.flags = 1;
     if (!pulse::index::document::FallbackSourceMatches(request, begin)) return ERROR_FILE_INVALID;
-    constexpr DWORD unavailable = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
-        FILE_ATTRIBUTE_OFFLINE | 0x00040000 | 0x00400000;
-    if (info.dwFileAttributes & unavailable) return ERROR_FILE_OFFLINE;
     const uint64_t file_bytes = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
     if (file_bytes > (std::min)(maximum_bytes, pulse::index::document::kMaximumFileBytes)) return ERROR_FILE_TOO_LARGE;
     began = true;

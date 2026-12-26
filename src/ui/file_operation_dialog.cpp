@@ -81,6 +81,25 @@ ConfirmDialogSpec BuildDeleteConfirmationSpec(const ops::DeleteConfirmation& con
     spec.danger = true;
     spec.cancel_is_default = true;
     spec.fit_to_work_area = true;
+    if (pending->plan.duplicate_groups) {
+        const auto& plan = pending->plan;
+        spec.title = l10n::Pick(L"回收重复文件", L"Recycle duplicates");
+        spec.confirm_text = l10n::Pick(L"移入回收站", L"Move to Recycle Bin");
+        wchar_t message[256]{};
+        swprintf_s(message, l10n::Pick(L"将 %zu 个多余文件移入回收站？涉及 %zu 组，共 %s。",
+            L"Move %zu extra files from %zu group(s) to the Recycle Bin (%s total)?"),
+            plan.targets.size(), plan.duplicate_groups, format::ByteSize(plan.duplicate_bytes).c_str());
+        spec.message = message;
+        if (!plan.duplicate_skipped.empty()) spec.message += L"\n" + plan.duplicate_skipped;
+        for (const auto& target : plan.targets) {
+            if (spec.rows.size() == 5) break;
+            spec.rows.push_back({SummarizeOperationPath(target.path), true});
+        }
+        if (plan.targets.size() > spec.rows.size())
+            spec.note = l10n::Format(I::DeleteMoreFormat,
+                static_cast<unsigned long long>(plan.targets.size() - spec.rows.size()));
+        return spec;
+    }
     spec.message = l10n::Get(I::DeleteIrreversible);
     uint64_t permanent = 0, recyclable = 0;
     for (const auto& target : pending->plan.targets) {

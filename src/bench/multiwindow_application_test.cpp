@@ -300,7 +300,7 @@ POINT FindDropPoint(AppState& state, const std::function<bool(const ui::HitTestR
 }
 bool IsContentDrop(const ui::HitTestResult& hit) {
     return hit.region == ui::HitTestResult::Row || hit.region == ui::HitTestResult::Pane ||
-        hit.region == ui::HitTestResult::PaneEmptyNewFolder;
+        hit.region == ui::HitTestResult::PaneEmptyNewFolder || hit.region == ui::HitTestResult::PaneEmptyNewMenu;
 }
 app::LayoutTab* AddLoadedTab(AppState& state, const std::wstring& path) {
     auto& layout = state.window_tabs.NewTab(path);
@@ -373,6 +373,37 @@ int RunHomeInteractionChecks() {
         "native New fixture loads its isolated destination");
     ShowWindow(primary, SW_SHOWNOACTIVATE);
     Pump();
+    auto arrow = FindDropPoint(state, [](const auto& hit) {
+        return hit.region == ui::HitTestResult::PaneEmptyNewMenu;
+    });
+    bool split_menu = false;
+    if (arrow.x != -2147483647L) {
+        ScreenToClient(primary, &arrow);
+        const auto timeout = GetTickCount64() + 12000;
+        menu_timer_action = [&] {
+            if (!state.menu || !state.menu->IsOpen()) return;
+            bool folder_item = false, file_item = false, text_item = false, native_item = false;
+            for (const auto& item : ui::FluentMenuTestPeer::Items(*state.menu)) {
+                folder_item |= item.command == app::CmdNewFolder;
+                file_item |= item.command == app::CmdNewFile;
+                text_item |= item.command == app::CmdNewTextFile;
+                native_item |= item.command >= app::CmdShellComBase;
+            }
+            split_menu = folder_item && file_item && text_item && native_item;
+            if (split_menu || GetTickCount64() >= timeout) state.menu->Dismiss();
+        };
+        const UINT_PTR split_timer = SetTimer(nullptr, 0, 50, MenuTimer);
+        if (split_timer) {
+            const LPARAM point = MAKELPARAM(arrow.x, arrow.y);
+            SendMessageW(primary, WM_LBUTTONDOWN, MK_LBUTTON, point);
+            SendMessageW(primary, WM_LBUTTONUP, 0, point);
+            KillTimer(nullptr, split_timer);
+        }
+        menu_timer_action = {};
+    }
+    Check(split_menu && std::filesystem::is_empty(root / L"folder"),
+        "empty folder arrow opens built-in and native New items and dismissal creates nothing");
+    state.context_menu.InvalidateCaches();
     wchar_t template_path[32768]{};
     DWORD template_path_bytes = sizeof(template_path);
     const auto template_value = RegGetValueW(HKEY_CLASSES_ROOT,
@@ -435,6 +466,11 @@ int RunHomeInteractionChecks() {
     std::printf("[DIAG] native Word template bytes: expected=%zu actual=%zu, template_read=%d created=%d\n",
         template_contents.size(), created_contents.size(), template_read ? 1 : 0, word_created ? 1 : 0);
     Check(contents_match, "the created Word document matches the registered ShellNew template byte for byte");
+    Check(word_created && Wait([&] {
+        return state.renameIndex >= 0 && IsWindow(state.hwndRenameEdit) &&
+            fs::NormalizePath(state.renameEditPath) == fs::NormalizePath(created_document.wstring());
+    }), "native New opens inline rename for exactly the newly created Word document");
+    if (state.renameIndex >= 0) HideRenameOverlay(state, false);
     NavigateTo(state, app::MakeHomePath());
     bool home_menu = false;
     menu_timer_action = [&] {

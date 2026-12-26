@@ -41,6 +41,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <wrl/implements.h>
 #include <algorithm>
 #include <cstdio>
 #include <atomic>
@@ -732,8 +733,36 @@ HRESULT BuildCtxMenu(const CtxSessionData& d, IContextMenu** out_menu, HMENU* ou
     return S_OK;
 }
 
+// The native New handler reports the actual, collision-resolved name through its site.
+class NewMenuSite final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IServiceProvider, INewMenuClient> {
+public:
+    HRESULT STDMETHODCALLTYPE QueryService(REFGUID service, REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        return service == SID_SNewMenuClient ? QueryInterface(iid, out) : E_NOINTERFACE;
+    }
+
+    HRESULT STDMETHODCALLTYPE IncludeItems(NMCII_FLAGS* flags) override {
+        if (!flags) return E_POINTER;
+        *flags = NMCII_ITEMS | NMCII_FOLDERS;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE SelectAndEditItem(PCIDLIST_ABSOLUTE item, NMCSAEI_FLAGS flags) override {
+        if (!item || !(flags & NMCSAEI_EDIT)) return S_FALSE;
+        PWSTR path = nullptr;
+        const HRESULT hr = SHGetNameFromIDList(item, SIGDN_FILESYSPATH, &path);
+        if (SUCCEEDED(hr)) created_path = path;
+        CoTaskMemFree(path);
+        return hr;
+    }
+
+    std::wstring created_path;
+};
+
 void CtxInvoke(const CtxSessionData& d, IContextMenu* menu, UINT id_first,
-               uint32_t invoke_req_id, uint32_t item_id) {
+               uint32_t invoke_req_id, uint32_t item_id, bool native_new = false) {
     if (!menu || item_id < id_first) {
         SendDone(invoke_req_id, E_INVALIDARG, false, l10n::Get(l10n::StringId::ShellContextInvokeFailed).c_str());
         return;
@@ -747,7 +776,23 @@ void CtxInvoke(const CtxSessionData& d, IContextMenu* menu, UINT id_first,
     info.lpVerbW = MAKEINTRESOURCEW(item_id - id_first);
     info.lpDirectoryW = dir.empty() ? nullptr : dir.c_str();
     info.nShow = SW_SHOWNORMAL;
+    Microsoft::WRL::ComPtr<IObjectWithSite> target;
+    Microsoft::WRL::ComPtr<NewMenuSite> site;
+    if (native_new && SUCCEEDED(menu->QueryInterface(IID_PPV_ARGS(&target)))) {
+        site = Microsoft::WRL::Make<NewMenuSite>();
+        if (site && FAILED(target->SetSite(static_cast<IServiceProvider*>(site.Get())))) site.Reset();
+    }
     const HRESULT hr = menu->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&info));
+    if (site) target->SetSite(nullptr);
+    if (SUCCEEDED(hr) && site && !site->created_path.empty()) {
+        PayloadWriter result;
+        result.PutU32(static_cast<uint32_t>(hr));
+        result.PutU32(0);
+        result.PutString(L"");
+        result.PutString(site->created_path);
+        SendMsg(RSP_DONE, invoke_req_id, result.data());
+        return;
+    }
     const bool cancelled = hr == E_ABORT || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ||
         hr == COPYENGINE_E_USER_CANCELLED;
     SendDone(invoke_req_id, hr, cancelled,
@@ -888,7 +933,8 @@ DWORD HandlerWorkerThreadImpl(LPVOID param) {
 #endif
                 if (w->slot.menu && pulse::shell::FindItemId(w->items, inv->item_id,
                         inv->verb, inv->text, w->id_first, w->id_last))
-                    CtxInvoke(d, w->slot.menu, w->id_first, inv->invoke_req_id, inv->item_id);
+                    CtxInvoke(d, w->slot.menu, w->id_first, inv->invoke_req_id, inv->item_id,
+                        pulse::ipc::IsNativeNewMenuHandler(w->desc.clsid_text));
                 else
                     SendDone(inv->invoke_req_id, E_INVALIDARG, false,
                              l10n::Get(l10n::StringId::ShellContextInvokeFailed).c_str());

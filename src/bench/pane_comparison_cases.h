@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "../fs/cloud_state.h"
+#include <chrono>
 
 namespace {
 int CheckPaneComparison(pulse::AppState& s) {
@@ -34,6 +36,25 @@ int CheckPaneComparison(pulse::AppState& s) {
         cancelled = true;
         check(fs::ComparePaneSnapshots({x, y}, {}, true, cancelled).sides[0].rows.empty(),
             "pre-cancelled content comparison returns no partial rows");
+    }
+    {
+        constexpr DWORD attributes[] = {FILE_ATTRIBUTE_OFFLINE, fs::kAttrRecallOnOpen,
+            fs::kAttrPinned | fs::kAttrRecallOnDataAccess, 0, fs::kAttrPinned};
+        auto x = std::make_shared<std::vector<fs::DirEntry>>(std::size(attributes));
+        for (size_t i = 0; i < x->size(); ++i) (*x)[i].name = std::to_wstring(i);
+        auto y = std::make_shared<std::vector<fs::DirEntry>>(*x);
+        for (size_t i = 0; i < y->size(); ++i) {
+            (*y)[i].attrs = attributes[i];
+            (*y)[i].size = 1;
+        }
+        (*x)[3].cloud_recall = true;
+        const std::atomic_bool cancelled = false;
+        const auto content = fs::ComparePaneSnapshots({x, y}, {}, true, cancelled);
+        const auto metadata = fs::ComparePaneSnapshots({x, y}, {}, false, cancelled);
+        check(content.unverified == 4 && content.differences == 1 &&
+            content.sides[0].rows == std::vector<D>{D::Unverified, D::Unverified, D::Unverified,
+                D::Unverified, D::Content} && metadata.differences == 5,
+            "content comparison leaves offline, recall and pinned-with-recall files unverified even at unequal sizes");
     }
     const auto output = files::absolute(L"bench_data/pane-comparison");
     const auto root = output / (std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
@@ -76,12 +97,18 @@ int CheckPaneComparison(pulse::AppState& s) {
         return false;
     };
     check(has(app::CmdCompareMetadata) && has(app::CmdCompareContent), "both comparison modes are reachable from Split");
-    const auto wait = [&] {
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](Clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    const auto wait = [&](double* apply_ms = nullptr) {
         const auto deadline = GetTickCount64() + 5000;
         while (GetTickCount64() < deadline) {
             MSG message{};
             if (PeekMessageW(&message, s.hwnd, WM_PANE_TOOLS_RESULT, WM_PANE_TOOLS_RESULT, PM_REMOVE)) {
+                const auto start = Clock::now();
                 ApplyPaneToolsResults(s, message.wParam);
+                if (apply_ms) *apply_ms += elapsed(start);
                 if (a.comparison && b.comparison) return true;
             } else {
                 MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_POSTMESSAGE, 0);
@@ -233,6 +260,75 @@ int CheckPaneComparison(pulse::AppState& s) {
     DispatchMenuCommand(s, app::CmdCompareContent);
     DispatchMenuCommand(s, app::CmdCompareClear);
     check(!BuildCommandContext(s).comparing_panes, "explicit cancellation clears pending comparison");
+    {
+        const auto old_a = a.snapshot, old_b = b.snapshot;
+        auto x = std::make_shared<std::vector<fs::DirEntry>>(20'000);
+        for (size_t i = 0; i < x->size(); ++i) {
+            auto& row = (*x)[i];
+            row.name = std::to_wstring(i) + (i % 5 == 3 ? L".log" : L".txt");
+            if (i % 5 == 1) row.is_reparse = true;
+            if (i % 5 == 2) row.attrs = FILE_ATTRIBUTE_HIDDEN;
+        }
+        auto y = std::make_shared<std::vector<fs::DirEntry>>(*x);
+        for (size_t i = 0; i < y->size(); ++i) if (i % 5 != 4) (*y)[i].size = 1;
+        a.ClearSelection();
+        a.filter_text.clear();
+        a.group_mode = ui::GroupMode::Type;
+        a.show_hidden_files = false;
+        a.SetSnapshot(x);
+        b.SetSnapshot(y);
+        DispatchMenuCommand(s, app::CmdCompareMetadata);
+        check(wait(), "large metadata comparison reaches the live panes");
+        DispatchMenuCommand(s, app::CmdCompareDifferencesOnly);
+        ui::PaneViewModel grouped;
+        app::FillPaneViewModel(grouped, *layout->panes[0], &s.places);
+        const auto& groups = grouped.date_groups;
+        check(groups && groups->size() == 2 && grouped.EntryCount() == 12'000,
+            "unverified rows remain in the filtered view, while hidden and equal rows are absent");
+        if (a.comparison && groups && groups->size() == 2) {
+            const int log = (*groups)[0].label == L".log" ? 0 : 1;
+            a.file_groups.Set(groups, log, true, 1000, false);
+            const auto before = Clock::now();
+            std::vector<int> matches;
+            app::CollectFilterMatches(a, &s.places, matches);
+            std::erase_if(matches, [&](int index) { return !fs::IsDifference(a.comparison->rows[index]); });
+            a.SelectIndices(matches);
+            if (a.selected_index >= 0) EnsureRowVisible(s, a, a.selected_index, true);
+            const double baseline_ms = elapsed(before);
+            const auto expected = a.SelectedIndices();
+            a.ClearSelection();
+            const auto start = Clock::now();
+            DispatchMenuCommand(s, app::CmdCompareSelect);
+            double ui_ms = elapsed(start);
+            check(wait(&ui_ms) && a.SelectedCount() == 4000 && a.selected_index == 0 && a.SelectedIndices() == expected &&
+                std::all_of(a.selected.begin(), a.selected.end(), [](int index) { return index % 5 == 0; }),
+                "background selection skips collapsed, hidden, unverified and equal rows");
+            std::cout << "grouped rows=20000 before_ui_ms=" << baseline_ms << " after_ui_ms=" << ui_ms << std::endl;
+            a.ClearSelection();
+            DispatchMenuCommand(s, app::CmdCompareSelect);
+            a.file_groups.Set(groups, log, false, 1001, false);
+            check(wait() && !a.SelectedCount(), "group expansion invalidates the queued selection");
+            DispatchMenuCommand(s, app::CmdCompareSelect);
+            a.filter_text = L"*.log";
+            check(wait() && !a.SelectedCount(), "filter changes invalidate the queued selection");
+            DispatchMenuCommand(s, app::CmdCompareSelect);
+            a.SelectOnly(3);
+            check(wait() && a.SelectedCount() == 1 && a.selected_index == 3,
+                "a delayed selection cannot replace a newer manual selection");
+            a.ClearSelection();
+            DispatchMenuCommand(s, app::CmdCompareSelect);
+            ++b.navigation_revision;
+            ResetInvalidPaneTools(s);
+            check(!a.comparison && !b.comparison && !a.SelectedCount(),
+                "navigation on the opposite side cancels the outstanding selection");
+        }
+        DispatchMenuCommand(s, app::CmdCompareClear);
+        a.file_groups.Reset();
+        a.filter_text.clear();
+        a.group_mode = ui::GroupMode::None;
+        a.SetSnapshot(old_a);
+        b.SetSnapshot(old_b);
+    }
     DispatchMenuCommand(s, app::CmdCompareMetadata);
     ++b.navigation_revision;
     ResetInvalidPaneTools(s);
@@ -240,7 +336,7 @@ int CheckPaneComparison(pulse::AppState& s) {
     MSG message{};
     while (PeekMessageW(&message, s.hwnd, WM_PANE_TOOLS_RESULT, WM_PANE_TOOLS_RESULT, PM_REMOVE))
         ApplyPaneToolsResults(s, message.wParam);
-    check(!a.comparison && !b.comparison && !BuildCommandContext(s).comparing_panes,
+    check(!a.comparison && !b.comparison && !a.SelectedCount() && !BuildCommandContext(s).comparing_panes,
         "late completion after navigation cannot restore stale marks");
     {
         const auto live = b.snapshot;

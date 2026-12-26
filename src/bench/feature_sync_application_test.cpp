@@ -17,6 +17,7 @@
 #include "../common/user_storage.h"
 #include "../ui/ui_renderer_internal.h"
 #include "../ui/cloud_status.h"
+#include "../ui/drag_drop.h"
 #include "snapshot_output.h"
 #include <array>
 #include <cstdio>
@@ -184,6 +185,104 @@ int CheckNetworkSidebar(pulse::AppState& s) {
     return failures ? 1 : 0;
 }
 
+bool CheckDropTransfers(pulse::AppState& s, POINT point) {
+    using namespace pulse;
+    namespace disk = std::filesystem;
+    const auto id = L"drop-transfer-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    const auto local = disk::absolute(disk::path(L"bench_data") / id);
+    wchar_t other_path[32768]{};
+    const auto n = GetEnvironmentVariableW(L"PULSE_TEST_DROP_DEST_ROOT", other_path, ARRAYSIZE(other_path));
+    if (n >= ARRAYSIZE(other_path)) return false;
+    const disk::path other(other_path);
+    if (n && (!other.is_absolute() || other == other.root_path() || !disk::is_directory(other))) return false;
+    const auto root = n ? other / id : local;
+    if (!disk::create_directories(local)) return false;
+    if (n && !disk::create_directory(root)) {
+        disk::remove(local);
+        return false;
+    }
+    const auto volume = ui::LocalDropVolume({root.wstring()});
+    const auto other_volume = ui::LocalDropVolume({local.wstring()});
+    bool ok = !volume.empty() && !other_volume.empty() && (!n || volume != other_volume);
+    storage::OverrideDefaultRootForTesting(local.wstring());
+    ok &= s.worker.Start([](app::WorkResult) {});
+    s.ops.SetUiWindow(s.hwnd);
+    s.ops.Start([] {});
+    ui::DropTargetCallbacks cb;
+    cb.drag_over = [&](const auto& paths, POINT pt, DWORD keys, DWORD mask, DWORD pref) {
+        return ResolveDropTarget(s, paths, pt, keys, mask, pref);
+    };
+    cb.drop = [&](const auto& paths, POINT pt, DWORD keys, DWORD mask, DWORD pref) {
+        return DropExecute(s, paths, pt, keys, mask, pref);
+    };
+    s.dropTarget = new ui::WindowDropTarget(s.hwnd, std::move(cb));
+    ClientToScreen(s.hwnd, &point);
+    const POINTL screen{point.x, point.y};
+    const auto transfer = [&](const wchar_t* name, const disk::path& target, const disk::path& source,
+                              bool reverse, DWORD keys, DWORD expected) {
+        const auto dest = target / name;
+        disk::create_directory(dest);
+        ActiveTab(s)->current_path = fs::NormalizePath(dest.wstring());
+        const auto first = source / L"first.txt";
+        const auto second = local / L"second.txt";
+        std::ofstream(first) << "first";
+        std::ofstream(second) << "second";
+        std::vector<std::wstring> paths{first.wstring(), second.wstring()};
+        if (reverse) std::swap(paths[0], paths[1]);
+        auto* data = ui::FileDataObject::Create(paths);
+        constexpr DWORD both = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        DWORD effect = both;
+        s.dropTarget->DragEnter(data, keys, screen, &effect);
+        const auto until = GetTickCount64() + (expected == DROPEFFECT_MOVE ? 5000 : 250);
+        while (GetTickCount64() < until && effect == DROPEFFECT_COPY) {
+            MSG msg{};
+            while (PeekMessageW(&msg, s.hwnd, WM_HEADER_DROP_RESULT, WM_HEADER_DROP_RESULT, PM_REMOVE))
+                HandleHeaderDropResult(s);
+            effect = both;
+            s.dropTarget->DragOver(keys, screen, &effect);
+            if (effect == DROPEFFECT_COPY) MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_POSTMESSAGE);
+        }
+        const auto label = expected == DROPEFFECT_COPY ? l10n::StringId::DropCopy : l10n::StringId::DropMove;
+        const bool hover = effect == expected && s.dropBadge.starts_with(l10n::Get(label));
+        const auto before = s.ops.Status().completed_ops;
+        effect = both;
+        s.dropTarget->Drop(data, keys, screen, &effect);
+        const bool submitted = effect == expected && data->PerformedEffect() == expected;
+        data->Release();
+        const auto deadline = GetTickCount64() + 10000;
+        while (effect && GetTickCount64() < deadline && s.ops.Status().completed_ops == before)
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_POSTMESSAGE);
+        const auto status = s.ops.Status();
+        const bool copy = expected == DROPEFFECT_COPY;
+        std::string a, b;
+        std::ifstream(dest / first.filename()) >> a;
+        std::ifstream(dest / second.filename()) >> b;
+        const bool result = hover && submitted && status.completed_ops > before && status.phase == ops::OpPhase::Completed &&
+            disk::exists(first) == copy && disk::exists(second) == copy && a == "first" && b == "second";
+        std::printf("[%s] %ls hover=%d performed=%lu phase=%d\n", result ? "PASS" : "FAIL", name,
+            hover ? 1 : 0, effect, static_cast<int>(status.phase));
+        return result;
+    };
+    // The optional second drive may be under TEMP, where external drags
+    // intentionally preserve transient source files even on the same drive.
+    if (ok) ok &= transfer(L"same-volume", local, local, false, 0, DROPEFFECT_MOVE);
+    if (ok) ok &= transfer(L"ctrl-copy", local, local, false, MK_CONTROL, DROPEFFECT_COPY);
+    if (ok && n) {
+        ok &= transfer(L"cross-volume", root, local, false, 0, DROPEFFECT_COPY);
+        ok &= transfer(L"mixed", root, root, false, 0, DROPEFFECT_COPY);
+        ok &= transfer(L"reversed", root, root, true, 0, DROPEFFECT_COPY);
+    } else if (!n) {
+        std::puts("[SKIP] set PULSE_TEST_DROP_DEST_ROOT to a fixture directory on a second volume for mixed transfers");
+    }
+    s.dropTarget->Release();
+    s.dropTarget = nullptr;
+    s.worker.Stop();
+    s.ops.Stop();
+    disk::remove_all(local);
+    if (n) disk::remove_all(root);
+    return ok;
+}
+
 int CheckFileDrag(pulse::AppState& s) {
     using namespace pulse;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -235,7 +334,8 @@ int CheckFileDrag(pulse::AppState& s) {
         check(ResolveDropTarget(s, {source_file}, blank_point, MK_CONTROL | MK_SHIFT, allowed) == DROPEFFECT_LINK &&
             ignored({source_file}, file_point, MK_CONTROL | MK_SHIFT),
             "same-directory links are allowed on empty space but still reject a self drop");
-        check(ResolveDropTarget(s, {source_file}, folder_point, 0, allowed) == DROPEFFECT_MOVE &&
+        check(ResolveDropTarget(s, {source_file}, folder_point, 0, allowed) == DROPEFFECT_COPY &&
+            ResolveDropTarget(s, {source_file}, folder_point, MK_SHIFT, allowed) == DROPEFFECT_MOVE &&
             s.dropRow == 0 && !s.dropBadge.empty() && s.springRow == 0,
             "another folder still accepts the drag and displays its action");
         check(ignored({source_file}, blank_point, 0),
@@ -280,6 +380,7 @@ int CheckFileDrag(pulse::AppState& s) {
     vm.pane.filter_map = std::make_shared<const std::vector<int>>(std::vector<int>{1});
     check(bitmap_info(ui::ViewMode::Details).bmWidth == details.bmWidth && details.bmWidth > 0,
         "filtered results use the selected item's source index for the preview");
+    if (blank_point.y) check(CheckDropTransfers(s, blank_point), "OLE feedback, performed effect and disk contents agree");
     return failures ? 1 : 0;
 }
 }

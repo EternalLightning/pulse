@@ -37,6 +37,7 @@
 #include "shortcut_settings_model.h"
 #include "home_quick_access_settings_model.h"
 #include "link_creation_form.h"
+#include "file_check_form.h"
 #include "../fs/fs_enum.h"
 #include "../fs/path_error.h"
 #include "../fs/fs_snapshot.h"
@@ -723,8 +724,9 @@ struct WindowViewModel {
     unsigned settings_expanded = kSettingsDefaultExpandedMask;
     int settings_theme = 0; // system, light, dark
     bool settings_open = false;
-    int settings_page = 0; // 0 appearance, 1 search/index, 2 context, 3 about, 4 duplicates, 5 system menu, 6 files, 7 tabs, 8 startup, 9 operations, 10 shortcuts, 11 quick access, 12 create link
+    int settings_page = 0; // 0 appearance, 1 search/index, 2 context, 3 about, 4 duplicates, 5 system menu, 6 files, 7 tabs, 8 startup, 9 operations, 10 shortcuts, 11 quick access, 12 create link, 13 file verification
     LinkCreationView settings_link_creation;
+    FileCheckView settings_file_check;
     std::vector<ShortcutSettingsRow> settings_shortcuts;
     std::wstring settings_shortcut_filter;
     uint32_t settings_home_access_hidden = 0;
@@ -802,6 +804,8 @@ struct WindowViewModel {
     bool dup_skip_small_files = true;
     bool dup_scanning = false;
     bool dup_can_scan = false;
+    bool dup_can_recycle = false;
+    uint64_t dup_result_epoch = 0;
     bool dup_show_progress = false;
     bool dup_progress_indeterminate = false;
     float dup_progress_value = 0.0f;
@@ -924,6 +928,7 @@ struct HitTestResult {
         RecentFilter,
         RecentClear,
         PaneEmptyNewFolder,
+        PaneEmptyNewMenu,
         PaneEmptyRetry,
         PaneErrorGoUp,
         PaneErrorCopyDetails,
@@ -972,6 +977,7 @@ struct HitTestResult {
         SettingsNetworkRemove,
         SettingsDiagnosticsAction,
         SettingsCreateLink,
+        SettingsFileCheck,
         SettingsAboutAction,   // 0 copy info, 1 project page
         SettingsDupScope,
         SettingsDupDrive,
@@ -1062,6 +1068,9 @@ public:
     // EffectiveSidebarWidth is the content origin, including the optional tab column.
     float EffectiveSidebarWidth(float window_width) const;
     float VerticalTabsWidth(float window_width) const;
+    float VerticalTabsMaxWidthDip(float window_width) const;
+    void SetVerticalTabsWidthDip(float width) { vertical_tabs_width_dip_ = width; }
+    float StatusHeight() const { return status_height_; }
     float NavigationWidth(float window_width) const;
     D2D1_RECT_F SidebarHomeRect(float window_width) const;
     void SetSidebarWidthDip(float width) {
@@ -1436,7 +1445,8 @@ public:
     bool SettingsSwitchAnimating() const { return settings_switch_animating_; }
     bool SurfaceAnimating() const { return surface_animating_; }
     float SettingsMaxScroll(const WindowViewModel& vm, float window_w, float window_h) const;
-    std::vector<HitTestResult> SettingsControls(const WindowViewModel& vm, const D2D1_RECT_F& rect) const;
+    std::vector<HitTestResult> SettingsControls(const WindowViewModel& vm, const D2D1_RECT_F& rect,
+                                                bool include_offscreen = true) const;
     D2D1_RECT_F SettingsContentBounds(const WindowViewModel& vm, const D2D1_RECT_F& rect) const;
     bool SettingsContentTransitionPending() const { return settings_content_surface_.pending; }
     bool SettingsScrollbarGeometry(const WindowViewModel& vm, float window_w, float window_h,
@@ -1648,6 +1658,7 @@ private:
     std::unordered_map<int, ComPtr<ID2D1SvgDocument>> fluent_svgs_;
     std::unordered_set<int> fluent_svg_failed_;
     mutable TabStripScrollState tab_strip_scroll_;
+    float vertical_tabs_width_dip_ = 0;
     float vertical_tabs_height_ = 0;
     mutable TabCloseAnimation tab_close_;
     TabIndicatorAnimation tab_indicator_;
@@ -1733,7 +1744,7 @@ private:
     std::vector<ControlHoverTrack> control_hover_tracks_;
     void PruneHoverTracks();
     float TickHover(HoverTrack& track, bool hovered, float enter_ms, float exit_ms);
-    std::array<BinaryTransition, 13> settings_nav_tracks_{};
+    std::array<BinaryTransition, 14> settings_nav_tracks_{};
     float HoverOpacity(const std::wstring& key, bool hovered,
                        float enter_ms = BinaryTransition::kHoverEnterMs,
                        float exit_ms = BinaryTransition::kHoverExitMs);

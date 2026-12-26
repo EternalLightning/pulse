@@ -1862,6 +1862,7 @@ std::wstring TooltipForHover(AppState& s) {
     case R::SettingsNav: {
         if (s.hoverControlIndex == 10) return l10n::Pick(L"快捷键", L"Shortcuts");
         if (s.hoverControlIndex == 11) return l10n::Pick(L"快捷访问", L"Quick access");
+        if (s.hoverControlIndex == 13) return text(I::SettingsFileCheck);
         if (s.hoverControlIndex == 12) return text(I::SettingsCreateLink);
         const I names[]={I::SettingsGeneral,I::SettingsSearchIndex,I::SettingsContextMenu,I::SettingsAboutDiagnostics,I::SettingsDuplicates};
         return s.hoverControlIndex>=0 && s.hoverControlIndex<static_cast<int>(std::size(names)) ? text(names[s.hoverControlIndex]) : L"";

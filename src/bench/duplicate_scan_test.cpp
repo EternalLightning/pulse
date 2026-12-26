@@ -4,6 +4,8 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../app/duplicate_scan.h"
+#include "../app/duplicate_batch_builder.h"
+#include "../ops/duplicate_plan.h"
 #include <algorithm>
 
 #include <cstdio>
@@ -18,6 +20,33 @@ int failed = 0;
 void Check(bool condition, const wchar_t* name) {
     ++(condition ? passed : failed);
     wprintf(L"[%s] %s\n", condition ? L"PASS" : L"FAIL", name);
+}
+
+void TestDuplicatePlan() {
+    app::DuplicateGroup group;
+    group.keep_index = 1;
+    for (const auto* path : {L"first", L"keep", L"last"}) {
+        auto proof = std::make_shared<index::DuplicateProof>();
+        proof->file_id[0] = static_cast<uint8_t>(group.files.size() + 1);
+        group.files.push_back({path, path, 0, 0, proof});
+    }
+    const auto batch = app::BuildDuplicateBatch({&group, 1});
+    ops::DeletePlan plan;
+    for (const auto* path : {L"first", L"last"})
+        plan.targets.push_back({path, {path}, ops::DeleteDisposition::RecycleRequested, {}});
+    Check(batch && ops::MatchesDuplicatePlan(*batch, plan), L"only extras in submitted order match the batch");
+    if (!batch) return;
+    std::swap(plan.targets.front(), plan.targets.back());
+    Check(!ops::MatchesDuplicatePlan(*batch, plan), L"reject reordered recycle targets");
+    std::swap(plan.targets.front(), plan.targets.back());
+    plan.targets.front().physical_paths.front() = L"keep";
+    Check(!ops::MatchesDuplicatePlan(*batch, plan), L"reject a physical target redirected to the keeper");
+    plan.targets.front().physical_paths.front() = L"first";
+    group.files.back().proof = group.files[group.keep_index].proof;
+    const auto alias = app::BuildDuplicateBatch({&group, 1});
+    Check(!alias || !ops::MatchesDuplicatePlan(*alias, plan), L"reject keeper identity under another path");
+    plan.targets.pop_back();
+    Check(!ops::MatchesDuplicatePlan(*batch, plan), L"reject an incomplete recycle plan");
 }
 
 } // namespace
@@ -211,6 +240,46 @@ int wmain(int argc, wchar_t** argv) {
     Check(epoch.result_epoch > after_delete && epoch.groups.empty(),
           L"reset bumps the view epoch");
 
+    app::DuplicateScanSession large;
+    large.generation = 1;
+    std::vector<index::ContentHit> hits(10000, older);
+    for (size_t i = 0; i < hits.size(); ++i) {
+        hits[i].path = std::to_wstring(i);
+        hits[i].modified = i;
+    }
+    large.ApplyUpdate(progress, hits);
+    Check(large.groups.size() == 1 && large.groups.front().files.front().path == L"9999" &&
+        large.ExtraCount() == 9999, L"one complete large batch keeps the newest file");
+    Check(!large.PrepareRecycle(), L"no deletion without a scan proof");
+    app::DuplicateScanSession distinct;
+    distinct.generation = 1;
+    third.path = L"C:\\OLD.bin";
+    distinct.ApplyUpdate(progress, {older, newer, third});
+    distinct.RemoveDeleted({older.path});
+    Check(distinct.groups.size() == 1 && distinct.groups[0].files[0].path == third.path,
+        L"only the confirmed case-distinct spelling is removed");
+
+    app::DuplicateScanSession interleaved;
+    interleaved.generation = 9;
+    b.group = d.group = 4;
+    interleaved.ApplyUpdate(batch_progress, {a, b, c, d});
+    interleaved.SetKeep(0, 1);
+    interleaved.SetKeep(1, 1);
+    newer.group = 4;
+    third.modified = 100;
+    interleaved.ApplyUpdate(batch_progress, {third, newer, older});
+    Check(interleaved.groups.size() == 2 && interleaved.groups[0].files.size() == 4 &&
+        interleaved.groups[1].files.size() == 3 && interleaved.groups[0].files.front().path == third.path &&
+        interleaved.groups[0].files.at(interleaved.groups[0].keep_index).path == c.path &&
+        interleaved.groups[1].files.at(interleaved.groups[1].keep_index).path == d.path,
+        L"interleaved runs merge with the sorted prefix and preserve both keepers");
+    interleaved.RemoveDeleted({third.path, older.path, a.path, b.path, b.path});
+    Check(interleaved.groups.size() == 1 && interleaved.groups.front().id == 4 &&
+        interleaved.groups.front().files.size() == 2 &&
+        interleaved.groups.front().files.at(interleaved.groups.front().keep_index).path == d.path,
+        L"bulk completion compacts groups once and retains the unconfirmed extra");
+
+    TestDuplicatePlan();
     wprintf(L"%d passed, %d failed\n", passed, failed);
     return failed == 0 ? 0 : 1;
 }

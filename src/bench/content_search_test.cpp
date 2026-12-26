@@ -5,6 +5,7 @@
 
 #include "../index/content_search.h"
 #include "../index/content_search_client.h"
+#include "../index/content_search_protocol.h"
 #include "../common/text_decode.h"
 #include "../app/content_search_options.h"
 #include "../index/content_scope.h"
@@ -102,6 +103,7 @@ void PumpClient(index::ContentSearchClient& client, int polls,
 
 #include "content_task_enumeration_cases.h"
 #include "content_transient_error_cases.h"
+#include "duplicate_integrity_cases.h"
 
 int RunContentScopeCases() {
     const auto root = std::filesystem::path(FixtureRoot());
@@ -171,6 +173,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc > 1 && std::wstring_view(argv[1]) == L"--task-enumeration") return RunTaskEnumerationCases();
     if (argc > 1 && std::wstring_view(argv[1]) == L"--transient-errors") return RunTransientErrorCases();
+    if (argc > 1 && std::wstring_view(argv[1]) == L"--duplicate-integrity") return RunDuplicateIntegrityCases();
     const bool fixture_only = argc > 1 && std::wstring_view(argv[1]) == L"--fixture-only";
     namespace fs = std::filesystem;
     const std::wstring root = FixtureRoot();

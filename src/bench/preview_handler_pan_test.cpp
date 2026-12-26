@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../ui/preview_handler_pan.h"
+#include "../common/windows_compat.h"
 #include <cstdio>
 
 namespace pulse::ui {
@@ -237,6 +238,19 @@ struct PreviewHandlerPanTest {
         ClientToScreen(child, &scrollbar_point);
         check(!PreviewHandlerPan::CanGrabContent(host, child, scrollbar_point),
             "native scrollbars retain left-button interaction");
+        RECT viewport{};
+        GetClientRect(host, &viewport);
+        const int width = compat::SystemMetricsForDpi(SM_CXVSCROLL, compat::WindowDpi(host));
+        HWND surface = CreateWindowW(wc.lpszClassName, L"", WS_CHILD,
+            0, 0, viewport.right, viewport.bottom, host, nullptr, wc.hInstance, nullptr);
+        POINT track{viewport.right - width, viewport.bottom / 2};
+        ClientToScreen(host, &track);
+        check(surface && !PreviewHandlerPan::CanGrabContent(host, surface, track),
+            "provider-drawn vertical scrollbar keeps the press at its inner edge");
+        --track.x;
+        check(PreviewHandlerPan::CanGrabContent(host, surface, track),
+            "document immediately beside the scrollbar remains draggable");
+        DestroyWindow(surface);
         HWND button = CreateWindowW(L"BUTTON", L"Action", WS_CHILD,
             0, 0, 80, 24, child, nullptr, wc.hInstance, nullptr);
         POINT button_point{10, 10};

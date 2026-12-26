@@ -5,6 +5,7 @@
 
 // app_prefs.cpp — Persist general settings; sync 开机自启 with the Run key.
 #include "app_prefs.h"
+#include "app_prefs_save.h"
 #include "context_menu.h"
 #include "default_file_manager.h"
 #include "session.h"
@@ -18,6 +19,7 @@
 #include <shlobj.h>
 #include <cwctype>
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -60,21 +62,31 @@ std::wstring ReadStartupCommand() {
     return command;
 }
 
+enum class SaveState { Clean, Submitted, Failed, Reported, Blocked, BlockedReported };
+std::atomic<SaveState> save_state{SaveState::Clean};
+
 class AppPrefsWriter {
 public:
     bool WriteNow(const std::wstring& directory, const AppPrefs& prefs) {
         const std::lock_guard write_lock(write_mutex_);
-        uint64_t revision;
+        // Do not let an older queued snapshot run after the final save, even
+        // if the file is locked at shutdown and becomes writable later.
         {
             const std::lock_guard queue_lock(queue_mutex_);
-            revision = submitted_;
+            if (pending_ && pending_->directory == directory) pending_.reset();
         }
-        if (!Write(directory, prefs)) return false;
-        // A successful synchronous save replaces a pending snapshot of this file.
+        const bool saved = Write(directory, prefs);
         const std::lock_guard queue_lock(queue_mutex_);
-        if (pending_ && revision == submitted_ && pending_->directory == directory)
-            pending_.reset();
-        return true;
+        if (!pending_) {
+            if (saved) save_state = SaveState::Clean;
+            else if (save_state == SaveState::Submitted) save_state = SaveState::Failed;
+        }
+        return saved;
+    }
+
+    void SetWriteHook(void (*hook)()) {
+        const std::lock_guard write_lock(write_mutex_);
+        before_write_ = hook;
     }
 
     void Submit(std::wstring directory, const AppPrefs& prefs) {
@@ -83,7 +95,7 @@ public:
         if (!thread_.joinable())
             thread_ = std::jthread([this](std::stop_token stop) { Run(stop); });
         pending_ = std::move(snapshot);
-        ++submitted_;
+        save_state = SaveState::Submitted;
         wake_.notify_one();
     }
 
@@ -93,9 +105,14 @@ private:
         AppPrefs prefs;
     };
 
-    static bool Write(const std::wstring& directory, const AppPrefs& prefs) {
-        CreateDirectoryW(directory.c_str(), nullptr);
-        return WriteUtf8FileAtomic(directory + L"\\app.json", prefs.ToJson());
+    bool Write(const std::wstring& directory, const AppPrefs& prefs) noexcept {
+        try {
+            if (before_write_) before_write_();
+            CreateDirectoryW(directory.c_str(), nullptr);
+            return WriteUtf8FileAtomic(directory + L"\\app.json", prefs.ToJson());
+        } catch (...) {
+            return false;
+        }
     }
 
     void Run(std::stop_token stop) {
@@ -111,7 +128,11 @@ private:
                 snapshot.swap(pending_);
             }
             if (snapshot) {
-                try { Write(snapshot->directory, snapshot->prefs); } catch (...) {}
+                const bool saved = Write(snapshot->directory, snapshot->prefs);
+                const std::lock_guard queue_lock(queue_mutex_);
+                auto expected = SaveState::Submitted;
+                if (!pending_) save_state.compare_exchange_strong(expected,
+                    saved ? SaveState::Clean : SaveState::Failed);
             }
         }
     }
@@ -120,7 +141,7 @@ private:
     std::mutex queue_mutex_;
     std::condition_variable_any wake_;
     std::optional<PendingSave> pending_;
-    uint64_t submitted_ = 0;
+    void (*before_write_)() = nullptr;
     std::jthread thread_;
 };
 
@@ -142,6 +163,26 @@ bool SamePath(const std::wstring& a, const std::wstring& b) {
 }
 
 } // namespace
+
+bool TakeAppPrefsSaveFailure() noexcept {
+    auto state = save_state.load();
+    if (state == SaveState::Blocked)
+        return save_state.compare_exchange_strong(state, SaveState::BlockedReported);
+    return state == SaveState::Failed && save_state.compare_exchange_strong(state, SaveState::Reported);
+}
+
+bool HasUncommittedAppPrefs() noexcept {
+    return save_state != SaveState::Clean;
+}
+
+bool AppPrefsSaveBlocked() noexcept {
+    const auto state = save_state.load();
+    return state == SaveState::Blocked || state == SaveState::BlockedReported;
+}
+
+void SetAppPrefsWriteHookForTesting(void (*hook)()) {
+    PrefsWriter().SetWriteHook(hook);
+}
 
 void AppPrefs::ResetToDefaults() {
     // Reset all settings together, preserving the current storage policy and pending save.
@@ -245,6 +286,7 @@ std::wstring AppPrefs::ToJson() const {
     flag(L"lock_window_size", lock_window_size);
     number(L"row_height", row_height);
     number(L"text_render", text_render >= 0 && text_render <= 2 ? text_render : 0);
+    number(L"vertical_tabs_width", vertical_tabs_width);
     number(L"sidebar_width", sidebar_width);
     number(L"address_search_current", address_search_current);
     number(L"address_search_content", address_search_content);
@@ -416,6 +458,9 @@ bool AppPrefs::FromJson(const std::wstring& json, int legacy_terminal_panel_widt
     row_height = pulse::json::ExtractInt(doc, L"row_height", 34);
     text_render = pulse::json::ExtractInt(doc, L"text_render", 0);
     if (text_render < 0 || text_render > 2) text_render = 0;
+    vertical_tabs_width = pulse::json::ExtractInt(doc, L"vertical_tabs_width", 0);
+    if (vertical_tabs_width < static_cast<int>(ui::kSidebarMinWidthDip) ||
+        vertical_tabs_width > static_cast<int>(ui::kPanelWidthMaxDip)) vertical_tabs_width = 0;
     sidebar_width = pulse::json::ExtractInt(doc, L"sidebar_width", 224);
     // The stored value is the user's intent; the window caps it while drawing.
     if (sidebar_width < static_cast<int>(ui::kSidebarMinWidthDip) ||
@@ -627,7 +672,12 @@ bool AppPrefs::Save() const {
 
 void AppPrefs::ScheduleSave(uint64_t now) {
     constexpr uint64_t kSaveDelayMs = 150;
-    if (persist && saves_enabled_ && !save_due_) save_due_ = now + kSaveDelayMs;
+    if (!persist) return;
+    if (!saves_enabled_) {
+        if (!AppPrefsSaveBlocked()) save_state = SaveState::Blocked;
+        return;
+    }
+    if (!save_due_) save_due_ = now + kSaveDelayMs;
 }
 
 void AppPrefs::SaveIfDue(uint64_t now) {
@@ -636,8 +686,12 @@ void AppPrefs::SaveIfDue(uint64_t now) {
     if (!persist || !saves_enabled_) return;
     try {
         auto directory = storage::ConfigurationRoot();
-        if (!directory.empty()) PrefsWriter().Submit(std::move(directory), *this);
+        if (!directory.empty()) {
+            PrefsWriter().Submit(std::move(directory), *this);
+            return;
+        }
     } catch (...) {}
+    save_state = SaveState::Failed;
 }
 
 } // namespace pulse::app

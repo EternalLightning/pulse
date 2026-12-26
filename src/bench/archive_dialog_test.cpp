@@ -668,10 +668,12 @@ void RunProgressCases(HWND owner, DWORD thread, bool = false) {
     progress.phase = ops::ArchivePhase::Extracting;
     progress.percent = 42; progress.total_bytes = 1000; progress.processed_bytes = 420;
     progress.total_items = 10; progress.bytes_per_second = 128; progress.eta_seconds = 5;
+    progress.peak_bytes_per_second = 256;
     mapped = app::ArchiveOperationStatus(progress, L"archive.zip", L"output", false);
     Check(mapped.phase == ops::OpPhase::Running && mapped.active && mapped.percent == 42 &&
         mapped.total_bytes == 1000 && mapped.transferred_bytes == 420 && mapped.total_items == 10 &&
-        mapped.completed_items == 0 && mapped.current_item.empty() && mapped.bytes_per_second == 128 && mapped.eta_seconds == 5,
+        mapped.completed_items == 0 && mapped.current_item.empty() && mapped.bytes_per_second == 128 &&
+        mapped.peak_bytes_per_second == 256 && mapped.eta_seconds == 5,
         "progress adapter carries byte estimates without inventing completed items or current filenames");
     mapped = app::ArchiveOperationStatus(progress, L"archive.zip", L"output", true);
     Check(mapped.phase == ops::OpPhase::Cancelling && mapped.bytes_per_second == 0 && mapped.eta_seconds == 0,

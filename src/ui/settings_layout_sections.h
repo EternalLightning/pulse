@@ -13,6 +13,73 @@ float LayoutSettingsActions(float left, float right, float top, float scale,
 float SettingsCaptionHeight(std::wstring_view description, float width, float scale,
                             const fluent::Painter* painter);
 
+float LayoutFileCheck(SettingsLayout& layout, const WindowViewModel& vm, float scale, float y,
+                      const fluent::Painter* painter) {
+    const float left = layout.content.left + 20 * scale;
+    const float right = layout.content.right - 20 * scale;
+    const float inset = 16 * scale;
+    const float inner_width = right - left - 2 * inset;
+    for (int i = 0; i < 2; ++i) {
+        auto& card = layout.checks[i];
+        const auto& form = vm.settings_file_check[i];
+        const float top = i ? y + 12 * scale : y;
+        y = top + inset;
+        const auto line = [&](float height, float gap) {
+            const auto r = D2D1::RectF(left + inset, y, right - inset, y + height * scale);
+            y = r.bottom + gap * scale;
+            return r;
+        };
+        const auto reveal = [&](float h, float progress) {
+            const float visible = h * progress;
+            const auto r = D2D1::RectF(left + inset, y, right - inset, y + visible);
+            y = r.bottom + 8 * scale * progress;
+            return r;
+        };
+        card.title = line(22, 14);
+        const float browse = std::max(80 * scale, painter ?
+            painter->MeasureButtonWidth(l10n::Get(l10n::StringId::DupBrowse)) : 88 * scale);
+        for (int path = 0; path < 2; ++path) {
+            if (path == 1) {
+                card.algorithm_label = line(22, 4);
+                auto& choice = card.actions[CheckAlgorithm];
+                choice = line(32, 14);
+                choice.right = std::min(choice.right, choice.left + 336 * scale);
+            }
+            card.path_label[path] = line(22, 4);
+            auto& field = card.actions[path ? CheckReferencePath : CheckFilePath];
+            auto& button = card.actions[path ? CheckReference : CheckFile];
+            const bool stack = inner_width < browse + 136 * scale;
+            field = line(32, stack ? 8.0f : 14.0f);
+            button = stack ? line(32, 14) : field;
+            button.left = button.right - browse;
+            if (!stack) field.right = button.left - 8 * scale;
+        }
+        const bool result = !i && !form.DisplayHash().empty();
+        if (result) {
+            const float height = painter ? painter->MeasureWrappedCodeHeight(form.DisplayHash(), inner_width) : 26 * scale;
+            card.hash = reveal(height, form.hash_progress);
+        }
+        if (!form.DisplayStatus().empty()) {
+            card.status = reveal(SettingsCaptionHeight(form.DisplayStatus(), inner_width, scale, painter), form.status_progress);
+        }
+        const float width = 104 * scale, gap = 8 * scale;
+        const int count = i ? 1 : result ? 4 : 2;
+        const int columns = std::max(1, static_cast<int>((inner_width + gap) / (width + gap)));
+        const int base_rows = i ? 0 : 1 / columns;
+        const int extra_rows = (count - 1) / columns - base_rows;
+        const float last_row = y + (base_rows + extra_rows * form.hash_progress) * 40 * scale;
+        const int actions[] = {form.busy ? CheckCancel : CheckRun, CheckSign, CheckSave, CheckCopy};
+        for (int j = 0; j < count; ++j) {
+            const float edge = right - inset - (j % columns) * (width + gap);
+            const float row = last_row - (j / columns) * 40 * scale;
+            card.actions[actions[j]] = D2D1::RectF(edge - width, row, edge, row + 32 * scale);
+        }
+        card.bounds = D2D1::RectF(left, top, right, last_row + 32 * scale + inset);
+        y = card.bounds.bottom;
+    }
+    return y;
+}
+
 float LayoutSettingsHomeQuickAccess(SettingsLayout& l, const WindowViewModel& vm, float scale,
                                     float y, const fluent::Painter* painter) {
     const float left = l.content.left + 20 * scale, right = l.content.right - 20 * scale;
@@ -202,6 +269,10 @@ float LayoutSettingsActions(float left, float right, float top, float scale,
     return LayoutSettingsActions(left, right, top, scale, text.data(), count, output, painter);
 }
 
+std::wstring_view RecycleDuplicateGroupLabel() {
+    return l10n::Pick(L"回收其余副本…", L"Recycle extras…");
+}
+
 float LayoutSettingsDuplicates(SettingsLayout& l, const WindowViewModel& vm, float scale,
                                float y, const fluent::Painter* painter, bool include_offscreen = false) {
     using I = l10n::StringId;
@@ -324,22 +395,33 @@ float LayoutSettingsDuplicates(SettingsLayout& l, const WindowViewModel& vm, flo
     const float keep_width = std::min(available,
         std::max(88 * scale, button_width(l10n::Get(I::DupKeep)) + 16 * scale));
     const std::wstring_view group_actions[] = {
-        l10n::Get(I::DupIgnoreGroup), l10n::Get(I::DupDeleteExtras)
+        l10n::Get(I::DupIgnoreGroup), RecycleDuplicateGroupLabel()
     };
     const auto groups = vm.DuplicateGroups();
+    // All group actions have the same wrapping. Measure once, then translate visible rows.
+    D2D1_RECT_F buttons[2]{};
+    const float action_height = LayoutSettingsActions(left, right, 0, scale,
+        group_actions, 2, buttons, painter, true) - 8 * scale;
+    const float overscan = 64 * scale;
     for (size_t g = 0; g < groups.size(); ++g) {
         const float files_top = y + 48 * scale;
         const float delete_top = files_top + static_cast<float>(groups[g].files.size()) * file_height + 8 * scale;
-        D2D1_RECT_F group_buttons[2]{};
-        const float actions_bottom = LayoutSettingsActions(left, right, delete_top, scale,
-            group_actions, 2, group_buttons, painter, true) - 8 * scale;
-        const auto card = D2D1::RectF(card_left, y, card_right, actions_bottom + 12 * scale);
-        l.dup_group_cards.push_back(card);
-        l.dup_group_ignore.push_back(group_buttons[0]);
-        l.dup_group_delete.push_back(group_buttons[1]);
-        if (include_offscreen || VisibleInContent(card, l.content, 64 * scale)) {
-            for (size_t f = 0; f < groups[g].files.size(); ++f) {
+        const auto card = D2D1::RectF(card_left, y, card_right, delete_top + action_height + 12 * scale);
+        if (include_offscreen || VisibleInContent(card, l.content, overscan)) {
+            if (l.dup_group_cards.empty()) l.dup_first_group = g;
+            l.dup_group_cards.push_back(card);
+            const auto action = [delete_top](D2D1_RECT_F r) {
+                r.top += delete_top;
+                r.bottom += delete_top;
+                return r;
+            };
+            l.dup_group_ignore.push_back(action(buttons[0]));
+            l.dup_group_delete.push_back(action(buttons[1]));
+            const size_t first = include_offscreen ? 0 : static_cast<size_t>(
+                std::max(0.0f, (l.content.top - overscan - files_top) / file_height));
+            for (size_t f = first; f < groups[g].files.size(); ++f) {
                 const float top = files_top + static_cast<float>(f) * file_height;
+                if (!include_offscreen && top > l.content.bottom + overscan) break;
                 l.dup_keep.push_back(D2D1::RectF(right - keep_width,
                     top + (files_below ? 36 : 4) * scale, right,
                     top + (files_below ? 68 : 36) * scale));
@@ -354,8 +436,7 @@ float LayoutSettingsDuplicates(SettingsLayout& l, const WindowViewModel& vm, flo
         y = card.bottom + 12 * scale;
     }
     if (vm.dup_show_delete_all) {
-        const std::wstring_view label = vm.dup_delete_all.empty()
-            ? std::wstring_view(l10n::Get(I::DupDeleteAllExtras)) : std::wstring_view(vm.dup_delete_all);
+        const std::wstring_view label = vm.dup_delete_all;
         y = LayoutSettingsActions(left, right, y, scale, &label, 1, &l.dup_delete_all, painter, true) + 8 * scale;
     }
     return y;

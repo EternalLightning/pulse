@@ -124,7 +124,7 @@ int RunFixture(bool actions_only) {
             (language[0] == L'z' ? L"跳过小文件" : L"Skip small files"),
             "small-file switch title is available in both languages");
         vm.dup_hint = l10n::Get(l10n::StringId::DupHint);
-        vm.dup_delete_all = l10n::Get(l10n::StringId::DupDeleteAllExtras) + L" · 1234567890";
+        vm.dup_delete_all = l10n::Pick(L"回收全部多余副本 (9,999)…", L"Recycle all extras (9,999)…");
         const auto scales = actions_only ? std::vector<float>{1.0f, 1.5f}
             : std::vector<float>{1.0f, 1.25f, 1.5f, 2.0f};
         const auto widths = actions_only ? std::vector<int>{320, 720, 1280}
@@ -147,6 +147,7 @@ int RunFixture(bool actions_only) {
                             vm.settings_scroll = 0;
                             vm.dup_groups = state == 2 || state == 3 ? nullptr : result_groups;
                             vm.dup_scanning = state == 1;
+                            vm.dup_can_recycle = state == 0 || state == 4;
                             vm.dup_skip_small_files = state != 3;
                             vm.dup_show_progress = state == 1;
                             vm.dup_progress_indeterminate = true;
@@ -154,6 +155,9 @@ int RunFixture(bool actions_only) {
                             vm.dup_empty = state == 2 ? l10n::Get(l10n::StringId::DupNoResults) :
                                 state == 3 ? L"Unable to read the selected location / 无法读取选择的位置" :
                                 state == 4 ? l10n::Get(l10n::StringId::DupTruncated) : L"";
+                            if (state == 1) vm.dup_empty = l10n::Pick(
+                                L"扫描中，分组尚未完成。 已跳过 10,000 个未下载的云端项目。",
+                                L"Scanning. Groups may still change. Skipped 10,000 online-only items.");
                             vm.dup_show_delete_all = state == 0 || state == 4;
                             auto layout = ui::MakeSettingsLayout(vm, bounds, scale, renderer.TitleBarHeight(),
                                 28 * scale, &painter);
@@ -228,7 +232,8 @@ int RunFixture(bool actions_only) {
                                 check(ignore.bottom <= del.top ||
                                     (nearly_equal(ignore.top, del.top) && ignore.right <= del.left),
                                     "ignore precedes delete without overlap in wide and narrow layouts");
-                                hit(ignore, ui::HitTestResult::SettingsDupGroupIgnore, static_cast<int>(g));
+                                hit(ignore, ui::HitTestResult::SettingsDupGroupIgnore,
+                                    static_cast<int>(layout.dup_first_group + g));
                             }
                             const float extent = layout.content_h;
                             vm.settings_scroll = renderer.SettingsMaxScroll(vm, bounds.right, bounds.bottom);
@@ -241,8 +246,16 @@ int RunFixture(bool actions_only) {
                                     scrolled.dup_open_group[i], scrolled.dup_open_file[i]);
                             }
                             for (size_t g = 0; g < scrolled.dup_group_delete.size(); ++g) {
-                                hit(scrolled.dup_group_ignore[g], ui::HitTestResult::SettingsDupGroupIgnore, static_cast<int>(g));
-                                hit(scrolled.dup_group_delete[g], ui::HitTestResult::SettingsDupGroupDelete, static_cast<int>(g));
+                                const auto group = static_cast<int>(scrolled.dup_first_group + g);
+                                hit(scrolled.dup_group_ignore[g], ui::HitTestResult::SettingsDupGroupIgnore, group);
+                                const auto del = scrolled.dup_group_delete[g];
+                                if (vm.dup_can_recycle) {
+                                    hit(del, ui::HitTestResult::SettingsDupGroupDelete, group);
+                                } else if (del.top >= scrolled.content.top && del.bottom <= scrolled.content.bottom) {
+                                    check(renderer.HitTest(vm, bounds, (del.left + del.right) / 2,
+                                        (del.top + del.bottom) / 2).region != ui::HitTestResult::SettingsDupGroupDelete,
+                                        "a scan disables the group recycle hit target");
+                                }
                             }
                             if (vm.dup_show_delete_all) {
                                 check(nearly_equal(scrolled.dup_delete_all.right, right), "dynamic delete-all is right aligned");
@@ -252,6 +265,15 @@ int RunFixture(bool actions_only) {
                             vm.settings_scroll = 0;
                             compositor.Dc()->BeginDraw(); renderer.Render(vm, bounds, theme);
                             check(SUCCEEDED(compositor.Dc()->EndDraw()), "actual duplicate settings renderer completes");
+                            if (scale == 1.0f && state == 1 && scope == 0 && width == 320 && !dark) {
+                                vm.settings_scroll = std::min(renderer.SettingsMaxScroll(vm, bounds.right, bounds.bottom),
+                                    std::max(0.0f, layout.dup_empty.top - layout.content.top - 100 * scale));
+                                compositor.Dc()->BeginDraw(); renderer.Render(vm, bounds, theme);
+                                check(SUCCEEDED(compositor.Dc()->EndDraw()), "render scrolled cloud skip caption");
+                                check(CaptureSnapshot(compositor, language[0] == L'z' ? "cloud-zh.png" : "cloud-en.png"),
+                                    "capture narrow cloud skip caption during scanning");
+                                vm.settings_scroll = 0;
+                            }
                             if (scale == 1.0f && state == 0 && (width == 320 || width == 720 || width == 1280)) {
                                 const std::string language_name = language[0] == L'z' ? "zh-CN" : "en-US";
                                 const auto name = language_name + "-" + std::to_string(width) +

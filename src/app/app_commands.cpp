@@ -437,7 +437,7 @@ void AppendCustomTagColor(AppState& s, uint32_t rgb) {
     if (std::find(palette.begin(), palette.end(), rgb) != palette.end()) return;
     palette.push_back(rgb);
     s.appPrefs.custom_tag_colors.push_back(rgb);
-    s.appPrefs.Save();
+    s.appPrefs.ScheduleSave(GetTickCount64());
 }
 
 void ShowTagPicker(AppState& s, POINT screen_pt) {
@@ -1664,11 +1664,11 @@ void ShowBackgroundContextMenu(AppState& s, POINT screen_pt) {
     if (cmd != app::CmdNone) DispatchMenuCommand(s, cmd);
 }
 
-void ShowNewDropdown(AppState& s) {
+void ShowNewDropdown(AppState& s, D2D1_RECT_F anchor) {
     const auto* tab = ActiveTab(s);
     if (!tab || IsArchiveView(tab->current_path)) return;
     if (!EnsureMenu(s)) return;
-    auto anchor = s.renderer.NewCommandRect((float)s.compositor.Width());
+    if (anchor.right <= anchor.left) anchor = s.renderer.NewCommandRect(static_cast<float>(s.compositor.Width()));
     if (anchor.right <= anchor.left) {
         const float width = static_cast<float>(s.compositor.Width());
         const auto layout = ui::MakeToolbarLayout(width, s.scale, s.renderer.ToolbarTop(), s.renderer.Margin(),
@@ -2827,7 +2827,7 @@ static void ApplyWindowThemeMode(AppState& s) {
 
 void SetThemeMode(AppState& s, int mode) {
     s.appPrefs.theme_mode = std::clamp(mode, 0, 2);
-    s.appPrefs.Save();
+    s.appPrefs.ScheduleSave(GetTickCount64());
     if (s.core.windows.Count() == 0) {
         ApplyWindowThemeMode(s);
         return;

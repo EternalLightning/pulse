@@ -57,4 +57,14 @@ inline PaneEmptyLayout MakePaneEmptyLayout(const D2D1_RECT_F& bounds, float scal
     return out;
 }
 
+inline PaneEmptyLayout MakeEmptyFolderLayout(const D2D1_RECT_F& rows, float scale, bool can_create) {
+    auto layout = MakePaneEmptyLayout(rows, scale, can_create);
+    if (layout.show_action) {
+        const float center = (rows.left + rows.right) * 0.5f;
+        layout.action.left = center - 82.0f * scale;
+        layout.action.right = center + 82.0f * scale;
+    }
+    return layout;
+}
+
 }

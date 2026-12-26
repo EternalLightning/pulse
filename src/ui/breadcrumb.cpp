@@ -90,8 +90,18 @@ std::vector<BreadcrumbSegment> SplitBreadcrumb(const std::wstring& path,
             const auto file = pulse_rest.substr(0, separator);
             const auto filename = file.find_last_of(L"/\\");
             seg.text = filename == std::wstring::npos ? file : file.substr(filename + 1);
-            if (separator != std::wstring::npos && separator + 1 < pulse_rest.size())
-                seg.text += L" / " + pulse_rest.substr(separator + 1);
+            const auto root_size = separator == std::wstring::npos ? path.size()
+                : path.size() - pulse_rest.size() + separator + 1;
+            seg.path.resize(root_size);
+            out.push_back(std::move(seg));
+            for (size_t start = root_size; start < path.size();) {
+                const auto slash = path.find(L'/', start);
+                const auto end = slash == std::wstring::npos ? path.size() : slash;
+                const auto next = end < path.size() ? end + 1 : end;
+                if (end > start) out.push_back({path.substr(start, end - start), path.substr(0, next)});
+                start = next;
+            }
+            return out;
         } else if (pulse_kind == L"tag")
             seg.text = pulse_rest.empty()
                 ? pulse::l10n::Get(pulse::l10n::StringId::Tag) : pulse_rest;

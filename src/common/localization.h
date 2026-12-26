@@ -1302,6 +1302,7 @@ enum class StringId : UINT {
     SettingsNavSystem = IDS_SETTINGS_NAV_SYSTEM,
     SettingsNavFeatures = IDS_SETTINGS_NAV_FEATURES,
     SettingsNavTools = IDS_SETTINGS_NAV_TOOLS,
+    SettingsFileCheck = IDS_SETTINGS_FILE_CHECK,
     SettingsCreateLink = IDS_SETTINGS_CREATE_LINK,
     SettingsLinkMigration = IDS_SETTINGS_LINK_MIGRATION,
     SettingsSecThemeColor = IDS_SETTINGS_SEC_THEME_COLOR,

@@ -4,6 +4,7 @@
 
 | 要做的事 | 入口 |
 | --- | --- |
+| 查看优化顺序、验收条件和后续功能 | [Pulse 优化与开发计划](optimization-plan.md) |
 | 配置开发环境、提交改动 | [贡献指南](../CONTRIBUTING.md) |
 | 确定代码放在哪、依赖如何走 | [架构说明](architecture.md) · [代码规范](coding-standards.md) |
 | 构建、定向测试、打包 | [构建与打包](build-and-package.md) · [运行库与打包](static-runtime-packaging.md) |

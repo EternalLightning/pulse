@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "document_reader.h"
+#include "../common/content_file.h"
 #include "document_protocol.h"
 #include "document_admission.h"
 #include <shlobj.h>
@@ -530,7 +531,7 @@ bool ReadSearchableDocument(const std::wstring& path, uint64_t maximum_bytes,
     auto fail = [&](DWORD code) { if (error) *error = code; return false; };
     if (cancelled && cancelled()) return fail(ERROR_CANCELLED);
     const auto ext = Extension(path);
-    if (!IsExtractedDocumentExtension(ext)) return text::ReadFile(path, maximum_bytes, output, bytes_read, error, encoding);
+    if (!IsExtractedDocumentExtension(ext)) return text::ReadLocalTextFile(path, maximum_bytes, output, bytes_read, error, encoding);
     if (path.empty() || path.size() > 32767 || path.find(L'\0') != std::wstring::npos) return fail(ERROR_BAD_PATHNAME);
     static DocumentWorker background_worker;
     auto& task = CurrentTaskReader();

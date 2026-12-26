@@ -196,11 +196,12 @@ void MainRenderer::DrawCommandBar(const WindowViewModel& vm, const D2D1_RECT_F& 
             : IsHighContrast() && create.state.hovered ? theme.text_selected : theme.text;
         draw_command_icon(command_icons::Icon::NewItem,icon_bounds(icon_x,icon_y),create.state.enabled,create_color);
     }
-    if (layout.create.right > layout.create.left && layout.commands[0].right > layout.create.right) {
-        MakeBrush(dc,theme.stroke_divider,brStrokeDivider_);
-        FillRect(dc,brStrokeDivider_.get(),layout.create.right+6*scale_,
-            layout.create.top+7*scale_,scale_,18*scale_);
-    }
+    const auto draw_divider = [&](float x) {
+        MakeBrush(dc, theme.stroke_divider, brStrokeDivider_);
+        FillRect(dc, brStrokeDivider_.get(), x, layout.sort.top + 7*scale_, scale_, 18*scale_);
+    };
+    if (layout.create.right > layout.create.left && layout.commands[0].right > layout.create.right)
+        draw_divider(layout.create.right + 6*scale_);
     using Icon = command_icons::Icon;
     const Icon icons[]={Icon::Cut,Icon::Copy,Icon::Paste,Icon::Rename,Icon::Delete,Icon::Properties,
         Icon::Split,vm.details_visible ? Icon::PanelClose : Icon::Panel,Icon::Columns};
@@ -245,9 +246,14 @@ void MainRenderer::DrawCommandBar(const WindowViewModel& vm, const D2D1_RECT_F& 
             !item->enabled ? theme.text_disabled : IsHighContrast() && (hovered || item->selected)
                 ? theme.text_selected : item->selected ? theme.accent_ink : theme.text);
     }
+    bool needs_divider = !layout.placed_commands.empty();
     const auto contextual_button = [&](const D2D1_RECT_F& bounds, HitTestResult::Region hit,
                                        const wchar_t* text, bool enabled) {
         if (bounds.right <= bounds.left) return;
+        if (needs_divider) {
+            draw_divider((layout.placed_commands.back().bounds.right + bounds.left) * 0.5f);
+            needs_divider = false;
+        }
         fluent::ButtonSpec button;
         button.bounds=bounds; button.text=text;
         button.kind=fluent::ButtonKind::Transparent; button.bordered=false;
@@ -255,6 +261,10 @@ void MainRenderer::DrawCommandBar(const WindowViewModel& vm, const D2D1_RECT_F& 
         button.state.enabled=enabled;
         painter_.DrawButton(button);
     };
+    if (vm.pane.is_recycle) {
+        contextual_button(layout.empty_recycle,HitTestResult::EmptyRecycle,
+            l10n::Get(l10n::StringId::EmptyRecycleBin).c_str(),vm.can_empty_recycle);
+    }
     if (archive_opacity > 0.0f && (layout.extract.right > 0.0f || layout.extract_all.right > 0.0f ||
             layout.archive_add.right > 0.0f || layout.archive_delete.right > 0.0f)) {
         if (archive_opacity < 1.0f) {
@@ -271,10 +281,6 @@ void MainRenderer::DrawCommandBar(const WindowViewModel& vm, const D2D1_RECT_F& 
         contextual_button(layout.archive_delete, HitTestResult::ArchiveDelete,
             l10n::Pick(L"删除…", L"Delete…"), vm.can_edit_archive && vm.pane.selected_count > 0);
         if (archive_opacity < 1.0f) dc->PopLayer();
-    }
-    if (vm.pane.is_recycle) {
-        contextual_button(layout.empty_recycle,HitTestResult::EmptyRecycle,
-            l10n::Get(l10n::StringId::EmptyRecycleBin).c_str(),vm.can_empty_recycle);
     }
     if (layout.has_overflow && layout.overflow.right > layout.overflow.left) {
         const bool hovered = IsHovered(vm, HitTestResult::ToolbarMore);
@@ -304,8 +310,7 @@ void MainRenderer::DrawCommandBar(const WindowViewModel& vm, const D2D1_RECT_F& 
     if (!layout.has_overflow && layout.overflow.right > layout.overflow.left) {
         command(layout.overflow,command_icons::kCustomizeCommandsGlyph,l10n::StringId::CustomizeCommands,HitTestResult::ToolbarMore,false);
     }
-    MakeBrush(dc,theme.stroke_divider,brStrokeDivider_);
-    FillRect(dc,brStrokeDivider_.get(),layout.sort.left-4*scale_,layout.sort.top+7*scale_,scale_,18*scale_);
+    draw_divider(layout.sort.left - 4*scale_);
     command(layout.sort,L"\xE8CB",l10n::StringId::ToolbarSort,HitTestResult::ToolbarSort,true);
     command(layout.group,L"\xF168",l10n::StringId::ToolbarGroup,HitTestResult::ToolbarGroup,true,vm.can_group);
     if (vm.pane.filter_expand <= 0.015f && !vm.filter_editing) {

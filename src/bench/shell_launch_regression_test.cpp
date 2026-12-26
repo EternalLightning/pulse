@@ -24,7 +24,7 @@ int chooser_calls = 0;
 HRESULT chooser_result = S_OK;
 HWND chooser_owner = nullptr;
 std::wstring chooser_path;
-OPEN_AS_INFO_FLAGS chooser_flags{};
+bool chooser_uses_unknown_class = false;
 DWORD process_startup_flags = 0;
 WORD process_show = SW_HIDE;
 int shell_show = SW_HIDE;
@@ -55,6 +55,15 @@ BOOL WINAPI ProbeShellExecute(SHELLEXECUTEINFOW* shell) {
         return code == 0;
     }
     if (!mock_shell) return ShellExecuteExW(shell);
+    if (shell->lpVerb && wcscmp(shell->lpVerb, L"openas") == 0) {
+        ++chooser_calls;
+        chooser_owner = shell->hwnd;
+        chooser_path = shell->lpFile;
+        chooser_uses_unknown_class = (shell->fMask & SEE_MASK_CLASSNAME) && shell->lpClass &&
+            wcscmp(shell->lpClass, L"Unknown") == 0;
+        if (FAILED(chooser_result)) SetLastError(HRESULT_CODE(chooser_result));
+        return SUCCEEDED(chooser_result);
+    }
     ++shell_calls;
     shell_file = shell->lpFile ? shell->lpFile : L"";
     shell_args = shell->lpParameters ? shell->lpParameters : L"";
@@ -63,23 +72,13 @@ BOOL WINAPI ProbeShellExecute(SHELLEXECUTEINFOW* shell) {
     shell_show = shell->nShow;
     SetLastError(shell_error); return shell_success;
 }
-HRESULT WINAPI ProbeOpenWith(HWND owner, const OPENASINFO* options) {
-    if (!mock_shell) return SHOpenWithDialog(owner, options);
-    ++chooser_calls;
-    chooser_owner = owner;
-    chooser_path = options->pcszFile;
-    chooser_flags = options->oaifInFlags;
-    return chooser_result;
-}
 }
 #define CreateProcessW fixture::ProbeCreateProcess
 #define ShellExecuteExW fixture::ProbeShellExecute
-#define SHOpenWithDialog fixture::ProbeOpenWith
 // Compile the production launch path with API interception confined to this test.
 #include "../shell_host/shell_launch_worker.cpp"
 #undef CreateProcessW
 #undef ShellExecuteExW
-#undef SHOpenWithDialog
 #include "../app/context_menu_controller.h"
 
 namespace pulse::app { std::wstring GetPulseDataDir() { return {}; } }
@@ -264,7 +263,8 @@ void UnassociatedOpen(const std::filesystem::path& root) {
     fixture::chooser_calls = 0;
     Check(Execute(request, owner) == S_OK && fixture::chooser_calls == 1 &&
         !fixture::chooser_owner && fixture::chooser_path == request.paths.front() &&
-        (fixture::chooser_flags & OAIF_EXEC), "unassociated open keeps the requesting window enabled");
+        fixture::chooser_uses_unknown_class,
+        "unassociated open offers a default app without disabling the requesting window");
     fixture::chooser_result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
     Check(Execute(request, owner) == HRESULT_FROM_WIN32(ERROR_CANCELLED), "chooser cancellation is preserved");
     fixture::chooser_calls = 0;
@@ -280,8 +280,13 @@ void UnassociatedOpen(const std::filesystem::path& root) {
     request.paths = {file.wstring()};
     fixture::shell_calls = 0;
     Check(Execute(request, owner) == S_OK && !fixture::shell_calls && fixture::chooser_calls == 1 &&
-        !fixture::chooser_owner && fixture::chooser_path == file.wstring(),
+        !fixture::chooser_owner && fixture::chooser_path == file.wstring() &&
+        fixture::chooser_uses_unknown_class,
         "an existing file with a new extension goes directly to the system chooser");
+    request.verb = L"openas";
+    Check(Execute(request, owner) == S_OK && fixture::chooser_calls == 2 &&
+        fixture::chooser_owner == owner && fixture::chooser_path == file.wstring() &&
+        fixture::chooser_uses_unknown_class, "explicit Open With uses the same chooser with its owner");
     fixture::mock_shell = false;
     fixture::shell_success = true;
 }

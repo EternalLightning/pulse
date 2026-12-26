@@ -389,6 +389,7 @@ bool TryTransferLayoutTabAtScreenPoint(AppState& source, size_t index, POINT scr
         case ui::HitTestResult::Row:
         case ui::HitTestResult::Pane:
         case ui::HitTestResult::PaneEmptyNewFolder:
+        case ui::HitTestResult::PaneEmptyNewMenu:
             transferred = TransferLayoutTabIntoPaneArea(source, index, target);
             break;
         default: break;
@@ -446,7 +447,8 @@ bool TryTransferPaneAtScreenPoint(AppState& source, size_t layout_index,
             static_cast<float>(client.x), static_cast<float>(client.y));
         if (hit.pane_index < 0 || (hit.region != ui::HitTestResult::Row &&
             hit.region != ui::HitTestResult::Pane &&
-            hit.region != ui::HitTestResult::PaneEmptyNewFolder)) return;
+            hit.region != ui::HitTestResult::PaneEmptyNewFolder &&
+            hit.region != ui::HitTestResult::PaneEmptyNewMenu)) return;
         transferred = TransferPane(source, pane_index, target, layout_index);
     };
     if (AppState* target = WindowTransferTargetAtPoint(source, screen_point, covered_by_window))

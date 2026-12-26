@@ -59,7 +59,7 @@ bool HandleShellMenuCommand(AppState& s, int cmd);
 void ShowItemContextMenu(AppState& s, POINT screen_pt);
 void ShowBackgroundContextMenu(AppState& s, POINT screen_pt);
 void ShowBreadcrumbMenu(AppState& s, std::wstring path, POINT screen_pt);
-void ShowNewDropdown(AppState& s);
+void ShowNewDropdown(AppState& s, D2D1_RECT_F anchor = {});
 void ShowSplitDropdown(AppState& s, int pane_index = -1);
 app::SidebarEntry* QuickAccessEntryForPath(AppState& s,
                                                    const std::wstring& path);

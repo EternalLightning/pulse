@@ -5,7 +5,8 @@
 
 // ops_manager.h — Operation queue, progress status, undo stack (UI-process side).
 //
-// The worker serializes mutations, with one extra lane for independent copies and creates.
+// Ordinary copies prefer the transfer worker. The owner can run independent
+// short operations or a disjoint-volume file copy alongside a transfer.
 // Copy/move/rename
 // execute through Shell APIs in Pulse.Shell.exe (ShellClient). Context menus have a separate
 // client worker. Submit/Cancel/Undo/Status never run blocking operations on the UI.
@@ -52,6 +53,7 @@
 namespace pulse::ops {
 
 struct DriveLabelBackend;
+struct DuplicateBatch;
 
 struct DeleteIntegrationProbe;
 struct OperationJournalProbe;
@@ -79,6 +81,7 @@ struct OpRequest {
     bool is_undo = false;     // undo-originated ops do not re-enter the stack
     uint64_t undo_revision = 0; // reservation for inverses; never serialized
     DeleteOrigin delete_origin = DeleteOrigin::Selection;
+    std::shared_ptr<const DuplicateBatch> duplicate_batch;
     // Logical rows may own more than one physical root (Recycle Bin $R/$I).
     // These describe targets, never authorization or a recyclability claim.
     std::vector<DeleteRequestTarget> delete_targets;
@@ -276,6 +279,7 @@ public:
     struct ShellMenuCompletions {
         bool finished = false;
         std::wstring errors;
+        std::wstring created_path;
     };
     ShellMenuCompletions TakeCtxInvokeDone();
 
@@ -352,6 +356,8 @@ private:
     ipc::ShellClient& OperationClient() const;
     std::shared_ptr<OpsManager> ParallelCopy(uint64_t task_id = 0) const;
     void SchedulerThread();
+    static bool Schedulable(const QueueItem& item);
+    static bool SingleSelectionDelete(const OpRequest& req);
     size_t SelectTask(std::unique_lock<std::mutex>& lock, bool parallel);
     void CompleteParallelCopy(OpsManager& copy);
     void CreateDuringCopy(QueueItem item);
@@ -411,6 +417,7 @@ private:
         std::vector<std::wstring> recycle_destinations;
         std::vector<FileIdentity> produced_identities;
         std::vector<ipc::ShellOperationItemResult> shell_items;
+        std::wstring menu_created_path;
     };
     void OnShellDone(uint32_t id, ShellCompletion result);
     bool WaitShellDone(uint32_t id, ShellCompletion& result);
@@ -480,6 +487,8 @@ private:
     std::thread scheduler_thread_;
     uint64_t schedule_revision_ = 0;
     std::optional<QueueItem> parallel_item_;
+    bool copy_handoff_ = false;
+    std::wstring deleting_path_; // includes preparation before journal admission
     std::shared_ptr<OpsManager> parallel_copy_; // worker state only, never starts its own queue
     OpsManager* scheduler_owner_ = nullptr; // stable until the owner joins scheduler_thread_
     std::mutex journal_write_mutex_;

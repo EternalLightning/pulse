@@ -344,11 +344,14 @@ int LifecycleTests(const std::wstring& external = {}) {
     state.window_tabs.NewTab(fixture.wstring());
     state.pane = state.window_tabs.Active()->FocusedPane();
     auto& tab = *ActiveTab(state);
-    const bool started = state.hwnd && state.worker.Start([](app::WorkResult) {});
+    const bool started = state.hwnd && state.worker.Start([&](app::WorkResult result) {
+        std::lock_guard lock(state.resultMutex);
+        state.results.push(std::move(result));
+    });
     check(started, "initialize isolated archive navigation worker and result window");
     if (started && packed) {
         const auto started_at = GetTickCount64();
-        StartLoadingPath(state, tab, ArchiveViewPath(archive.wstring()));
+        NavigateTo(state, ArchiveViewPath(archive.wstring()));
         const bool listed = Wait([&] { return !tab.loading; }, 30000);
         check(listed && tab.archive_listing && tab.EntryCount() > 0 && (!external.empty() ||
             (tab.EntryCount() == 1 && tab.EntryAt(0).name == L"compressed.bin" &&
@@ -360,7 +363,20 @@ int LifecycleTests(const std::wstring& external = {}) {
         check(!stdfs::exists(fixture / L"compressed.bin"), "listing creates no extracted member beside the archive");
         const auto cancelled = tab.archive_cancel;
         tab.archive_password = L"cached-password";
-        StartLoadingPath(state, tab, fixture.wstring());
+        GoBack(state);
+        if (external.empty()) {
+            const bool returned = Wait([&] {
+                ProcessPendingResults(state);
+                return !tab.loading && !tab.pending_generation;
+            });
+            check(returned && tab.selected_index > 0 && tab.selected.size() == 1 &&
+                tab.selected.contains(tab.selected_index) && tab.EntryAt(tab.selected_index).name == archive.filename().wstring(),
+                "Back focuses and selects the archive instead of the first folder after asynchronous enumeration");
+            tab.SelectOnly(0);
+            RestoreNavigationReturnSelection(state, tab, archive.filename().wstring(), false);
+            check(tab.selected_index > 0 && tab.EntryAt(tab.selected_index).name == archive.filename().wstring(),
+                "an already populated listing immediately focuses the archive file");
+        }
         check(cancelled && cancelled->load() && !tab.archive_cancel && !tab.archive_listing &&
             tab.archive_file.empty() && tab.archive_prefix.empty() && tab.archive_password.empty() &&
             tab.archive_encrypted.empty(), "leaving an archive cancels its read and clears all archive-only state");

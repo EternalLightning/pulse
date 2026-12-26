@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "content_task_search.h"
+#include "../common/content_file.h"
 #include "content_scope.h"
 #include "document_reader.h"
 #include "text_task_reader.h"
@@ -330,9 +331,7 @@ bool RunContentTaskSupplement(const ContentIndexConfig &config, const ContentSea
                                 // workers, never the single candidate enumerator.
                                 bool read = GetFileAttributesExW(native.c_str(), GetFileExInfoStandard, &data) != FALSE;
                                 if (!read) read_error = GetLastError();
-                                constexpr DWORD unsafe = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
-                                    FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_OFFLINE | 0x00040000 | 0x00400000;
-                                read = read && !(data.dwFileAttributes & unsafe);
+                                read = read && text::IsLocalContentFile(data.dwFileAttributes);
                                 job.size = (uint64_t(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
                                 job.modified = Time(data.ftLastWriteTime);
                                 read = read && job.size >= request.minimum_file_bytes && job.size <= job.maximum &&
@@ -532,6 +531,9 @@ bool RunContentTaskSupplement(const ContentIndexConfig &config, const ContentSea
                             return;
                         if (!ContentRequestIntersectsPath(request, path))
                             return;
+                        const DWORD attrs = GetFileAttributesW(NativePath(path).c_str());
+                        if (attrs != INVALID_FILE_ATTRIBUTES && fs::IsCloudPlaceholder(attrs))
+                            return;
                         Frame frame;
                         frame.path = path;
                         frame.find = enumeration_hooks && enumeration_hooks->first
@@ -570,8 +572,10 @@ bool RunContentTaskSupplement(const ContentIndexConfig &config, const ContentSea
                             }
                             if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L".."))
                                 continue;
+                            if (fs::IsCloudPlaceholder(data.dwFileAttributes))
+                                continue;
                             if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                                if (!(data.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE)))
+                                if (!(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
                                     open(child);
                             } else if (!visit(child))
                                 break;

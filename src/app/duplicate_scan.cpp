@@ -4,18 +4,12 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "duplicate_scan.h"
+#include "duplicate_batch_builder.h"
 
 #include <algorithm>
 #include <unordered_map>
 
 namespace pulse::app {
-namespace {
-
-bool SamePath(const std::wstring& left, const std::wstring& right) {
-    return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL;
-}
-
-} // namespace
 
 uint64_t DuplicateScanSession::DefaultMinimumBytes(DuplicateScanScope scope) noexcept {
     return scope == DuplicateScanScope::Folder ? 1024ull : 1024ull * 1024ull;
@@ -52,8 +46,14 @@ std::vector<std::wstring> DuplicateScanSession::ResolveRoots(
     return roots;
 }
 
-void DuplicateScanSession::ResetResults() {
+void DuplicateScanSession::ResultsChanged() {
     ++result_epoch;
+    if (auto batch = pending_recycle_.lock()) batch->revoked = true;
+    pending_recycle_.reset();
+}
+
+void DuplicateScanSession::ResetResults() {
+    ResultsChanged();
     scanning = false;
     completed = false;
     truncated = false;
@@ -62,6 +62,7 @@ void DuplicateScanSession::ResetResults() {
     scanned_files = 0;
     total_files = 0;
     scanned_bytes = 0;
+    skipped_cloud = 0;
     current_root.clear();
     files_per_second = 0;
     megabytes_per_second = 0;
@@ -117,54 +118,60 @@ void DuplicateScanSession::SortGroups() {
 }
 
 void DuplicateScanSession::AppendHits(const std::vector<index::ContentHit>& hits) {
-    bool changed = false;
-    for (const auto& hit : hits) {
-        if (hit.group == 0 || ignored_groups_.contains(hit.group)) continue;
-        DuplicateFile file{hit.path, hit.name.empty() ? hit.path : hit.name,
-                           hit.size, hit.modified};
-        const auto visible = group_indices_.find(hit.group);
+    const auto existing = groups.size();
+    std::unordered_map<size_t, size_t> previous_sizes;
+    const auto make_file = [](const index::ContentHit& hit) {
+        return DuplicateFile{hit.path, hit.name.empty() ? hit.path : hit.name,
+                             hit.size, hit.modified, hit.duplicate};
+    };
+    for (size_t first = 0, end = 0; first < hits.size(); first = end) {
+        const auto id = hits[first].group;
+        end = first + 1;
+        while (end < hits.size() && hits[end].group == id) ++end;
+        if (!id || ignored_groups_.contains(id)) continue;
+
+        auto visible = group_indices_.find(id);
         if (visible == group_indices_.end()) {
-            const auto pending = pending_groups_.find(hit.group);
-            if (pending == pending_groups_.end()) {
-                pending_groups_.emplace(hit.group, std::move(file));
+            auto pending = pending_groups_.find(id);
+            if (end == first + 1 && pending == pending_groups_.end()) {
+                pending_groups_.emplace(id, make_file(hits[first]));
                 continue;
             }
-            DuplicateGroup group;
-            group.id = hit.group;
-            group.size = hit.size;
-            group.files.push_back(std::move(pending->second));
-            group.files.push_back(std::move(file));
-            pending_groups_.erase(pending);
-            std::sort(group.files.begin(), group.files.end(),
-                      [](const DuplicateFile& left, const DuplicateFile& right) {
-                          if (left.modified != right.modified) return left.modified > right.modified;
-                          return left.path < right.path;
-                      });
-            group_indices_[group.id] = groups.size();
-            groups.push_back(std::move(group));
-            changed = true;
-            continue;
-        }
-
-        DuplicateGroup& group = groups[visible->second];
-        const std::wstring kept = group.keep_index < group.files.size()
-            ? group.files[group.keep_index].path : std::wstring{};
-        group.files.push_back(std::move(file));
-        std::sort(group.files.begin(), group.files.end(),
-                  [](const DuplicateFile& left, const DuplicateFile& right) {
-                      if (left.modified != right.modified) return left.modified > right.modified;
-                      return left.path < right.path;
-                  });
-        group.keep_index = 0;
-        for (size_t index = 0; index < group.files.size(); ++index) {
-            if (SamePath(group.files[index].path, kept)) {
-                group.keep_index = index;
-                break;
+            auto& group = groups.emplace_back();
+            group.id = id;
+            group.size = hits[first].size;
+            group.files.reserve(end - first + (pending != pending_groups_.end() ? 1 : 0));
+            if (pending != pending_groups_.end()) {
+                group.files.push_back(std::move(pending->second));
+                pending_groups_.erase(pending);
             }
+            visible = group_indices_.emplace(id, groups.size() - 1).first;
         }
-        changed = true;
+        const auto index = visible->second;
+        auto& files = groups[index].files;
+        if (index < existing) previous_sizes.try_emplace(index, files.size());
+        for (size_t i = first; i < end; ++i) files.push_back(make_file(hits[i]));
     }
-    if (changed) ++result_epoch;
+
+    const auto newer_first = [](const DuplicateFile& left, const DuplicateFile& right) {
+        if (left.modified != right.modified) return left.modified > right.modified;
+        return left.path < right.path;
+    };
+    for (size_t i = existing; i < groups.size(); ++i) {
+        auto& files = groups[i].files;
+        std::sort(files.begin(), files.end(), newer_first);
+    }
+    for (const auto& [i, sorted] : previous_sizes) {
+        auto& group = groups[i];
+        auto& files = group.files;
+        const auto kept = group.keep_index < sorted ? files[group.keep_index].path : std::wstring{};
+        auto middle = files.begin() + static_cast<std::ptrdiff_t>(sorted);
+        std::sort(middle, files.end(), newer_first);
+        std::inplace_merge(files.begin(), middle, files.end(), newer_first);
+        const auto found = std::find_if(files.begin(), files.end(), [&](const auto& file) { return file.path == kept; });
+        group.keep_index = found == files.end() ? 0 : static_cast<size_t>(found - files.begin());
+    }
+    if (groups.size() != existing || !previous_sizes.empty()) ResultsChanged();
 }
 
 void DuplicateScanSession::ApplyUpdate(const index::ContentSearchProgress& progress,
@@ -175,6 +182,7 @@ void DuplicateScanSession::ApplyUpdate(const index::ContentSearchProgress& progr
     scanned_files = progress.scanned_files;
     total_files = progress.total_files;
     scanned_bytes = progress.scanned_bytes;
+    skipped_cloud = progress.skipped_cloud;
     current_root = progress.current_root;
     truncated = progress.truncated;
     error = progress.error;
@@ -185,7 +193,7 @@ void DuplicateScanSession::ApplyUpdate(const index::ContentSearchProgress& progr
         scanning = false;
         completed = true;
         SortGroups();
-        ++result_epoch;
+        ResultsChanged();
     }
 }
 
@@ -193,7 +201,7 @@ void DuplicateScanSession::SetKeep(size_t group, size_t file) {
     if (group >= groups.size() || file >= groups[group].files.size()) return;
     if (groups[group].keep_index == file) return;
     groups[group].keep_index = file;
-    ++result_epoch;
+    ResultsChanged();
 }
 
 void DuplicateScanSession::IgnoreGroup(size_t group) {
@@ -203,7 +211,19 @@ void DuplicateScanSession::IgnoreGroup(size_t group) {
     pending_groups_.erase(id);
     groups.erase(groups.begin() + static_cast<std::ptrdiff_t>(group));
     RebuildGroupIndex();
-    ++result_epoch;
+    ResultsChanged();
+}
+
+std::shared_ptr<const ops::DuplicateBatch> DuplicateScanSession::PrepareRecycle(size_t group) {
+    if (!CanRecycle() || !pending_recycle_.expired()) return {};
+    std::span<const DuplicateGroup> selection(groups);
+    if (group != SIZE_MAX) {
+        if (group >= groups.size()) return {};
+        selection = selection.subspan(group, 1);
+    }
+    auto batch = BuildDuplicateBatch(selection);
+    if (batch) pending_recycle_ = batch;
+    return batch;
 }
 
 std::vector<std::wstring> DuplicateScanSession::FilesToDelete(size_t group) const {
@@ -228,43 +248,33 @@ std::vector<std::wstring> DuplicateScanSession::AllFilesToDelete() const {
 }
 
 void DuplicateScanSession::RemoveDeleted(const std::vector<std::wstring>& paths) {
-    if (paths.empty()) return;
-    ++result_epoch;
+    if (paths.empty() || (groups.empty() && pending_groups_.empty())) return;
+    // The deletion result preserves the submitted spelling. A case-sensitive
+    // folder may have a second, untouched member differing only in case.
+    std::unordered_set<std::wstring_view> removed;
+    removed.reserve(paths.size());
+    removed.insert(paths.begin(), paths.end());
+    std::erase_if(pending_groups_, [&](const auto& entry) { return removed.contains(entry.second.path); });
+    bool changed = false;
     for (auto& group : groups) {
-        const std::wstring kept = group.keep_index < group.files.size()
-            ? group.files[group.keep_index].path : std::wstring{};
-        group.files.erase(std::remove_if(group.files.begin(), group.files.end(),
-                                         [&](const DuplicateFile& file) {
-                                             return std::any_of(paths.begin(), paths.end(),
-                                                                [&](const std::wstring& path) {
-                                                                    return SamePath(file.path, path);
-                                                                });
-                                         }),
-                          group.files.end());
+        const size_t kept = group.keep_index;
+        size_t retained = 0;
         group.keep_index = 0;
-        for (size_t index = 0; index < group.files.size(); ++index) {
-            if (SamePath(group.files[index].path, kept)) {
-                group.keep_index = index;
-                break;
-            }
+        for (size_t i = 0; i < group.files.size(); ++i) {
+            auto& file = group.files[i];
+            if (removed.contains(file.path)) continue;
+            if (i == kept) group.keep_index = retained;
+            if (i != retained) group.files[retained] = std::move(file);
+            ++retained;
         }
+        if (retained == group.files.size()) continue;
+        group.files.resize(retained);
+        if (retained == 1) pending_groups_[group.id] = std::move(group.files.front());
+        changed = true;
     }
-    for (auto it = groups.begin(); it != groups.end();) {
-        if (it->files.size() >= 2) {
-            ++it;
-            continue;
-        }
-        if (it->files.size() == 1)
-            pending_groups_[it->id] = std::move(it->files.front());
-        it = groups.erase(it);
-    }
-    for (auto it = pending_groups_.begin(); it != pending_groups_.end();) {
-        const bool deleted = std::any_of(paths.begin(), paths.end(), [&](const std::wstring& path) {
-            return SamePath(it->second.path, path);
-        });
-        if (deleted) it = pending_groups_.erase(it);
-        else ++it;
-    }
+    if (!changed) return;
+    ResultsChanged();
+    std::erase_if(groups, [](const DuplicateGroup& group) { return group.files.size() < 2; });
     SortGroups();
 }
 

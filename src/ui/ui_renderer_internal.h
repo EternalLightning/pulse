@@ -1533,6 +1533,8 @@ void MakeBrush(ID2D1DeviceContext* dc, const D2D1_COLOR_F& c, ComPtr<ID2D1SolidC
     if (!br.get()) dc->CreateSolidColorBrush(c, &br);
     else br->SetColor(c);
 }
+constexpr float kCaptionButtonWidthDip = 46.0f;
+
 struct TitleChrome {
     float chrome_left = 0.0f;
     float settings_left = 0.0f;
@@ -1547,7 +1549,7 @@ struct TitleChrome {
 
 TitleChrome MakeTitleChrome(float window_w, float scale, float title_h) {
     TitleChrome c;
-    const float ctrl_w = 46.0f * scale;
+    const float ctrl_w = kCaptionButtonWidthDip * scale;
     c.chrome_left = std::max(0.0f, window_w - ctrl_w * 3.0f);
     c.theme_left = c.chrome_left;
     c.settings_left = c.chrome_left;
@@ -1560,9 +1562,9 @@ TitleChrome MakeTitleChrome(float window_w, float scale, float title_h) {
 }
 
 constexpr float kSettingsNavW = 200.0f;
-constexpr int kSettingsNavCount = 13;
+constexpr int kSettingsNavCount = 14;
 constexpr bool IsSettingsCategory(int page) { return page == 0 || (page >= 6 && page <= 9); }
-constexpr int kSettingsNavOrder[] = {0, 10, 11, 6, 7, 8, 9, 1, 2, 4, 12};
+constexpr int kSettingsNavOrder[] = {0, 10, 11, 6, 7, 8, 9, 1, 2, 4, 12, 13};
 constexpr int kSettingsNavGroupStart[] = {0, 3, 5, 7, 9};
 constexpr l10n::StringId kSettingsNavTitles[] = {
     l10n::StringId::SettingsAppearance, l10n::StringId::SettingsSearchIndex,
@@ -1572,7 +1574,7 @@ constexpr l10n::StringId kSettingsNavTitles[] = {
     l10n::StringId::SettingsPageSystem, l10n::StringId::SettingsPageFileOps,
     l10n::StringId::Settings,
     l10n::StringId::Settings,
-    l10n::StringId::SettingsCreateLink,
+    l10n::StringId::SettingsCreateLink, l10n::StringId::SettingsFileCheck,
 };
 std::wstring SettingsPageTitle(int page) {
     if (page == 11) return l10n::Pick(L"快捷访问", L"Quick access");
@@ -1581,6 +1583,9 @@ std::wstring SettingsPageTitle(int page) {
 constexpr int SettingsSidebarPage(int page) { return page == 5 ? 2 : page; }
 
 struct SettingsLayout {
+    struct CheckCard {
+        D2D1_RECT_F bounds{}, title{}, path_label[2]{}, algorithm_label{}, status{}, actions[CheckActionCount]{}, hash{};
+    } checks[2];
     struct HomeAccessFolder {
         D2D1_RECT_F card{}, title{}, path{}, up{}, down{}, remove{};
     };
@@ -1702,6 +1707,7 @@ struct SettingsLayout {
     std::vector<D2D1_RECT_F> dup_drives;
     D2D1_RECT_F dup_progress{};
     D2D1_RECT_F dup_delete_all{};
+    size_t dup_first_group = 0;
     std::vector<D2D1_RECT_F> dup_group_cards;
     std::vector<D2D1_RECT_F> dup_keep;
     std::vector<int> dup_keep_group;
@@ -1791,6 +1797,8 @@ SettingsLayout MakeSettingsLayout(const WindowViewModel& vm, const D2D1_RECT_F& 
         y = LayoutSettingsShortcuts(l, vm, scale, y, painter);
     } else if (vm.settings_page == 11) {
         y = LayoutSettingsHomeQuickAccess(l, vm, scale, y, painter);
+    } else if (vm.settings_page == 13) {
+        y = LayoutFileCheck(l, vm, scale, y, painter);
     } else if (vm.settings_page == 12) {
         const float left = l.content.left + pad, right = l.content.right - pad;
         const float inset = 16 * scale, gap = 8 * scale, height = 32 * scale;

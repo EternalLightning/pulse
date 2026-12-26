@@ -7,6 +7,7 @@
 
 #include <windows.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -56,6 +57,12 @@ struct ContentSearchRequest {
     bool resume_previous = false; // Rebind an unchanged query to another window owner.
 };
 
+struct DuplicateProof {
+    uint64_t volume = 0;
+    std::array<uint8_t, 16> file_id{};
+    std::array<uint8_t, 32> sha256{};
+};
+
 struct ContentHit {
     std::wstring path;
     std::wstring name;
@@ -66,6 +73,7 @@ struct ContentHit {
     uint32_t group = 0;
     bool removed = false;
     uint64_t file_id = 0;
+    std::shared_ptr<const DuplicateProof> duplicate;
 };
 
 enum class ContentSubscriptionFailure : uint32_t {
@@ -87,6 +95,7 @@ struct ContentSearchProgress {
     DWORD error = ERROR_SUCCESS;
     DWORD subscription_error = ERROR_SUCCESS;
     ContentSubscriptionFailure subscription_failure = ContentSubscriptionFailure::None;
+    uint64_t skipped_cloud = 0;
 };
 
 using ContentBatchCallback = std::function<bool(const ContentSearchProgress&,

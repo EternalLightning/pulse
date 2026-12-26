@@ -1069,6 +1069,7 @@ void StartLoadingPath(AppState& s, app::Tab& tab, const std::wstring& path, Path
         tab.SetSnapshot(nullptr);
     }
     tab.ClearEntryRenameHints();
+    tab.pending_template_rename.clear();
     tab.pending_created_name.clear();
     tab.pending_created_names.clear();
     s.explicit_entry_refreshes.erase(&tab);
@@ -1598,6 +1599,7 @@ void ApplyWorkerResult(AppState& s, app::WorkResult& res) {
                 }
             }
             RevealPendingCreatedItem(s, *tab);
+            if (!res.projection_only && !again) tab->pending_template_rename.clear();
             if (res.flat && tab->flat_refresh_pending) RefreshFlatListing(s, *tab);
     });
     if (again) RefreshPath(s, res.path);
@@ -1814,6 +1816,7 @@ void ToggleFlatView(AppState& s) {
         tab->pending_selected_name.clear();
         tab->pending_ensure_selection_visible = false;
         tab->pending_launched_file = {};
+        tab->pending_template_rename.clear();
         tab->pending_created_name.clear();
         tab->pending_created_names.clear();
         tab->scroll_x = 0.0f;
@@ -2081,6 +2084,10 @@ void PollUnwatchedDirectories(AppState& s, ULONGLONG now) {
     if (changed && s.hwnd) InvalidateRect(s.hwnd, nullptr, FALSE);
 }
 
+static const std::wstring& NavigationReturnSource(const app::Tab& tab) {
+    return IsArchiveView(tab.current_path) ? tab.archive_file : tab.current_path;
+}
+
 void RestoreNavigationReturnSelection(AppState& s, app::Tab& tab,
                                              const std::wstring& childName, bool ensure_visible) {
     if (childName.empty()) return;
@@ -2091,7 +2098,7 @@ void RestoreNavigationReturnSelection(AppState& s, app::Tab& tab,
     if (!tab.snapshot) return;
     for (int i = 0; i < static_cast<int>(tab.EntryCount()); ++i) {
         const fs::DirEntry& entry = tab.EntryAt(static_cast<size_t>(i));
-        if (!entry.is_dir || entry.name != childName) continue;
+        if (entry.name != childName || (!entry.is_dir && !ops::IsArchivePath(entry.name))) continue;
         tab.SelectOnly(i);
         if (ensure_visible && ActiveTab(s) == &tab) {
             EnsureRowVisible(s, tab, i);
@@ -2109,7 +2116,7 @@ void NavigateTo(AppState& s, const std::wstring& path, ui::SurfaceMotion motion)
     if (!tab) return;
     std::wstring normalized = fs::NormalizePath(path);
     const std::wstring returnedChild =
-        app::NavigationReturnChildName(tab->current_path, normalized);
+        app::NavigationReturnChildName(NavigationReturnSource(*tab), normalized);
     if (!tab->NavigateTo(normalized, motion)) return;
     RecordSearchHistory(s, normalized);
     StartLoadingPath(s, *tab, normalized);
@@ -2412,7 +2419,7 @@ void GoUp(AppState& s) {
 void GoBack(AppState& s) {
     app::Tab* tab = ActiveTab(s);
     if (!tab || !tab->CanGoBack()) return;
-    const std::wstring from = tab->current_path;
+    const std::wstring from = NavigationReturnSource(*tab);
     std::wstring path = tab->GoBack();
     const bool restore_viewport = tab->pending_history_viewport.has_value();
     StartLoadingPath(s, *tab, path);
@@ -2497,8 +2504,6 @@ void ResetLastTabToHome(AppState& s) {
     if (s.window_tabs.items.size() != 1) return;
     CancelNetworkAuthentication(s);
     NewTab(s, app::MakeHomePath());
-    // Window close also retires a pinned singleton; ordinary tab close still protects pins.
-    s.window_tabs.items.front()->pinned = false;
     s.window_tabs.CloseTab(0, false);
     s.window_tabs.tab_groups.clear();
     BindCurrentLayout(s);
