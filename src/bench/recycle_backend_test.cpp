@@ -635,14 +635,19 @@ int RunLockedError() {
     manager.SetUiWindow(owner); manager.Start([] {});
     ops::OpRequest request;
     request.type = ops::OpType::RecycleDelete; request.sources = {file.wstring()};
+    const auto wait = [&](auto ready) {
+        const auto deadline = GetTickCount64() + 20000;
+        while (GetTickCount64() < deadline) {
+            if (ready()) return true;
+            Sleep(5);
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&message); DispatchMessageW(&message); }
+        }
+        return ready();
+    };
     const auto completed_before = manager.Status().completed_ops;
     manager.Submit(request);
-    const auto deadline = GetTickCount64() + 20000;
-    while (manager.Status().completed_ops == completed_before && GetTickCount64() < deadline) {
-        Sleep(5);
-        MSG message{};
-        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&message); DispatchMessageW(&message); }
-    }
+    wait([&] { return manager.Status().completed_ops > completed_before; });
     const auto status = manager.Status();
     check(status.completed_ops > completed_before && status.phase == ops::OpPhase::Failed,
         "production recycle backend reports failure for occupied file");
@@ -650,14 +655,50 @@ int RunLockedError() {
         "delete lifecycle retains exact source and failed endpoint paths");
     check(status.failure_hr == COPYENGINE_E_SHARING_VIOLATION_SRC ||
         status.failure_hr == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION), "failure is a real sharing violation");
-    // The Shell host formats system messages in the user locale, independently of this fixture's UI language.
-    const auto expected = format::FileOperationErrorText(status.failure_hr, GetUserDefaultUILanguage());
+    // The Shell host inherits the requested Pulse UI language, which can differ from Windows.
+    const auto expected = format::FileOperationErrorText(status.failure_hr, GetThreadUILanguage());
     check(expected.size() > 20 && status.last_error.find(expected) != std::wstring::npos,
         "Shell IPC carries readable reason and original hexadecimal HRESULT");
     check(std::filesystem::exists(file) && manager.DrainCompletions().empty(),
         "failed recycle neither deletes fixture nor publishes a successful completion");
     std::cout << "[INFO] " << Utf8(status.last_error) << std::endl;
-    manager.Stop(); DestroyWindow(owner); CloseHandle(held);
+    if (!failures) {
+        for (int i = 1; i <= 12; ++i) {
+            const auto sibling = root / (L"occupied (" + std::to_wstring(i) + L").txt");
+            std::ofstream(sibling) << i;
+            request.sources.push_back(sibling.wstring());
+        }
+        manager.Submit(request);
+        const bool started = wait([&] {
+            const auto active = manager.Status();
+            return (active.phase == ops::OpPhase::Running && active.current_item == file.wstring()) ||
+                active.completed_ops > status.completed_ops;
+        });
+        Sleep(75);
+        CloseHandle(held);
+        held = nullptr;
+        const bool finished = wait([&] { return manager.Status().completed_ops > status.completed_ops; });
+        const auto after = manager.Status();
+        if (after.phase != ops::OpPhase::Completed || !std::filesystem::is_empty(root))
+            std::cout << "[INFO] batch: " << Utf8(after.last_error) << ", completed " << after.completed_items
+                      << ", original present " << std::filesystem::exists(file) << std::endl;
+        check(started && finished && after.phase == ops::OpPhase::Completed &&
+            std::filesystem::is_empty(root), "brief sharing conflict resolves within a similar-name batch");
+        if (finished && manager.CanUndo()) {
+            manager.Undo();
+            const bool restored = wait([&] { return manager.Status().completed_ops > after.completed_ops; });
+            bool exact = restored && manager.Status().phase == ops::OpPhase::Completed;
+            for (size_t i = 0; i < request.sources.size(); ++i) {
+                std::string content;
+                std::ifstream input(std::filesystem::path{request.sources[i]});
+                std::getline(input, content);
+                exact &= content == (i ? std::to_string(i) : "isolated sharing-violation fixture");
+            }
+            check(exact, "one Undo restores every original name and content");
+        } else check(false, "batch with transient lock remains undoable");
+    }
+    manager.Stop(); DestroyWindow(owner);
+    if (held) CloseHandle(held);
     const auto cleanup = std::filesystem::absolute(root).lexically_normal();
     if (cleanup.parent_path() == parent && cleanup.filename() == root.filename()) std::filesystem::remove_all(cleanup);
     return failures ? 1 : 0;

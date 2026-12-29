@@ -87,7 +87,12 @@ ViewLayout::ViewLayout(ViewMode mode, D2D1_RECT_F viewport, size_t item_count,
         content_height_ = photos_->Height();
         scroll_y_ = std::min(scroll_y_, MaxScrollY());
         break;
-    case ViewMode::ExtraLargeIcons: grid(280.0f, 240.0f + 64.0f * scale_, 240.0f, true); break;
+    case ViewMode::ExtraLargeIcons: {
+        // Preserve the 240 px thumbnail tier while keeping it larger than 96 DIP at high DPI.
+        const float side = std::max(240.0f, 120.0f * scale_);
+        grid(std::max(280.0f, side + 20.0f * scale_), side + 64.0f * scale_, side, true);
+        break;
+    }
     case ViewMode::LargeIcons: grid(116.0f, 160.0f, 96.0f); break;
     case ViewMode::MediumIcons: grid(112.0f, 112.0f, 48.0f); break;
     case ViewMode::SmallIcons: grid(144.0f, 28.0f, 16.0f); break;

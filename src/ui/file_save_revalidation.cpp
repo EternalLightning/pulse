@@ -2,6 +2,7 @@
 // Adapted from jimmgreen/pulse at b32436831a066e18448b2810bef4bf989024fc68.
 // Modified for this Pulse distribution. See LICENSE and NOTICE.
 
+#include "../common/path_parent.h"
 #include "file_save_revalidation.h"
 
 #include <algorithm>
@@ -79,12 +80,12 @@ DWORD Observe(const std::wstring& path, const std::wstring& parent,
     DWORD error = Parent(parent, first, allow_legacy_identity);
     if (no_test && !require_parent && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)) {
         out.parent_exists = false;
-        auto ancestor = std::filesystem::path(parent).parent_path();
+        auto ancestor = pulse::path::ParentDirectory(parent);
         while (!ancestor.empty()) {
             error = Parent(ancestor.wstring(), first, allow_legacy_identity);
             if (!error) break;
             if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return error;
-            const auto next = ancestor.parent_path();
+            const auto next = pulse::path::ParentDirectory(ancestor);
             if (next == ancestor) return ERROR_PATH_NOT_FOUND;
             ancestor = next;
         }
@@ -128,7 +129,7 @@ SaveRevalidationResult CaptureSaveConfirmation(const SaveTargetRequest& request,
         return Failed(resolved.state == SaveTargetState::Unsupported ? ERROR_NOT_SUPPORTED : ERROR_INVALID_NAME);
     SaveConfirmationSnapshot snapshot;
     snapshot.path_ = resolved.path;
-    snapshot.parent_ = std::filesystem::path(resolved.path).parent_path().wstring();
+    snapshot.parent_ = pulse::path::ParentDirectory(resolved.path).wstring();
     snapshot.filter_index_ = resolved.filter_index;
     snapshot.caller_validates_access_ = request.caller_validates_access;
     snapshot.no_test_file_create_ = request.no_test_file_create;

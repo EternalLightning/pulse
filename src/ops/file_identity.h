@@ -12,4 +12,13 @@ namespace pulse::ops {
 using FileIdentity = pulse::FileIdentity;
 using pulse::ReadFileIdentity;
 
+// IDs survive in-place edits. Undo of a copy or creation also needs its version.
+struct ProducedVersion {
+    uint64_t size = 0;
+    uint64_t written = 0;
+    uint64_t changed = 0;
+    DWORD kind = 0;
+    bool operator==(const ProducedVersion&) const = default;
+};
+
 } // namespace pulse::ops

@@ -3,6 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
+#include "../common/path_parent.h"
 #include "archive_navigation.h"
 #include "archive_dialog.h"
 #include "app_file_picker.h"
@@ -14,7 +15,6 @@
 #include "entry_sort.h"
 #include "shell_path.h"
 #include "../common/localization.h"
-#include "../common/file_operation_error.h"
 #include "../ui/file_operation_dialog.h"
 #include <atomic>
 #include <algorithm>
@@ -124,15 +124,19 @@ std::optional<ops::ArchiveOperationResult> RunExtraction(AppState& s, const std:
                 task->decision.reset();
                 return decision;
             };
-            static_cast<ops::ArchiveOperationResult&>(*task->result) =
-                ops::ExtractArchive(file, destination, selected, password, &task->cancel,
-                    [task](const ops::ArchiveProgress& progress) {
-                        std::lock_guard lock(task->progress_mutex);
-                        task->progress = progress;
-                        task->peak_bytes_per_second = (std::max)(task->peak_bytes_per_second, progress.bytes_per_second);
-                    }, resolve);
-            if (task->result->outcome == ops::ArchiveOutcome::Success && !member.empty())
-                task->result->open_path = (std::filesystem::path(destination) / member).make_preferred().wstring();
+            const auto update = [task](const ops::ArchiveProgress& progress) {
+                std::lock_guard lock(task->progress_mutex);
+                task->progress = progress;
+                task->peak_bytes_per_second = (std::max)(task->peak_bytes_per_second, progress.bytes_per_second);
+            };
+            auto& result = static_cast<ops::ArchiveOperationResult&>(*task->result);
+            if (member.empty()) {
+                result = ops::ExtractArchive(file, destination, selected, password, &task->cancel, update, resolve);
+            } else {
+                auto opened = ops::ExtractArchiveMemberForOpen(file, member, password, &task->cancel, update);
+                task->result->open_path = std::move(opened.path);
+                result = std::move(opened);
+            }
         } catch (...) {
             task->result->outcome = ops::ArchiveOutcome::Failed;
             task->result->error = l10n::Get(l10n::StringId::ArchiveExtractFailed);
@@ -221,13 +225,7 @@ std::wstring ArchiveParent(const std::wstring& path) {
     return ArchiveViewPath(file, slash == std::wstring::npos ? L"" : prefix.substr(0, slash + 1));
 }
 void CleanupArchiveFiles() {
-    std::error_code error;
-    const auto temp = std::filesystem::temp_directory_path(error);
-    if (error) return;
-    const auto owned = temp / L"PulseArchive" / std::to_wstring(GetCurrentProcessId());
-    // Only the current process's private extraction directory is owned here.
-    if ((GetFileAttributesW(owned.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return;
-    std::filesystem::remove_all(owned, error);
+    ops::CleanupOpenedArchiveMembers();
 }
 void LoadArchiveView(AppState& s, app::Tab& tab, bool refresh) {
     if (tab.archive_cancel) tab.archive_cancel->store(true);
@@ -331,16 +329,6 @@ bool OpenArchiveSelection(AppState& s) {
         // Opening a member uses a private temporary extraction, never the source folder.
         const auto file = tab->archive_file, password = tab->archive_password;
         const auto member = tab->archive_prefix + entry.name;
-        std::error_code error;
-        const auto temporary = std::filesystem::temp_directory_path(error);
-        if (error) {
-            tab->SetBannerTitle(app::BannerType::Other, l10n::Get(l10n::StringId::ArchiveOpenFailed));
-            tab->banner_message = format::FileOperationErrorText(HRESULT_FROM_WIN32(error.value()));
-            InvalidateRect(s.hwnd, nullptr, FALSE);
-            return true;
-        }
-        const auto destination = (temporary / L"PulseArchive" /
-            std::to_wstring(GetCurrentProcessId()) / std::to_wstring(next_request++)).wstring();
         auto open_password = password;
         const auto source_view = tab->current_path;
         const auto source_generation = tab->applied_generation;
@@ -354,7 +342,7 @@ bool OpenArchiveSelection(AppState& s) {
                 !current.loading && current.snapshot) source_still_active = true;
         });
         if (!source_still_active) return true;
-        RunExtraction(s, file, destination, {member}, open_password, member, source_view, source_generation);
+        RunExtraction(s, file, {}, {}, open_password, member, source_view, source_generation);
     }
     return true;
 }
@@ -396,7 +384,7 @@ void ExtractArchiveFile(AppState& s, std::wstring file, ArchiveExtractMode mode)
                 return PickPulsePath(s, owner, std::move(picker), path);
             })) return;
     } else {
-        options.destination = archive.parent_path().wstring();
+        options.destination = pulse::path::ParentDirectory(archive).wstring();
         options.create_folder = mode == ArchiveExtractMode::OwnFolder;
         if (options.create_folder) options.folder_name = app::SuggestedArchiveFolder(file);
     }

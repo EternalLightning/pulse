@@ -54,7 +54,13 @@ int main() {
         0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
         0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad};
     std::wstring error;
-    Check(pulse::ops::Sha256File(file.wstring(), cancel, pause, digest, error) && digest == expected,
+    const auto hash_fixture = [&] {
+        pulse::ops::VerificationFile input;
+        std::vector<uint8_t> buffer;
+        return pulse::ops::OpenVerificationFile(file.wstring(), input) == S_OK &&
+            pulse::ops::Sha256Handle(input.get(), file.wstring(), cancel, pause, digest, error, buffer);
+    };
+    Check(hash_fixture() && digest == expected,
         "copy verification returns the known SHA-256 digest for abc");
 
     DWORD handles_before = 0, handles_after = 0;
@@ -62,26 +68,48 @@ int main() {
     unsigned exceptions = 0;
     for (unsigned i = 0; i < 32; ++i) {
         fail_large_allocation = true;
-        try { pulse::ops::Sha256File(file.wstring(), cancel, pause, digest, error); }
+        try { hash_fixture(); }
         catch (const std::bad_alloc&) { ++exceptions; }
         fail_large_allocation = false;
     }
     const bool counted_after = GetProcessHandleCount(GetCurrentProcess(), &handles_after) != FALSE;
     Check(exceptions == 32 && counted_before && counted_after && handles_after <= handles_before,
         "buffer allocation exceptions release every opened verification file handle");
-    Check(pulse::ops::Sha256File(file.wstring(), cancel, pause, digest, error) && digest == expected,
+    Check(hash_fixture() && digest == expected,
         "hashing remains usable after allocation exceptions");
 
     error.clear();
-    Check(!pulse::ops::Sha256File((root / L"missing.txt").wstring(), cancel, pause, digest, error) &&
-        error.find(L"0x80070002") != std::wstring::npos,
+    const auto other = root / L"other.txt";
+    std::vector<uint8_t> buffer;
+    std::wstring failed_path;
+    const auto verify = [&](const fs::path& source, const fs::path& destination) {
+        return pulse::ops::VerifyCopiedFile(source.wstring(), destination.wstring(), cancel, pause, buffer, failed_path);
+    };
+    const auto missing = verify(other, file);
+    Check(missing == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && failed_path == other &&
+        pulse::format::FileOperationErrorText(missing).find(L"0x80070002") != std::wstring::npos,
         "missing verification input reports its original file-not-found error");
+    Check(verify(file, other) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && failed_path == other,
+        "missing verification output retains the destination error and path");
+    { std::ofstream out(other, std::ios::binary); out << "abd"; }
+    Check(verify(file, other) == HRESULT_FROM_WIN32(ERROR_CRC) && failed_path == other,
+        "unequal file contents report a checksum mismatch");
+    { std::ofstream out(other, std::ios::binary); out << "abc"; }
+    Check(verify(file, other) == S_OK && failed_path.empty(), "matching copies clear stale verification errors");
+    Check(verify(root, other) == HRESULT_FROM_WIN32(ERROR_FILE_INVALID),
+        "a directory in place of a file cannot silently bypass copy verification");
+    HANDLE writer = CreateFileW(other.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(writer != INVALID_HANDLE_VALUE && verify(file, other) == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) &&
+        failed_path == other, "an active writer prevents verification and reports the locked destination");
+    if (writer != INVALID_HANDLE_VALUE) CloseHandle(writer);
+    Check(DeleteFileW(other.c_str()) != FALSE, "verification releases the destination handle");
     error.clear();
     pause.store(true);
     digest.fill(0xA5);
     const auto unchanged = digest;
     std::thread canceller([&] { Sleep(30); cancel.store(true); });
-    const bool hashed = pulse::ops::Sha256File(file.wstring(), cancel, pause, digest, error);
+    const bool hashed = hash_fixture();
     canceller.join();
     Check(!hashed && digest == unchanged && error.empty(),
         "cancelling paused verification exits without publishing a partial digest");

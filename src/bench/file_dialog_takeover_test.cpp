@@ -18,6 +18,7 @@
 #include "../ipc/picker_client.h"
 #include "../shell_bridge/file_dialog_client_state.h"
 #include "../shell_bridge/file_dialog_wrapper.h"
+#include "../ui/file_save_model.h"
 
 #include <ole2.h>
 #include <servprov.h>
@@ -685,6 +686,7 @@ class DialogEventProbe final : public Microsoft::WRL::RuntimeClass<
     Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IFileDialogEvents> {
 public:
     ComPtr<IShellItem> expected_native_folder;
+    bool check_filter = false;
     bool reached_native_folder = false;
     bool request_shell_service = false, requested_in_bridge = false, received_native_service = false;
     ComPtr<IFolderView2> qq_selection_view;
@@ -732,6 +734,10 @@ public:
     HRESULT STDMETHODCALLTYPE OnFolderChange(IFileDialog* dialog) override {
         caller_thread_ &= GetCurrentThreadId() == thread_;
         ++folder_changes_;
+        if (check_filter) {
+            UINT index = 0;
+            candidate_ &= dialog->GetFileTypeIndex(&index) == S_OK && index == 1;
+        }
         if (!qq_expected_path.empty()) {
             ComPtr<IServiceProvider> provider;
             ComPtr<IShellBrowser> browser;
@@ -864,6 +870,7 @@ bool BridgeEventCase(const std::filesystem::path& directory, const std::filesyst
         FAILED(dialog->SetFileTypes(1, filters)) || FAILED(dialog->SetTitle(title)) ||
         (request_shell_service && FAILED(dialog->SetOkButtonLabel(L"确认"))) ||
         FAILED(dialog->SetFileName(L"sample.txt")) || FAILED(dialog->Advise(sink.Get(), &cookie))) return false;
+    sink->check_filter = test == BridgeEventTest::Veto;
     sink->request_shell_service = request_shell_service;
     if (test == BridgeEventTest::QqSelection) sink->qq_expected_path = (directory / L"sample.txt").wstring();
     const HWND owner = CreateFocusOwner();
@@ -921,6 +928,53 @@ bool BridgeEventCase(const std::filesystem::path& directory, const std::filesyst
         static_cast<unsigned long>(shown), saw_picker, saw_native, sink->Attempts(), sink->Candidate(),
         sink->OnCallerThread(), sink->FolderChanges());
     return passed;
+}
+
+bool BridgeFilterIndex(const std::filesystem::path& directory) {
+    using namespace pulse::shell_bridge;
+    const auto module = LoadLibraryExW(L"comdlg32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using Entry = HRESULT (WINAPI*)(REFCLSID, REFIID, void**);
+    const auto entry = module ? std::bit_cast<Entry>(GetProcAddress(module, "DllGetClassObject")) : nullptr;
+    ComPtr<IShellItem> initial;
+    if (!entry || FAILED(SHCreateItemFromParsingName(directory.c_str(), nullptr, IID_PPV_ARGS(&initial)))) return false;
+    const COMDLG_FILTERSPEC filters[] = {{L"Images", L"*.png"}, {L"Text", L"*.txt"}};
+    for (bool save : {false, true}) {
+        for (bool filtered : {false, true}) {
+            ComPtr<IClassFactory> factory;
+            ComPtr<IFileDialog> native, dialog;
+            bool invoked = false;
+            FileDialogBridgeServices services;
+            services.run_bridge = [&](const wire::Message& message, HWND, HANDLE) {
+                const auto& request = std::get<wire::Request>(message.body);
+                invoked = request.filters.size() == (filtered ? 2u : 0u);
+                wire::Response result;
+                result.operation = request.operation;
+                result.status = wire::Status::Accepted;
+                result.paths.push_back((directory / (save ? L"new.txt" : L"sample.txt")).u16string());
+                result.filter_index = filtered ? 1 : 0;
+                return wire::Message{message.request_id, std::move(result)};
+            };
+            const auto options = FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT |
+                (save ? FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN : FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+            GUID client{};
+            if (FAILED(CoCreateGuid(&client))) return false;
+            struct Cleanup {
+                FileDialogClientState state;
+                GUID guid;
+                ~Cleanup() { state.Clear(&guid); }
+            } cleanup{FileDialogClientState(save), client};
+            UINT index = UINT_MAX;
+            if (FAILED(entry(save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog, IID_PPV_ARGS(&factory))) ||
+                FAILED(factory->CreateInstance(nullptr, IID_PPV_ARGS(&native))) ||
+                FAILED(WrapNativeFileDialog(save ? DialogFactory::Save : DialogFactory::Open,
+                    native.Get(), services, IID_PPV_ARGS(&dialog))) ||
+                FAILED(dialog->SetClientGuid(client)) || FAILED(dialog->SetOptions(options)) ||
+                FAILED(dialog->SetFolder(initial.Get())) || (filtered && FAILED(dialog->SetFileTypes(2, filters))) ||
+                dialog->Show(nullptr) != S_OK || !invoked || FAILED(dialog->GetFileTypeIndex(&index)) ||
+                index != (filtered ? 2u : 0u)) return false;
+        }
+    }
+    return true;
 }
 
 bool BridgeDirectoryMemory(const std::filesystem::path& directory) {
@@ -1543,6 +1597,53 @@ bool SidebarCase(const std::filesystem::path& folder, bool with_tabs) {
 int wmain(int argc, wchar_t** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const std::wstring_view mode = argc == 4 ? argv[1] : L"";
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--save-path-only") {
+        using namespace pulse::ui;
+        SaveTargetRequest request;
+        request.directory = LR"(C:\current)";
+        request.default_extension = L"txt";
+        request.no_test_file_create = true;
+        int failures = 0;
+        for (const auto path : {LR"(\\server\share)", LR"(\\server\share\)", LR"(\\?\UNC\server\share)",
+                                LR"(\\?\UNC\server\share\)", LR"(\\server\share\folder\)", LR"(C:\)"}) {
+            request.filename = path;
+            const auto result = ResolveSaveTarget(request);
+            SaveTargetRequest bridge;
+            const bool ok = result.state == SaveTargetState::InvalidName && result.path.empty() &&
+                !SetSaveTargetPath(path, bridge);
+            std::printf("[%s] Save requires a filename for %ls\n", ok ? "PASS" : "FAIL", path);
+            failures += !ok;
+        }
+        const auto check = [&](const wchar_t* path, const wchar_t* parent, const wchar_t* leaf, const wchar_t* expected) {
+            request.filename = path;
+            const auto result = ResolveSaveTarget(request);
+            SaveTargetRequest bridge;
+            bridge.default_extension = request.default_extension;
+            const bool ok = result.state == SaveTargetState::Resolved && result.path == expected &&
+                SetSaveTargetPath(path, bridge) && bridge.directory == parent && bridge.filename == leaf &&
+                ResolveSaveTarget(bridge).path == expected;
+            std::printf("[%s] Save and bridge agree on %ls\n", ok ? "PASS" : "FAIL", path);
+            failures += !ok;
+        };
+        check(LR"(\\server\share\note)", LR"(\\server\share)", L"note", LR"(\\server\share\note.txt)");
+        check(LR"(\\?\UNC\server\share\note.md)", LR"(\\server\share)", L"note.md", LR"(\\server\share\note.md)");
+        check(LR"(\\server\share\dir\note)", LR"(\\server\share\dir)", L"note", LR"(\\server\share\dir\note.txt)");
+        check(LR"(C:\note)", LR"(C:\)", L"note", LR"(C:\note.txt)");
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--mapped-path-only") {
+        using namespace pulse::picker_user_storage;
+        Path mapped;
+        const auto root = LR"(\\?\UNC\server\share\project)";
+        const bool passed = Parse(LR"(Z:\folder\file.txt)", mapped) &&
+            MatchesResolvedRoot(mapped, root, LR"(\\?\UNC\server\share\project\folder\file.txt)") &&
+            MatchesResolvedRoot(mapped, LR"(\Device\Mup\server\share\)", LR"(\Device\Mup\server\share\folder\file.txt)") &&
+            !MatchesResolvedRoot(mapped, root, LR"(\\?\UNC\server\other\project\folder\file.txt)") &&
+            !MatchesResolvedRoot(mapped, root, LR"(\\?\UNC\server\share\project\other\file.txt)") &&
+            !MatchesResolvedRoot(mapped, root, LR"(\\?\UNC\server\share\project2\folder\file.txt)");
+        std::printf("[%s] Mapped file identity requires the entire resolved root and relative path\n", passed ? "PASS" : "FAIL");
+        return passed ? 0 : 1;
+    }
     if (mode == L"--portable-handoff") return PortableHandoffCase(argv[3], argv[2]);
     if (mode == L"--selection-basket") {
         const auto root = std::filesystem::absolute(argv[3]) /
@@ -1631,6 +1732,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool shell_service_takeover = argc == 3 && wcscmp(argv[2], L"--shell-service-takeover") == 0;
     const bool qq_selection = argc == 3 && wcscmp(argv[2], L"--qq-selection-service") == 0;
     const bool local_only = argc == 3 && wcscmp(argv[2], L"--local-only") == 0;
+    const bool filter_only = argc == 3 && wcscmp(argv[2], L"--filter-index-only") == 0;
     const bool memory_only = argc == 3 && wcscmp(argv[2], L"--client-state-only") == 0;
     const bool sidebar_only = argc == 3 && wcscmp(argv[2], L"--sidebar-only") == 0;
     const bool shortcut_location_only = argc == 3 && wcscmp(argv[2], L"--shortcut-location-only") == 0;
@@ -1644,12 +1746,20 @@ int wmain(int argc, wchar_t** argv) {
         !custom_open_only && !host_only && !sidebar_only && !local_only && !focus_only &&
         !accept_focus_only && !save_focus_only && !bridge_focus_only &&
         !shortcut_location_only && !events_only && !shell_service_only && !shell_service_takeover && !qq_selection &&
-        !memory_only) return 2;
+        !memory_only && !filter_only) return 2;
     pulse::l10n::Initialize(GetModuleHandleW(nullptr), L"en-US");
     const auto folder = std::filesystem::absolute(argv[1]) /
         (L"picker-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     if (!std::filesystem::create_directories(folder)) return 2;
     std::ofstream(folder / L"sample.txt") << "fixture";
+    if (filter_only) {
+        pulse::storage::OverrideDefaultRootForTesting((folder / L"profile").wstring());
+        const auto ole = OleInitialize(nullptr);
+        const bool passed = SUCCEEDED(ole) && BridgeFilterIndex(folder);
+        if (SUCCEEDED(ole)) OleUninitialize();
+        std::printf("[%s] Open and save return zero without filters and one-based selected types\n", passed ? "PASS" : "FAIL");
+        return passed ? 0 : 1;
+    }
     if (memory_only) {
         const auto ole = OleInitialize(nullptr);
         const bool passed = SUCCEEDED(ole) && BridgeDirectoryMemory(folder);

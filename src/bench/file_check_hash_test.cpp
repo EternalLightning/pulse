@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../app/file_check_hash.h"
+#include "../app/file_check_gpg.h"
 #include <windows.h>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,19 @@ int main() {
         std::cout << (pass ? "[PASS] " : "[FAIL] ") << name << '\n';
         if (!pass) ++failures;
     };
+    const std::string good = "[GNUPG:] GOODSIG 1234 Name [GNUPG:] VALIDSIG AABBCCDD text\r\n";
+    const auto status = good + "[GNUPG:] VALIDSIG 0123456789ABCDEF0123456789ABCDEF01234567 2026-01-01\r\n";
+    const auto verified = FileCheckVerificationResult(true, status, true);
+    check(verified.ends_with(L"\r\n0123456789ABCDEF0123456789ABCDEF01234567") &&
+          verified.find(L"AABBCCDD") == verified.npos, "only display fingerprints from status records");
+    check(FileCheckVerificationResult(true, good, true).starts_with(L"Could not verify") &&
+          FileCheckVerificationResult(false, status, true).starts_with(L"Could not verify") &&
+          FileCheckVerificationResult(true, good + "[GNUPG:] VALIDSIG ABC! 1\n", true).starts_with(L"Could not verify"),
+          "require successful verification and a valid fingerprint record");
+    check(FileCheckVerificationResult(true, status + "[GNUPG:] ERRSIG 1\n", true).starts_with(L"Could not verify") &&
+        FileCheckVerificationResult(false, status + "[GNUPG:] ERRSIG 1\n[GNUPG:] NO_PUBKEY 1\n", true) == L"Missing public key." &&
+        FileCheckVerificationResult(true, status + "[GNUPG:] BADSIG 1\n", true) == L"Signature mismatch.",
+        "a later failure takes precedence over earlier valid signature records");
     std::ofstream(input, std::ios::binary) << "abc";
     const auto hashes = RunFileCheckHash(input, L"", true, cancel);
     for (int i = 0; i < 5; ++i) {
@@ -60,6 +74,13 @@ int main() {
     check(verify("SHA-256 (样 本.txt) = " + sha).ok, "BSD");
     check(!verify("MD5 (样 本.txt) = " + sha).ok, "wrong BSD label");
     check(!verify(sha + " *other").ok, "wrong filename");
+    check(!verify(sha + " *other/样 本.txt").ok, "same filename in another directory");
+    check(verify(std::string(64, '0') + " *other/样 本.txt\n" + sha + " *./样 本.txt").ok,
+          "resolve relative entries against checksum file");
+    check(!verify(sha + "   样 本.txt").ok, "GNU filename with leading space");
+    const auto named = sha + " *样 本.txt";
+    check(verify(sha + "\n" + named).ok && verify(named + "\n" + sha).ok,
+          "bare digest cannot shadow a named checksum");
     check(!verify(sha + " *").ok, "missing binary filename");
     check(!verify(sha + " *样 本.txt\n" + std::string(64, 'a') + " *样 本.txt").ok, "conflict");
     const auto mismatch = verify(std::string(64, '0'));

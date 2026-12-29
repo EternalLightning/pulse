@@ -52,6 +52,26 @@
 
 namespace pulse::ui {
 namespace {
+constexpr std::wstring PickerButtonText(std::wstring_view label) {
+    std::wstring result;
+    for (size_t i = 0; i < label.size(); ++i) {
+        const bool parentheses = i + 3 < label.size() &&
+            ((label[i] == L'(' && label[i + 3] == L')') || (label[i] == L'（' && label[i + 3] == L'）'));
+        if (parentheses && label[i + 1] == L'&' && label[i + 2] != L'&') {
+            while (!result.empty() && result.back() == L' ') result.pop_back();
+            i += 3;
+        } else if (label[i] == L'&' && i + 1 < label.size() && label[i + 1] != L' ') {
+            result += label[++i];
+        } else {
+            result += label[i];
+        }
+    }
+    return result;
+}
+
+static_assert(PickerButtonText(L"选择文件夹(&S)") == L"选择文件夹");
+static_assert(PickerButtonText(L"&Save && Close") == L"Save & Close");
+
 
 using l10n::Get;
 using l10n::StringId;
@@ -181,7 +201,8 @@ public:
           basket_(static_cast<bool>(spec.on_snapshot)) {
         const auto action = spec.mode == PickerMode::Folder ? StringId::PickerSelectFolder
             : spec.mode == PickerMode::Save ? StringId::PickerSave : StringId::Open;
-        primary_label_ = spec.ok_button_label.empty() ? Get(action) : spec.ok_button_label;
+        primary_label_ = PickerButtonText(spec.ok_button_label);
+        if (primary_label_.empty()) primary_label_ = Get(action);
         title_ = spec.title.empty() ? Get(action) : spec.title;
         cancel_label_ = Get(StringId::Cancel);
         windows_label_ = Get(StringId::PickerWindowsDialog);
@@ -329,7 +350,9 @@ private:
         return HorizontalList() ? layout.MaxScrollX() : layout.MaxScrollY();
     }
     bool CanPick(bool during_projection = false) const {
-        return (!request_ || (during_projection && request_->project_only)) &&
+        // The bridge receives the picker HWND in ReportReady. Early Enter must
+        // not publish a snapshot or submit a candidate with a null window.
+        return (!spec_.on_snapshot || ready_) && (!request_ || (during_projection && request_->project_only)) &&
             loaded_ && !waiting_ && !file_operation_ && !submit_locked_;
     }
     bool HasFilter() const { return has_name_ && !spec_.filters.empty(); }
@@ -943,8 +966,13 @@ private:
             return;
         }
         std::vector<std::wstring> paths;
-        if (command != NewFile && command != NewFolder && command != NewText)
-            for (const int row : SelectedRows()) paths.push_back(EntryPath(row));
+        ops::OpRequest request;
+        if (command != NewFile && command != NewFolder && command != NewText) {
+            for (const int row : SelectedRows()) {
+                paths.push_back(EntryPath(row));
+                if (command == Recycle) request.delete_identities.push_back(EntryAt(row).identity);
+            }
+        }
         if (command == Cut || command == Copy || command == CopyPath) {
             BeginFileOperation(ops::PickerClipboardWrite{std::move(paths), command == Cut, command == CopyPath});
             return;
@@ -953,7 +981,6 @@ private:
             BeginFileOperation(ops::PickerProperties{std::move(paths)});
             return;
         }
-        ops::OpRequest request;
         if (command == Recycle) {
             request.type = ops::OpType::RecycleDelete;
             request.sources = std::move(paths);
@@ -1519,7 +1546,7 @@ private:
         case Address: BeginAddressEdit(); break;
         case Primary: Submit(); break;
         case BasketMenu: ShowBasketMenu(); break;
-        case CustomButton: if (spec_.on_custom_button) spec_.on_custom_button(Snapshot()); break;
+        case CustomButton: if (ready_ && spec_.on_custom_button) spec_.on_custom_button(Snapshot()); break;
         case Filter: ChooseFilter(); break;
         case Sort:
         case Group: ChooseOrder(id); break;
@@ -2216,11 +2243,12 @@ private:
             const float left = std::min(bounds.left, right - width);
             painter_.DrawTooltip(D2D1::RectF(left, bounds.top - Px(30), left + width, bounds.top - Px(2)), path);
         }
-        EndSurface(compositor_);
+        // Hand off once drawing succeeds, even if the picker is currently occluded.
+        const bool frame_ready = EndSurface(compositor_);
         const bool snapped = snap_motion_;
         ScheduleFrame();
         if (snapped) snap_motion_ = false;
-        return compositor_.CanScheduleAnimationFrame();
+        return frame_ready;
     }
 
     static bool HasToolTip(Control id) {

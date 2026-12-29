@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../ops/delete_operation.h"
+#include "../ops/destination_guard.h"
 #include "../ops/recycle_undo_validation.h"
 #include "../ipc/shell_client.h"
 #include "../common/localization.h"
@@ -251,6 +252,15 @@ int ManualRestoreFixtures() {
         read(undo_original) == "occupied target" && read(undo_payload) == "undo payload" &&
         !std::filesystem::exists(root / L"undo - 副本.txt"),
         "undo uses atomic no-replace restoration and never silently substitutes a keep-both target");
+    {
+        DestinationGuard guard;
+        std::wstring error;
+        const auto restored = root / L"restored.txt";
+        Check(guard.Capture(root.native(), error) && guard.PinDirectories(root.native(), error) &&
+            RestoreRecyclePair(undo_original.native(), undo_payload.native(), restored.native(), identity, code, &guard) &&
+            read(restored) == "undo payload" && read(undo_original) == "occupied target",
+            "guarded restore adds a name under the pinned parent and preserves the occupied original");
+    }
     request.is_undo = false; request.recycle_undo_identities.clear();
     request.sources = {(root / L"cancel.txt").wstring()}; request.recycle_paths = {bad.wstring()};
     TransferIntegrationProbe::CancelRestore(manager, request);

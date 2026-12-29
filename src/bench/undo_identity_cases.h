@@ -253,8 +253,23 @@ inline int RunUndoIdentityRegressions(const std::wstring& fixture_root) {
             child.reset();
             track_recycled_fixture(manager, folder);
             previous = manager.Status().completed_ops;
+            const HWND owner = CreateWindowExW(0, L"STATIC", L"Undo folder", 0,
+                0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+            manager.SetUiWindow(owner);
             manager.Undo();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!manager.PendingDeleteConfirmation() && manager.Status().completed_ops == previous &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const auto pending = manager.PendingDeleteConfirmation();
+            const bool reviewed = pending && pending->plan.review_folder_contents &&
+                pending->plan.targets.size() == 1 && pending->plan.targets[0].path == folder &&
+                pending->plan.targets[0].disposition == DeleteDisposition::RecycleRequested;
+            check(reviewed, L"undoing a nonempty created folder requires explicit review before recycling");
+            if (pending) manager.ResolveDeleteConfirmation(pending->token, reviewed);
             const bool finished = wait_done(manager, previous);
+            manager.SetUiWindow(nullptr);
+            if (owner) DestroyWindow(owner);
             print_undo_status(manager, L"CreateFolder", finished);
             check(finished && !exists(folder) && manager.Status().last_error.empty(),
                 L"unchanged created directory still undoes through native RecycleItem");

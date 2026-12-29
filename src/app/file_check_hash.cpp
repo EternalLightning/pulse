@@ -8,6 +8,7 @@
 #include "../common/unique_resource.h"
 #include "../common/utf8_file.h"
 #include <bcrypt.h>
+#include <filesystem>
 
 namespace pulse {
 namespace {
@@ -73,7 +74,9 @@ Entry ParseEntry(std::wstring_view line) {
     const auto token = line.substr(0, split);
     const auto index = DigestIndex(token);
     if (index != unknown) {
-        auto name = Trim(line.substr(token.size()));
+        auto name = line.substr(token.size());
+        if (name.starts_with(L"  ")) return {name.substr(2), token, index};
+        name = Trim(name);
         if (name == L"*") return {};
         if (name.starts_with(L'*')) name.remove_prefix(1);
         return {name, token, index};
@@ -89,10 +92,23 @@ Entry ParseEntry(std::wstring_view line) {
     return {line.substr(open + 1, close - open - 1), value, algorithm};
 }
 
+bool MatchesFile(std::wstring_view name, std::wstring_view file, std::wstring_view manifest) {
+    if (name.find(L'\0') != name.npos || !path::EqualInsensitive(Leaf(name), Leaf(file))) return false;
+    if (name.find_first_of(L"/\\") == name.npos) return true;
+    namespace fs = std::filesystem;
+    const auto entry = fs::path(manifest).parent_path() / fs::path(name);
+    std::error_code ec;
+    const auto expected = fs::absolute(entry, ec).lexically_normal();
+    if (ec) return false;
+    const auto selected = fs::absolute(fs::path(file), ec).lexically_normal();
+    return !ec && path::EqualInsensitive(expected.native(), selected.native());
+}
+
 Entry FindEntry(std::wstring_view text, std::wstring_view file, std::wstring_view manifest,
                 const std::atomic_bool& cancel) {
     const auto suffix = AlgorithmIndex(manifest.substr(manifest.rfind(L'.') + 1));
     Entry found;
+    Entry bare;
     size_t lines = 0;
     while (!text.empty() && !cancel.load()) {
         const auto end = text.find(L'\n');
@@ -102,12 +118,15 @@ Entry FindEntry(std::wstring_view text, std::wstring_view file, std::wstring_vie
         ++lines;
         const auto entry = ParseEntry(line);
         if (entry.index == unknown || (suffix != unknown && suffix != entry.index)) continue;
-        if (!entry.name.empty() && !path::EqualInsensitive(Leaf(entry.name), Leaf(file))) continue;
+        if (entry.name.empty()) {
+            bare = entry;
+            continue;
+        }
+        if (!MatchesFile(entry.name, file, manifest)) continue;
         if (found.index != unknown && !path::EqualInsensitive(found.digest, entry.digest)) return {};
         found = entry;
     }
-    if (found.name.empty() && lines != 1) return {};
-    return found;
+    return lines == 1 && bare.index != unknown ? bare : found;
 }
 
 } // namespace

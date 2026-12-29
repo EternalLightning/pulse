@@ -136,7 +136,7 @@ std::wstring TooltipForHover(AppState& s);
 // must call this, or a hover field silently stops updating.
 void ApplyHoverTarget(AppState& s, const ui::HitTestResult& hit);
 std::wstring EntryFullPath(const app::Tab& tab, int index);
-std::vector<std::wstring> SelectedFullPaths(const app::Tab& tab);
+std::vector<std::wstring> SelectedFullPaths(const app::Tab& tab, std::vector<FileIdentity>* identities = nullptr);
 std::wstring TagDiscoveryKey(std::wstring path);
 void QueueVisibleTagDiscovery(AppState& s);
 std::wstring SelectedFullPath(AppState& s);

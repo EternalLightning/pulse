@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../common/path_parent.h"
 #include "ops_manager_internal.h"
+#include "produced_undo.h"
 #include "transfer_hash.h"
+#include "transfer_link_destinations.h"
 #include "../common/file_name.h"
 #include "../common/file_operation_error.h"
 #include "../common/localization.h"
@@ -13,8 +16,9 @@
 #include <unordered_set>
 
 namespace pulse::ops {
+
 namespace {
-std::wstring Parent(const std::wstring& path) { return std::filesystem::path(path).parent_path().wstring(); }
+std::wstring Parent(const std::wstring& name) { return path::ParentDirectory(name).wstring(); }
 std::wstring Leaf(const std::wstring& path) { return std::filesystem::path(path).filename().wstring(); }
 std::wstring Join(const std::wstring& parent, const std::wstring& name) {
     return (std::filesystem::path(parent) / name).wstring();
@@ -30,13 +34,43 @@ bool SameNormalizedObjectPath(const std::wstring& a, const std::wstring& b) {
     FileIdentity left, right;
     return ReadPathFileIdentity(a, left) && left.Valid() && ReadPathFileIdentity(b, right) && left == right;
 }
+HRESULT CheckBatchRename(const OpRequest& req, const std::vector<FileObjectReference>& references,
+    std::wstring& failed_path, const std::function<bool()>& cancelled) {
+    const auto less = [](const std::wstring& a, const std::wstring& b) {
+        return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    };
+    std::set<std::wstring, decltype(less)> sources, targets;
+    if (!req.new_names.empty() && req.new_names.size() != req.sources.size()) return E_INVALIDARG;
+    for (size_t i = 0; i < req.sources.size(); ++i) {
+        if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        const auto& name = req.new_names.empty() ? req.new_name : req.new_names[i];
+        failed_path = req.sources[i];
+        if (!path::IsValidFileName(name)) return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+        if (!references[i].identity.Valid()) return HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+        const auto source = fs::NormalizePath(req.sources[i]);
+        if (!sources.insert(source).second) return E_INVALIDARG;
+        failed_path = Join(Parent(req.sources[i]), name);
+        const auto target = fs::NormalizePath(failed_path);
+        if (!targets.insert(target).second) return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+        // An earlier rename can free this name. A later one cannot, including in a cycle.
+        if (path::EqualInsensitive(source, target)) {
+            FileIdentity existing;
+            if (ReadPathFileIdentity(target, existing) && existing != references[i].identity)
+                return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+        } else if (!sources.contains(target) && GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+        }
+    }
+    failed_path.clear();
+    return S_OK;
+}
 std::vector<std::wstring> DestinationAndAncestors(const std::wstring& destination) {
     std::vector<std::wstring> paths;
     paths.push_back(fs::NormalizePath(destination));
-    auto ancestor = std::filesystem::path(destination).lexically_normal().parent_path();
+    auto ancestor = path::ParentDirectory(paths.front());
     while (!ancestor.empty()) {
         paths.push_back(fs::NormalizePath(ancestor.wstring()));
-        const auto next = ancestor.parent_path();
+        const auto next = path::ParentDirectory(ancestor);
         if (next == ancestor) break;
         ancestor = next;
     }
@@ -86,14 +120,16 @@ bool OpsManager::DispatchShellOperation(ipc::ShellOperationRequest request, Shel
 }
 
 ConflictChoice OpsManager::WaitForRenameConflict(ConflictItemInfo info, std::wstring& name) {
-    const auto cancelled = [&] { return stopping_.load() || lock_retry_cancel_.load() || shell_cancel_requested_.load(); };
+    const auto cancelled = [&] { return stopping_.load() || lock_retry_cancel_.load() ||
+        shell_cancel_requested_.load() || (info.link_confirmation && transfer_cancel_.load()); };
     {
         std::lock_guard lock(transfer_control_mutex_);
         info.token = next_conflict_token_++;
-        info.still_valid = [this, token = info.token] {
+        info.still_valid = [this, token = info.token, link = info.link_confirmation] {
             std::lock_guard lock(transfer_control_mutex_);
             return pending_conflict_ && pending_conflict_->token == token &&
-                !stopping_.load() && !lock_retry_cancel_.load() && !shell_cancel_requested_.load();
+                !stopping_.load() && !lock_retry_cancel_.load() && !shell_cancel_requested_.load() &&
+                (!link || !transfer_cancel_.load());
         };
         pending_conflict_ = info;
         resolved_conflict_token_ = 0;
@@ -128,10 +164,18 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
     std::vector<FileObjectReference> source_references;
     shell_progress_total_.store(req.sources.size());
     struct FinishProgress { OpsManager& owner; ~FinishProgress() { owner.shell_progress_total_.store(0); } } finish_progress{*this};
-    if (!creation) for (const auto& source : req.sources) source_references.push_back(FileObjectReference::Open(source));
     if (req.sources.empty() || (req.type != OpType::BatchRename && req.sources.size() != 1)) failure = E_INVALIDARG;
+    const auto stopping = [&] { return stopping_.load() || shell_cancel_requested_.load(); };
+    if (!creation) for (const auto& source : req.sources) {
+        if (stopping()) { cancelled = true; break; }
+        source_references.push_back(FileObjectReference::Open(source));
+    }
+    if (!cancelled && req.type == OpType::BatchRename && !req.is_undo && SUCCEEDED(failure)) {
+        failure = CheckBatchRename(req, source_references, failed_path, stopping);
+        cancelled = failure == HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    }
     NameRetryAnchor anchor;
-    if (req.name_input && req.sources.size() == 1 && (creation || req.type == OpType::Rename)) {
+    if (!cancelled && req.name_input && req.sources.size() == 1 && (creation || req.type == OpType::Rename)) {
         anchor = creation ? NameRetryAnchor::Directory(fs::ParentPath(req.sources.front()))
             : NameRetryAnchor::Read(source_references.front().Get(), source_references.front().identity);
         if (req.name_input->retry_anchor.Valid() && !req.name_input->retry_anchor.Matches(anchor)) {
@@ -139,7 +183,7 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
             failed_path = req.sources.front();
         }
     }
-    for (size_t i = 0; i < req.sources.size(); ++i) {
+    for (size_t i = 0; !cancelled && i < req.sources.size(); ++i) {
         if (FAILED(failure)) {
             if (SUCCEEDED(first_failure)) { first_failure = failure; first_failed_path = failed_path; }
             if (req.type != OpType::BatchRename || !req.is_undo) break;
@@ -241,6 +285,7 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
             if (cancelled || FAILED(failure)) break;
         }
         operation.items.push_back(item);
+        const bool renaming = operation.kind == ipc::ShellOperationKind::Rename;
         ShellCompletion result;
         if (!DispatchShellOperation(std::move(operation), result)) return;
         cancelled = result.cancelled;
@@ -257,6 +302,16 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
                 if (fs::NormalizePath(sibling) == destination) destination = sibling;
             }
             auto reference = FileObjectReference::Open(destination);
+            if (renaming && source_references[i].Get()) {
+                // Bind Undo to the original object, even on volumes whose IDs change on rename.
+                FileIdentity current;
+                if (!ReadFileIdentity(source_references[i].Get(), current) || !current.Valid() ||
+                    reference.identity != current) {
+                    failure = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+                    failed_path = destination;
+                    continue;
+                }
+            }
             if (req.folder_metadata && req.type == OpType::CreateFolder) {
                 HANDLE folder = CreateFileW(found->destination.c_str(), FILE_WRITE_ATTRIBUTES,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -322,6 +377,7 @@ void OpsManager::RunBasicShellOperation(const OpRequest& req, uint64_t task_id,
 
 void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
     const std::vector<TransferPlanEntry>& prior_plan) {
+    const bool verify = req.type == OpType::Copy && verify_copies_.load();
     transfer_active_.store(true);
     transfer_cancel_.store(stopping_.load() || lock_retry_cancel_.load());
     transfer_pause_.store(false);
@@ -353,14 +409,29 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         ConflictChoice choice = ConflictChoice::KeepBoth;
         WIN32_FILE_ATTRIBUTE_DATA target{};
         FileObjectReference target_identity;
+        std::optional<LONGLONG> target_change;
     };
     std::vector<Work> work;
-    std::vector<TransferPlanEntry> merged_directories;
+    struct MergedDirectory {
+        TransferPlanEntry entry;
+        FileObjectReference target_identity;
+    };
+    std::vector<MergedDirectory> merged_directories;
     HRESULT failure = S_OK;
     std::wstring failed_path;
     const auto fail = [&](DWORD code, const std::wstring& path) { failure = HRESULT_FROM_WIN32(code); failed_path = path; };
-    std::function<bool(const std::wstring&)> prepare_undo_parent;
-    prepare_undo_parent = [&](const std::wstring& directory) {
+    const auto record_merge = [&](const TransferPlanEntry& entry) {
+        if (req.type != OpType::Move) return true;
+        auto target = FileObjectReference::Open(entry.destination);
+        if (!target.identity.Valid() || target.identity == entry.source_identity.identity) {
+            fail(ERROR_FILE_INVALID, entry.destination);
+            return false;
+        }
+        merged_directories.push_back({entry, std::move(target)});
+        return true;
+    };
+    std::function<bool(const std::wstring&)> prepare_parent;
+    prepare_parent = [&](const std::wstring& directory) {
         WIN32_FILE_ATTRIBUTE_DATA metadata{};
         if (Metadata(directory, metadata)) {
             if (metadata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return true;
@@ -371,7 +442,7 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         if ((error != ERROR_PATH_NOT_FOUND && error != ERROR_FILE_NOT_FOUND) || directory.empty() || parent == directory) {
             fail(error, directory); return false;
         }
-        if (!prepare_undo_parent(parent)) return false;
+        if (!prepare_parent(parent)) return false;
         ipc::ShellOperationRequest operation;
         operation.kind = ipc::ShellOperationKind::CreateFolder;
         operation.items.push_back({L"", directory, {}, {}});
@@ -383,6 +454,7 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         }
         return !cancelled();
     };
+    TransferLinkDestinations links;
     std::function<void(const std::wstring&, const std::wstring&)> plan;
     plan = [&](const std::wstring& source, const std::wstring& target) {
         if (cancelled() || FAILED(failure)) return;
@@ -402,19 +474,36 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         entry.source_identity = FileObjectReference::Open(source);
         const bool same_object = exists &&
             SameNormalizedObjectPath(fs::NormalizePath(source), fs::NormalizePath(target));
-        if (PlainDirectory(from) && exists && PlainDirectory(to) && !same_object) {
-            merged_directories.push_back(entry);
+        const bool merge = PlainDirectory(from) && exists && (to.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !same_object;
+        if (!links.Inspect(merge ? target : Parent(target)) ||
+            (PlainDirectory(from) && links.ContainsDirectory(entry.source_identity.identity))) {
+            fail(ERROR_FILE_INVALID, target);
+            return;
+        }
+        if (merge) {
+            if (!record_merge(entry)) return;
             try {
                 fs::DirectoryEnumerator cursor(source);
                 fs::DirEntry child;
-                while (cursor.Next(child, cancelled) == fs::DirectoryRead::Entry)
+                while (SUCCEEDED(failure) && cursor.Next(child, cancelled) == fs::DirectoryRead::Entry)
                     plan(Join(source, child.name), Join(target, child.name));
             } catch (const fs::EnumerationError& error) { fail(error.Code(), source); }
             return;
         }
         if (same_object && req.type == OpType::Move) return;
         Work next{entry, exists && !same_object, exists, ConflictChoice::KeepBoth, to, {}};
-        if (next.conflict) next.target_identity = FileObjectReference::Open(target);
+        if (next.conflict) {
+            next.target_identity = FileObjectReference::Open(target);
+            FILE_BASIC_INFO basic{};
+            if (next.target_identity.Get() && GetFileInformationByHandleEx(next.target_identity.Get(),
+                FileBasicInfo, &basic, sizeof(basic))) next.target_change = basic.ChangeTime.QuadPart;
+        }
+        if (next.conflict && !req.is_undo && next.target_identity.identity != entry.source_identity.identity &&
+            !(to.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            !links.InspectFile(target, next.target_identity.Get(), to.dwFileAttributes)) {
+            fail(ERROR_FILE_INVALID, target);
+            return;
+        }
         next.choice = req.collision_policy == CollisionPolicy::Replace && next.conflict
             ? ConflictChoice::Replace : ConflictChoice::KeepBoth;
         work.push_back(std::move(next));
@@ -423,6 +512,7 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
     if (SUCCEEDED(failure)) {
         if (!prior_plan.empty()) {
             for (const auto& entry : prior_plan) {
+                if (FAILED(failure) || cancelled()) break;
                 const auto current = FileObjectReference::Open(entry.source);
                 WIN32_FILE_ATTRIBUTE_DATA metadata{};
                 if (!entry.source_identity.Matches(current.Get()) || !Metadata(entry.source, metadata) ||
@@ -435,6 +525,7 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         } else {
             const auto destination_paths = DestinationAndAncestors(req.dest_dir);
             for (size_t i = 0; i < req.sources.size(); ++i) {
+                if (FAILED(failure) || cancelled()) break;
                 const auto& source = req.sources[i];
                 if (source.empty()) { fail(ERROR_INVALID_PARAMETER, source); break; }
                 const auto target = req.type == OpType::Move && req.is_undo && i < req.new_names.size()
@@ -452,10 +543,10 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
                         TransferPlanEntry cleanup;
                         cleanup.source = source; cleanup.destination = target; cleanup.directory = true;
                         cleanup.source_identity = FileObjectReference::Open(source);
-                        merged_directories.push_back(std::move(cleanup));
+                        if (!record_merge(cleanup)) break;
                         continue;
                     }
-                    if (!prepare_undo_parent(Parent(target))) break;
+                    if (!prepare_parent(Parent(target))) break;
                 }
                 const auto normalized_source = fs::NormalizePath(source);
                 if (std::any_of(destination_paths.begin(), destination_paths.end(), [&](const auto& destination) {
@@ -467,6 +558,22 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
             }
         }
     }
+    if (SUCCEEDED(failure) && !cancelled() && links.First()) {
+        ConflictItemInfo confirmation;
+        confirmation.task_id = task_id;
+        confirmation.link_confirmation = true;
+        confirmation.link_impact = *links.First();
+        std::wstring unused;
+        if (WaitForRenameConflict(std::move(confirmation), unused) != ConflictChoice::Continue)
+            transfer_cancel_.store(true);
+        else if (!links.Pin(failed_path, req.type == OpType::Move)) failure = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+    }
+    if (SUCCEEDED(failure) && !cancelled() && !req.is_undo && !work.empty() && prior_plan.empty() &&
+        GetFileAttributesW(req.dest_dir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND) prepare_parent(req.dest_dir);
+        else fail(error, req.dest_dir);
+    }
     const bool plan_complete = SUCCEEDED(failure) && !cancelled();
     if (plan_complete && req.is_undo && req.type == OpType::Move && !merged_directories.empty()) {
         UndoEntry remaining;
@@ -477,8 +584,8 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
             remaining.produced_references.push_back(entry.source_identity);
         };
         for (const auto& item : work) retain(item.entry);
-        for (const auto& entry : merged_directories) {
-            retain(entry); remaining.cleanup_directories.push_back(entry.source);
+        for (const auto& directory : merged_directories) {
+            retain(directory.entry); remaining.cleanup_directories.push_back(directory.entry.source);
         }
         if (SUCCEEDED(failure)) {
             std::lock_guard lock(mutex_);
@@ -554,15 +661,28 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
     });
     size_t processed = 0;
     std::vector<TransferPlanEntry> unstarted;
+    std::vector<ProducedVersion> versions;
+    std::vector<uint8_t> verification_buffer;
+    const auto remember_product = [&](const std::wstring& destination, bool replaced) {
+        auto reference = FileObjectReference::Open(destination);
+        auto identity = replaced ? FileIdentity{} : reference.identity;
+        // A later conflict may keep this task open while a user edits an earlier copy.
+        if (req.type == OpType::Copy && identity.Valid()) {
+            auto& version = versions.emplace_back();
+            // Some providers require explicit attribute access on a second handle.
+            if (!ReadProducedVersion(reference.Get(), version) && !ReadProducedVersion(destination, identity, version))
+                identity = {};
+        }
+        identities.push_back(identity);
+        references.push_back(std::move(reference));
+    };
     const auto record_completion = [&](const Work& item, const ipc::ShellOperationItemResult& output,
         const FileIdentity& source_identity, TransferItemResult& state) {
         state.destination = output.destination; state.destination_committed = true;
         state.source_removed = req.type == OpType::Move; state.state = TransferItemState::Completed;
         completed.sources.push_back(item.entry.source); destinations.push_back(output.destination);
         if (req.is_undo) completed.undo_produced_identities.push_back(source_identity);
-        auto reference = FileObjectReference::Open(output.destination);
-        identities.push_back(item.preexisting && item.choice == ConflictChoice::Replace ? FileIdentity{} : reference.identity);
-        references.push_back(std::move(reference));
+        remember_product(output.destination, item.preexisting && item.choice == ConflictChoice::Replace);
         ++processed;
     };
     const auto record_bytes = [&](const std::vector<ipc::ShellOperationItemResult>& outputs) {
@@ -611,7 +731,8 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
             wait_if_paused();
         }
         if (FAILED(failure) || cancelled()) {
-            if (entry.source_identity.Get()) unstarted.push_back(entry);
+            // A scan failure only describes a prefix, never a resumable request.
+            if (plan_complete && entry.source_identity.Get()) unstarted.push_back(entry);
             outcome.items.push_back(std::move(state)); continue;
         }
         shell_progress_base_.store(processed);
@@ -629,7 +750,7 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         operation.kind = req.type == OpType::Move ? ipc::ShellOperationKind::Move : ipc::ShellOperationKind::Copy;
         operation.collision = req.is_undo ? ipc::ShellCollisionPolicy::Fail
             : item.choice == ConflictChoice::Replace ? ipc::ShellCollisionPolicy::Replace : ipc::ShellCollisionPolicy::KeepBoth;
-        if (req.type == OpType::Copy && !req.is_undo && !shell_elevation_authorized_ && !verify_copies_.load() && can_batch(item)) {
+        if (req.type == OpType::Copy && !req.is_undo && !shell_elevation_authorized_ && !verify && can_batch(item)) {
             const auto parent = Parent(entry.destination);
             const auto path_order = [](std::wstring_view a, std::wstring_view b) {
                 return CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
@@ -680,6 +801,18 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         }
         ipc::ShellOperationItem source{entry.source, entry.destination, entry.source_identity.identity, {}};
         if (item.choice == ConflictChoice::Replace) {
+            // An editor can change the existing file in place while the conflict
+            // window is open, without changing its file ID.
+            WIN32_FILE_ATTRIBUTE_DATA current{};
+            FILE_BASIC_INFO basic{};
+            if ((item.target_change && (!GetFileInformationByHandleEx(item.target_identity.Get(),
+                    FileBasicInfo, &basic, sizeof(basic)) || basic.ChangeTime.QuadPart != *item.target_change)) ||
+                !Metadata(entry.destination, current) || current.dwFileAttributes != item.target.dwFileAttributes ||
+                Bytes(current) != Bytes(item.target) || CompareFileTime(&current.ftLastWriteTime, &item.target.ftLastWriteTime)) {
+                fail(ERROR_FILE_INVALID, entry.destination);
+                outcome.items.push_back(std::move(state));
+                continue;
+            }
             source.expected_destination_identity = item.target_identity.identity;
             // Even SHARE_DELETE keeps a removed target pending until close, blocking Shell replacement.
             // Keep the confirmed ID for the Shell callback, but release our target handle before mutation.
@@ -716,18 +849,14 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
             }
             if (no_outputs && retryable_failure(item, failure, result.cancelled)) unstarted.push_back(entry);
         } else if (state.state == TransferItemState::Incomplete && !cancelled()) fail(ERROR_GEN_FAILURE, entry.source);
-        if (verify_copies_.load() && req.type == OpType::Copy && !cancelled() && SUCCEEDED(failure)) {
+        if (verify && !cancelled() && SUCCEEDED(failure)) {
             SetStatus([](OpStatus& status) { status.phase = OpPhase::Verifying; });
             for (const auto& output : result.shell_items) {
-                const DWORD attributes = GetFileAttributesW(output.source.c_str());
-                if (FAILED(output.hr) || output.skipped || attributes == INVALID_FILE_ATTRIBUTES ||
-                    (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) continue;
-                std::array<uint8_t, 32> a{}, b{};
-                std::wstring error;
-                if (!Sha256File(output.source, transfer_cancel_, transfer_pause_, a, error) ||
-                    !Sha256File(output.destination, transfer_cancel_, transfer_pause_, b, error) || a != b) {
-                    fail(ERROR_CRC, output.destination); break;
-                }
+                if (cancelled()) break;
+                if (FAILED(output.hr) || output.skipped) continue;
+                const auto verified = VerifyCopiedFile(output.source, output.destination,
+                    transfer_cancel_, transfer_pause_, verification_buffer, failed_path);
+                if (FAILED(verified)) { failure = verified; break; }
             }
         }
         // A failed subtree never authorizes undo or replay of the entire root.
@@ -739,9 +868,7 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
                 outcome.items.push_back({child.source, child.destination, false, false,
                     TransferItemState::Completed, true, req.type == OpType::Move});
                 completed.sources.push_back(child.source); destinations.push_back(child.destination);
-                auto reference = FileObjectReference::Open(child.destination);
-                identities.push_back(item.preexisting ? FileIdentity{} : reference.identity);
-                references.push_back(std::move(reference));
+                remember_product(child.destination, item.preexisting);
             }
         }
         outcome.items.push_back(std::move(state));
@@ -753,22 +880,32 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
     // Merged containers are recorded separately from undo, which may only move their new contents.
     if (req.type == OpType::Move && SUCCEEDED(failure) && !cancelled()) {
         for (auto it = merged_directories.rbegin(); it != merged_directories.rend(); ++it) {
-            if (!it->source_identity.Get()) continue;
+            wait_if_paused();
+            if (FAILED(failure) || cancelled()) break;
+            const auto& entry = it->entry;
+            if (!entry.source_identity.Get()) continue;
+            // A conflict prompt or transfer can outlive the original destination.
+            const auto current = FileObjectReference::Open(entry.destination);
+            if (!it->target_identity.Matches(current.Get())) {
+                fail(ERROR_FILE_INVALID, entry.destination);
+                break;
+            }
+            if (cancelled()) break;
             DWORD error = ERROR_SUCCESS;
-            if (!it->source_identity.Delete(it->source, error)) {
+            if (!entry.source_identity.Delete(entry.source, error)) {
                 if (req.is_undo || (error != ERROR_DIR_NOT_EMPTY && error != ERROR_PATH_NOT_FOUND && error != ERROR_FILE_NOT_FOUND))
-                    fail(error, it->source);
+                    fail(error, entry.source);
             } else if (req.is_undo) {
-                completed.sources.push_back(it->source); destinations.push_back(it->destination);
-                completed.undo_produced_identities.push_back(it->source_identity.identity);
+                completed.sources.push_back(entry.source); destinations.push_back(entry.destination);
+                completed.undo_produced_identities.push_back(entry.source_identity.identity);
                 identities.push_back({}); references.push_back({});
             } else {
-                removed_directories.sources.push_back(it->source);
-                removed_directories.destinations.push_back(it->destination);
+                removed_directories.sources.push_back(entry.source);
+                removed_directories.destinations.push_back(entry.destination);
             }
         }
     }
-    if (!completed.sources.empty()) PushUndo(completed, &destinations, &identities, &references);
+    if (!completed.sources.empty()) PushUndo(completed, &destinations, &identities, &references, task_id, std::move(versions));
     if (!removed_directories.sources.empty()) {
         std::lock_guard lock(mutex_);
         completions_.push_back(std::move(removed_directories));
@@ -801,13 +938,20 @@ void OpsManager::RunTransfer(const OpRequest& req, uint64_t task_id,
         outcome.phase = status.phase; outcome.failure_hr = status.failure_hr;
         // Earlier attempts can still hold the old source open after a successful
         // cross-volume move. Retire only the moved paths from those retry plans.
-        if (req.type == OpType::Move && !completed.sources.empty() && !incomplete_transfers_.empty()) {
+        if (req.type == OpType::Move && !completed.sources.empty() &&
+            (!incomplete_transfers_.empty() || !copy_failures_.empty())) {
             const std::unordered_set<std::wstring_view> moved(completed.sources.begin(), completed.sources.end());
+            const auto was_moved = [&](const TransferPlanEntry& entry) { return moved.contains(entry.source); };
+            // The parallel copy worker also saves a prompt with its own copy
+            // of the plan. Its lock/elevation decision cannot be reassigned
+            // to another source. Unmoved items remain resumable below.
+            std::erase_if(copy_failures_, [&](const CopyFailure& copy) {
+                const auto& saved = copy.retry.retry_transfer_plan;
+                return std::any_of(saved.begin(), saved.end(), was_moved);
+            });
             for (auto& pending : incomplete_transfers_) {
                 auto& remaining = pending.retry_transfer_plan;
-                const auto removed = std::erase_if(remaining, [&](const TransferPlanEntry& entry) {
-                    return moved.contains(entry.source);
-                });
+                const auto removed = std::erase_if(remaining, was_moved);
                 if (removed && !remaining.empty()) {
                     pending.req.sources.clear();
                     for (const auto& entry : remaining) pending.req.sources.push_back(entry.source);

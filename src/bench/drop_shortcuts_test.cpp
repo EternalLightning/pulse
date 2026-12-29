@@ -88,6 +88,9 @@ int main() {
     { std::ofstream stream(source); stream << "original source bytes"; }
     const auto folder = root / L"source" / L"folder";
     const auto dest = root / L"destination";
+    Check(!IsShortcutFileSystemPath(L"\\\\server\\\\folder") &&
+        !IsShortcutFileSystemPath(source.wstring() + std::wstring(1, L'\0') + L"another.txt"),
+        "malformed shares and embedded nulls cannot select a different shortcut target");
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(com)) return 2;
     struct ComDone { ~ComDone() { CoUninitialize(); } } done;
@@ -99,6 +102,9 @@ int main() {
         ReadWorkingDirectory(dest / L"sample.txt - Shortcut.lnk") == source.parent_path().wstring(),
         "file and folder shortcuts persist correct targets and file working directory");
     Check(fs::file_size(source) == 21 && fs::is_directory(folder), "LINK creation retains original file and folder");
+    result = CreateDropShortcuts({source.wstring()}, dest.wstring(), L"..\\%s");
+    Check(result.created == 0 && result.failed == 1 && result.error == HRESULT_FROM_WIN32(ERROR_INVALID_NAME) &&
+        !fs::exists(root / L"sample.txt.lnk"), "a shortcut name cannot leave the selected directory");
 
     { std::ofstream stream(dest / L"sample.txt - Shortcut (2).lnk"); stream << "existing reservation"; }
     result = CreateDropShortcuts({source.wstring()}, dest.wstring(), L"%s - Shortcut");

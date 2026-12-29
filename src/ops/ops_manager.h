@@ -85,9 +85,12 @@ struct OpRequest {
     // Logical rows may own more than one physical root (Recycle Bin $R/$I).
     // These describe targets, never authorization or a recyclability claim.
     std::vector<DeleteRequestTarget> delete_targets;
+    // Session only, aligned with sources. Empty identities require review after queueing.
+    std::vector<FileIdentity> delete_identities;
     std::vector<std::wstring> recycle_paths; // exact selected recycle payloads; also used by Undo
     std::vector<RecycleUndoIdentity> recycle_undo_identities; // in-session worker proof, never persisted
     std::vector<FileIdentity> undo_produced_identities; // historical identities aligned with inverse sources
+    std::vector<ProducedVersion> undo_versions; // copy/create inverse only
     std::vector<std::wstring> undo_cleanup_directories; // pending empty-directory cleanup; never rescan descendants
     ClipboardContent clipboard_content; // PasteAsFile, session only
     std::shared_ptr<const NameInput> name_input; // Explicit user input only, never journaled.
@@ -124,6 +127,7 @@ struct UndoEntry {
     bool recycle_verified = false; // worker-only cache; never trusted from persisted JSON
     std::vector<RecycleUndoIdentity> recycle_identities;
     std::vector<FileIdentity> produced_identities;
+    std::vector<ProducedVersion> produced_versions;
     std::vector<FileObjectReference> produced_references; // retain virtual filesystem IDs for this session
     bool session_only = false;
     std::vector<std::wstring> cleanup_directories; // known content already restored; only delete these empty directories
@@ -209,7 +213,7 @@ public:
     void SetUiWindow(HWND hwnd) noexcept;
     HWND UiWindow() const noexcept { return ui_hwnd_.load(); }
 
-    uint64_t Submit(OpRequest req);
+    uint64_t Submit(OpRequest req, bool* delete_conflict = nullptr);
     void CancelCurrent();
     void PauseCurrent();
     void ResumeCurrent();
@@ -323,6 +327,7 @@ private:
         uint64_t seq = 0;
         ULONGLONG enqueued_at = 0; // diagnostics: queue wait vs shell cost
         unsigned bypasses = 0;
+        bool queued_delete = false;
         uint64_t recovery_sequence = 0; // retained until deletion is admitted
         bool lock_retry = false;
         bool elevated_retry = false;
@@ -460,15 +465,17 @@ private:
                   const std::vector<std::wstring>* actual_destinations = nullptr,
                   const std::vector<FileIdentity>* produced_identities = nullptr,
                   const std::vector<FileObjectReference>* produced_references = nullptr,
-                  uint64_t task_id = 0);
+                  uint64_t task_id = 0, std::vector<ProducedVersion> versions = {});
     void FinishMutationUndo(const OpRequest& req);
     void FinishRecycleUndo(const OpRequest& req);
     bool FinishMutationUndoLocked(const OpRequest& req); // caller holds mutex_
     bool FinishRecycleUndoLocked(const OpRequest& req); // caller holds mutex_
     void LoadRecoveryJournal();
-    void PersistJournal();
+    bool RecordOperationStart(const QueueItem& item);
+    // Returns the journal path if a stale queued record would permit replay.
+    std::wstring PersistJournal(const QueueItem* starting = nullptr);
     // Empty when this journal has no serializable recovery records.
-    std::wstring JournalJsonLocked(const std::wstring& path) const;
+    std::wstring JournalJsonLocked(const std::wstring& path, std::set<uint64_t>* queued = nullptr) const;
     void RegisterShellMenuQuery(uint32_t token, uint32_t request_id);
     void RegisterShellMenuInvoke(uint32_t request_id, std::wstring action);
     void FinishShellMenuInvoke(std::wstring_view action, const ShellCompletion& result);
@@ -492,6 +499,7 @@ private:
     std::shared_ptr<OpsManager> parallel_copy_; // worker state only, never starts its own queue
     OpsManager* scheduler_owner_ = nullptr; // stable until the owner joins scheduler_thread_
     std::mutex journal_write_mutex_;
+    bool journal_flush_requested_ = false; // mutex_; Stop also checkpoints after worker shutdown
     std::optional<QueueItem> active_item_;
     std::optional<QueueItem> lock_retry_;
     std::optional<QueueItem> elevation_retry_;

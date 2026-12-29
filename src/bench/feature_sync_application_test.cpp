@@ -9,6 +9,9 @@
 #include "../fs/pane_comparison.h"
 #include "../ui/pane_comparison_badge.h"
 #include "../app/app_input.h"
+#include "../app/archive_navigation.h"
+#include "../app/tab_drag.h"
+#include "../app/tab_transfer.h"
 #include "../app/app_network_locations.h"
 #include "../app/network_locations.h"
 #include "../app/cloud_roots.h"
@@ -18,6 +21,7 @@
 #include "../ui/ui_renderer_internal.h"
 #include "../ui/cloud_status.h"
 #include "../ui/drag_drop.h"
+#include "../ui/file_operation_dialog.h"
 #include "snapshot_output.h"
 #include <array>
 #include <cstdio>
@@ -34,13 +38,19 @@
 
 namespace pulse::ui {
 struct FluentMenuTestPeer {
-    static bool ChooseByLabel(HWND window, l10n::StringId label) {
+    static bool ChooseByLabel(HWND window, l10n::StringId label, int command = 0) {
         auto* menu = reinterpret_cast<FluentMenu*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (!menu || !menu->open_ || menu->animating_out_) return false;
+        if (command == DROPEFFECT_COPY && bench::StreamSnapshots()) {
+            const auto& surface = menu->surf_;
+            if (surface.bits) bench::EmitSnapshot(L"right-drop.png", surface.w, surface.h, surface.w * 4,
+                static_cast<BYTE*>(surface.bits));
+        }
         for (int index = 0; index < menu->model_.Count(); ++index) {
             const auto* item = menu->model_.At(index);
-            if (item && item->enabled && item->text == l10n::Get(label)) {
-                menu->InvokeCommand(item->command);
+            if (item && item->enabled && (command ? item->command == command : item->text == l10n::Get(label))) {
+                if (command == app::CmdExtract) menu->BeginDismiss(); // Inspect without extracting.
+                else menu->InvokeCommand(item->command);
                 return true;
             }
         }
@@ -52,15 +62,16 @@ struct FluentMenuTestPeer {
 }
 
 namespace {
-pulse::l10n::StringId network_menu_label;
-bool network_menu_invoked;
+pulse::l10n::StringId menu_label;
+bool menu_invoked;
+int drop_command;
 
-void CALLBACK SelectNetworkMenuCommand(HWND, UINT, UINT_PTR timer, DWORD) {
+void CALLBACK SelectMenuCommand(HWND, UINT, UINT_PTR timer, DWORD) {
     EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM context) -> BOOL {
         wchar_t name[64]{};
         GetClassNameW(window, name, ARRAYSIZE(name));
         if (wcscmp(name, L"PulseFluentMenu") != 0 || !IsWindowVisible(window)) return TRUE;
-        network_menu_invoked = pulse::ui::FluentMenuTestPeer::ChooseByLabel(window, network_menu_label);
+        menu_invoked = pulse::ui::FluentMenuTestPeer::ChooseByLabel(window, menu_label, drop_command);
         KillTimer(nullptr, static_cast<UINT_PTR>(context));
         return FALSE;
     }, static_cast<LPARAM>(timer));
@@ -128,14 +139,14 @@ int CheckNetworkSidebar(pulse::AppState& s) {
                 x, y, static_cast<int>(hit.region), hit.sidebar_section);
             return false;
         }
-        network_menu_label = command;
-        network_menu_invoked = false;
-        const auto timer = SetTimer(nullptr, 0, 200, SelectNetworkMenuCommand);
+        menu_label = command;
+        menu_invoked = false;
+        const auto timer = SetTimer(nullptr, 0, 200, SelectMenuCommand);
         if (!timer) return false;
         HandleRButtonUp(&s, s.hwnd, WM_RBUTTONUP, 0, MAKELPARAM(x, y));
         KillTimer(nullptr, timer);
-        if (!network_menu_invoked) std::puts("[DIAG] right-click returned before the popup accepted test input");
-        return network_menu_invoked;
+        if (!menu_invoked) std::puts("[DIAG] right-click returned before the popup accepted test input");
+        return menu_invoked;
     };
     check(choose(shortcut.wstring(), l10n::StringId::SidebarHideNetworkLocation) &&
         !slot_for(shortcut.wstring()) && slot_for(another.wstring()),
@@ -206,6 +217,7 @@ bool CheckDropTransfers(pulse::AppState& s, POINT point) {
     bool ok = !volume.empty() && !other_volume.empty() && (!n || volume != other_volume);
     storage::OverrideDefaultRootForTesting(local.wstring());
     ok &= s.worker.Start([](app::WorkResult) {});
+    s.shortcut_drop_mailbox = std::make_shared<WindowResultMailbox<app::ShortcutDropResult>>(s.hwnd, WM_DROP_SHORTCUTS_RESULT);
     s.ops.SetUiWindow(s.hwnd);
     s.ops.Start([] {});
     ui::DropTargetCallbacks cb;
@@ -230,11 +242,12 @@ bool CheckDropTransfers(pulse::AppState& s, POINT point) {
         std::vector<std::wstring> paths{first.wstring(), second.wstring()};
         if (reverse) std::swap(paths[0], paths[1]);
         auto* data = ui::FileDataObject::Create(paths);
-        constexpr DWORD both = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        const bool right = (keys & MK_RBUTTON) != 0;
+        const DWORD both = DROPEFFECT_COPY | DROPEFFECT_MOVE | (right ? DROPEFFECT_LINK : 0);
         DWORD effect = both;
         s.dropTarget->DragEnter(data, keys, screen, &effect);
         const auto until = GetTickCount64() + (expected == DROPEFFECT_MOVE ? 5000 : 250);
-        while (GetTickCount64() < until && effect == DROPEFFECT_COPY) {
+        while (!right && GetTickCount64() < until && effect == DROPEFFECT_COPY) {
             MSG msg{};
             while (PeekMessageW(&msg, s.hwnd, WM_HEADER_DROP_RESULT, WM_HEADER_DROP_RESULT, PM_REMOVE))
                 HandleHeaderDropResult(s);
@@ -243,13 +256,50 @@ bool CheckDropTransfers(pulse::AppState& s, POINT point) {
             if (effect == DROPEFFECT_COPY) MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_POSTMESSAGE);
         }
         const auto label = expected == DROPEFFECT_COPY ? l10n::StringId::DropCopy : l10n::StringId::DropMove;
-        const bool hover = effect == expected && s.dropBadge.starts_with(l10n::Get(label));
+        UINT_PTR timer = 0;
+        if (right) {
+            effect = both;
+            s.dropTarget->DragOver(0, screen, &effect);
+            menu_invoked = false;
+            menu_label = l10n::StringId::Cancel;
+            drop_command = static_cast<int>(expected);
+            timer = SetTimer(nullptr, 0, bench::StreamSnapshots() ? 200 : 20, SelectMenuCommand);
+        }
+        const bool hover = right ? effect && s.dropBadge.starts_with(L"选择操作") :
+            effect == expected && s.dropBadge.starts_with(l10n::Get(label));
         const auto before = s.ops.Status().completed_ops;
         effect = both;
-        s.dropTarget->Drop(data, keys, screen, &effect);
+        s.dropTarget->Drop(data, right ? 0 : keys, screen, &effect);
+        if (timer) KillTimer(nullptr, timer);
+        drop_command = 0;
         const bool submitted = effect == expected && data->PerformedEffect() == expected;
         data->Release();
         const auto deadline = GetTickCount64() + 10000;
+        if (right && (!menu_invoked || !submitted || !hover)) {
+            std::printf("[FAIL] %ls menu=%d hover=%d effect=%lu\n", name, menu_invoked, hover, effect);
+            return false;
+        }
+        if (expected == DROPEFFECT_NONE) {
+            const bool cancelled = disk::is_empty(dest) && disk::exists(first) && disk::exists(second) &&
+                s.ops.Status().completed_ops == before;
+            std::printf("[%s] right-cancel\n", cancelled ? "PASS" : "FAIL");
+            return cancelled;
+        }
+        if (expected == DROPEFFECT_LINK) {
+            MSG msg{};
+            while (GetTickCount64() < deadline) {
+                if (PeekMessageW(&msg, s.hwnd, WM_DROP_SHORTCUTS_RESULT, WM_DROP_SHORTCUTS_RESULT, PM_REMOVE)) {
+                    int links = 0;
+                    for (const auto& file : disk::directory_iterator(dest))
+                        if (file.path().extension() == L".lnk") ++links;
+                    const bool linked = links == 2 && disk::exists(first) && disk::exists(second);
+                    std::printf("[%s] right-link\n", linked ? "PASS" : "FAIL");
+                    return linked;
+                }
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_POSTMESSAGE);
+            }
+            return false;
+        }
         while (effect && GetTickCount64() < deadline && s.ops.Status().completed_ops == before)
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_POSTMESSAGE);
         const auto status = s.ops.Status();
@@ -267,6 +317,10 @@ bool CheckDropTransfers(pulse::AppState& s, POINT point) {
     // intentionally preserve transient source files even on the same drive.
     if (ok) ok &= transfer(L"same-volume", local, local, false, 0, DROPEFFECT_MOVE);
     if (ok) ok &= transfer(L"ctrl-copy", local, local, false, MK_CONTROL, DROPEFFECT_COPY);
+    if (ok) ok &= transfer(L"right-copy", local, local, false, MK_RBUTTON, DROPEFFECT_COPY);
+    if (ok) ok &= transfer(L"right-move", local, local, false, MK_RBUTTON, DROPEFFECT_MOVE);
+    if (ok) ok &= transfer(L"right-cancel", local, local, false, MK_RBUTTON, DROPEFFECT_NONE);
+    if (ok) ok &= transfer(L"right-link", local, local, false, MK_RBUTTON, DROPEFFECT_LINK);
     if (ok && n) {
         ok &= transfer(L"cross-volume", root, local, false, 0, DROPEFFECT_COPY);
         ok &= transfer(L"mixed", root, root, false, 0, DROPEFFECT_COPY);
@@ -276,11 +330,135 @@ bool CheckDropTransfers(pulse::AppState& s, POINT point) {
     }
     s.dropTarget->Release();
     s.dropTarget = nullptr;
+    s.shortcut_drop_mailbox->Close();
     s.worker.Stop();
     s.ops.Stop();
     disk::remove_all(local);
     if (n) disk::remove_all(root);
     return ok;
+}
+
+int CheckTabSplit(pulse::AppState& s) {
+    using namespace pulse;
+    auto& tabs = s.window_tabs;
+    for (int i = 0; i < 3; ++i) tabs.NewTab(app::MakeHomePath());
+    const auto drag = [&](int from, int to, bool vertical, bool stacked, bool cancel) {
+        s.appPrefs.vertical_tabs = vertical;
+        tabs.SwitchTab(from);
+        BindCurrentLayout(s);
+        auto* source = tabs.Active()->FocusedPane();
+        auto* target = tabs.items[to].get();
+        auto* original = target->FocusedPane();
+        auto count = tabs.items.size();
+        auto vm = BuildVm(s, false);
+        const float width = static_cast<float>(s.compositor.Width());
+        D2D1_RECT_F a{}, b{};
+        if (!s.renderer.TabItemRect(vm, width, from, &a) || !s.renderer.TabItemRect(vm, width, to, &b))
+            return false;
+        const POINT start{static_cast<LONG>((a.left + a.right) / 2), static_cast<LONG>((a.top + a.bottom) / 2)};
+        const float offset = (stacked ? 32 : 6) * s.scale;
+        const int x = static_cast<int>(vertical ? b.right + offset : (b.left + b.right) / 2);
+        const int y = static_cast<int>(vertical ? (b.top + b.bottom) / 2 : b.bottom + offset);
+        if (cancel) {
+            HandleLButtonDown(&s, s.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(start.x, start.y));
+            const bool armed = s.tabDrag.pending && s.tabDrag.source == tabs.items[from].get();
+            std::swap(tabs.items[from], tabs.items[to]);
+            const bool cancelled = !UpdateTabDrag(s, x, y) && !s.tabDrag.pending && !s.tabDrag.active;
+            std::swap(tabs.items[from], tabs.items[to]);
+            if (GetCapture() == s.hwnd) ReleaseCapture();
+            if (!armed || !cancelled) {
+                std::puts("[FAIL] tab replaced between press and drag threshold");
+                return false;
+            }
+        }
+        s.tabDrag = {.pending = true, .index = from, .press = start};
+        UpdateTabDrag(s, x, y);
+        const auto preview = BuildVm(s, false);
+        if (s.tabDrag.split_target != target || s.tabDrag.stacked != stacked || preview.drag_badge.empty()) {
+            std::printf("[FAIL] split preview (%d,%d) target=%d stacked=%d\n", x, y, s.tabDrag.split_index, s.tabDrag.stacked);
+            return false;
+        }
+        const auto bounds = D2D1::RectF(0, 0, width, static_cast<float>(s.compositor.Height()));
+        s.compositor.Dc()->BeginDraw();
+        s.renderer.Render(preview, bounds, ui::MakeTheme(false, ui::HexColor(0x0078D4)));
+        if (FAILED(s.compositor.Dc()->EndDraw())) return false;
+        if (!cancel && bench::StreamSnapshots() &&
+            !bench::SaveSnapshot(s.compositor, vertical ? L"vertical-split.png" : L"horizontal-split.png")) return false;
+        if (cancel) {
+            CancelTabDrag(s);
+            return tabs.items.size() == count && s.pane == source && BuildVm(s, false).drag_badge.empty();
+        }
+        CommitTabDrag(s);
+        return tabs.items.size() == count - 1 && tabs.Active() == target && target->panes.size() == 2 &&
+            target->panes[0].get() == original && target->panes[1].get() == source && s.pane == source &&
+            target->layout == (stacked ? app::LayoutPreset::TwoHorizontal : app::LayoutPreset::TwoVertical);
+    };
+    if (!drag(0, 3, false, false, true) || !drag(0, 3, false, false, false) ||
+        CanSplitLayoutTabs(s, 0, 2) || !drag(1, 0, true, true, false)) {
+        std::puts("[FAIL] tab split, cancellation or pane identity");
+        return 1;
+    }
+    std::puts("[PASS] both tab orientations, cancellation, non-adjacent split, pane identity and nested split rejection");
+    return 0;
+}
+
+int CheckDeleteSelection(pulse::AppState& s) {
+    using namespace pulse;
+    namespace disk = std::filesystem;
+    const auto root = disk::absolute(disk::path(L"bench_data") / (L"delete-selection-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
+    if (!disk::create_directories(root)) return 2;
+    const auto first = root / L"a.txt", second = root / L"b.txt", saved = root / L"old.txt";
+    std::ofstream(first) << "keep";
+    std::ofstream(second) << "old";
+    auto& tab = *ActiveTab(s);
+    tab.current_path = fs::NormalizePath(root.wstring());
+    tab.loading = false;
+    auto rows = std::make_shared<std::vector<fs::DirEntry>>();
+    if (!fs::EnumerateDirectory(tab.current_path, *rows) || rows->size() != 2) return 2;
+    tab.SetSnapshot(rows);
+    tab.SelectAll();
+    disk::rename(second, saved);
+    std::ofstream(second) << "new";
+    s.ops.SetUiWindow(s.hwnd);
+    s.ops.Start([] {});
+    DeleteSelected(s, false);
+    const auto deadline = GetTickCount64() + 5000;
+    while (s.ops.HasPendingFileOperations() && GetTickCount64() < deadline) Sleep(5);
+    const auto status = s.ops.Status();
+    s.ops.Stop();
+    const auto read = [](const disk::path& file) {
+        std::string contents;
+        std::ifstream(file) >> contents;
+        return contents;
+    };
+    const bool protected_all = status.phase == ops::OpPhase::Failed &&
+        status.failure_hr == HRESULT_FROM_WIN32(ERROR_FILE_INVALID) &&
+        status.failed_path == fs::NormalizePath(second.wstring()) &&
+        read(first) == "keep" && read(saved) == "old" && read(second) == "new";
+    std::printf("[%s] a stale selected row prevents the entire delete before any mutation\n",
+        protected_all ? "PASS" : "FAIL");
+    ops::DeleteConfirmation review;
+    review.plan.review_queued_selection = true;
+    review.plan.targets.push_back({first.wstring(), {first.wstring()}, ops::DeleteDisposition::RecycleRequested, {}});
+    const auto recycling = ui::BuildDeleteConfirmationSpec(review);
+    review.plan.review_queued_selection = false;
+    review.plan.review_folder_contents = true;
+    const auto folder = ui::BuildDeleteConfirmationSpec(review);
+    const bool guarded = folder.cancel_is_default && folder.confirm_text == recycling.confirm_text &&
+        folder.message != recycling.message && folder.rows.size() == 1;
+    std::printf("[%s] undo warns about folder contents and defaults to cancel\n", guarded ? "PASS" : "FAIL");
+    review.plan.review_folder_contents = false;
+    review.plan.review_queued_selection = true;
+    review.plan.targets.front().disposition = ops::DeleteDisposition::Permanent;
+    const auto permanent = ui::BuildDeleteConfirmationSpec(review);
+    const bool distinct = recycling.cancel_is_default && permanent.cancel_is_default &&
+        recycling.confirm_text != permanent.confirm_text && permanent.confirm_text == l10n::Get(l10n::StringId::PermanentDelete) &&
+        !recycling.rows.empty() && !permanent.rows.empty() && recycling.message != permanent.message;
+    std::printf("[%s] queued review distinguishes recycle and permanent delete, both default to cancel\n",
+        distinct ? "PASS" : "FAIL");
+    disk::remove_all(root);
+    return protected_all && distinct && guarded ? 0 : 1;
 }
 
 int CheckFileDrag(pulse::AppState& s) {
@@ -308,14 +486,37 @@ int CheckFileDrag(pulse::AppState& s) {
     const auto pane = s.renderer.ContentRect(window.right, window.bottom);
     POINT folder_point{}, file_point{}, blank_point{};
     const auto x = static_cast<LONG>(pane.left + 40 * s.scale);
-    for (LONG y = static_cast<LONG>(pane.top + s.renderer.PaneHeaderHeight()); y < pane.bottom; ++y) {
-        const auto hit = s.renderer.HitTest(vm, window, static_cast<float>(x), static_cast<float>(y));
-        if (hit.region == ui::HitTestResult::Row && hit.index == 0) folder_point = {x, y};
-        if (hit.region == ui::HitTestResult::Row && hit.index == 1) file_point = {x, y};
-        if (hit.region == ui::HitTestResult::Pane && hit.pane_index >= 0) blank_point = {x, y};
-    }
+    const auto locate_rows = [&](const ui::WindowViewModel& view) {
+        folder_point = file_point = blank_point = {};
+        for (LONG y = static_cast<LONG>(pane.top + s.renderer.PaneHeaderHeight()); y < pane.bottom; ++y) {
+            const auto hit = s.renderer.HitTest(view, window, static_cast<float>(x), static_cast<float>(y));
+            if (hit.region == ui::HitTestResult::Row && hit.index == 0) folder_point = {x, y};
+            if (hit.region == ui::HitTestResult::Row && hit.index == 1) file_point = {x, y};
+            if (hit.region == ui::HitTestResult::Pane && hit.pane_index >= 0) blank_point = {x, y};
+        }
+        return folder_point.y && file_point.y && blank_point.y;
+    };
+    locate_rows(vm);
     check(folder_point.y && file_point.y && blank_point.y, "hit-test finds both items and the pane background");
     if (folder_point.y && file_point.y && blank_point.y) {
+        const auto press = [&](POINT point, int expected) {
+            HandleRButtonDown(&s, s.hwnd, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(point.x, point.y));
+            const bool armed = s.marqueePending && s.rightDragRow == expected && tab.IsSelected(0);
+            if (GetCapture() == s.hwnd) ReleaseCapture();
+            HandleCaptureChanged(&s, s.hwnd, WM_CAPTURECHANGED, 0, 0);
+            return armed && !s.marqueePending && s.rightDragRow == -1;
+        };
+        tab.SelectOnly(0);
+        check(press(file_point, 1) && press(blank_point, -1),
+            "right press arms file drag only over an item and preserves selection on capture loss");
+        HandleRButtonDown(&s, s.hwnd, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(file_point.x, file_point.y));
+        auto replaced = std::make_shared<std::vector<fs::DirEntry>>(*rows);
+        replaced->back().name = L"replaced.txt";
+        tab.SetSnapshot(replaced);
+        HandleMouseMove(&s, s.hwnd, WM_MOUSEMOVE, MK_RBUTTON, MAKELPARAM(file_point.x + 60, file_point.y));
+        check(s.rightDragRow == -1 && s.rightDragPath.empty() && s.rightMarqueeCancelled && !tab.IsSelected(1),
+            "a refreshed row cannot start a drag for a different file");
+        tab.SetSnapshot(rows);
         const std::wstring source_folder = LR"(c:\pulsedragfixture\folder)";
         const std::wstring source_file = LR"(C:\PulseDragFixture\ordinary file name.txt)";
         const DWORD allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
@@ -324,6 +525,9 @@ int CheckFileDrag(pulse::AppState& s) {
                 s.dropBadge.empty() && s.dropRow == -1 && s.springRow == -1 &&
                 DropExecute(s, sources, point, keys, allowed, 0) == DROPEFFECT_NONE;
         };
+        check(ignored({source_file}, file_point, MK_RBUTTON) &&
+            ResolveDropTarget(s, {source_file}, blank_point, MK_RBUTTON, allowed) == DROPEFFECT_LINK,
+            "right drag rejects self and only allows shortcuts in the source folder");
         s.springRow = 0;
         s.springStart = GetTickCount64() - 1000;
         check(ignored({source_file, source_folder}, folder_point, 0) && !s.springEntered,
@@ -343,6 +547,86 @@ int CheckFileDrag(pulse::AppState& s) {
         check(ResolveDropTarget(s, {LR"(C:\PulseOtherFixture\new.txt)"}, blank_point, MK_CONTROL, allowed)
             == DROPEFFECT_COPY, "blank space accepts a file from a different folder");
         ClearDropFeedback(s);
+
+        const auto directory = tab.current_path;
+        const auto left_press = [&](bool draggable) {
+            const auto file_click = MAKELPARAM(file_point.x, file_point.y);
+            tab.ClearSelection();
+            HandleLButtonDown(&s, s.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, file_click);
+            const bool ok = tab.IsSelected(1) && s.dragPending == draggable;
+            HandleLButtonUp(&s, s.hwnd, WM_LBUTTONUP, 0, file_click);
+            tab.SelectOnly(0);
+            return ok;
+        };
+        namespace disk = std::filesystem;
+        const auto fixture = disk::absolute(disk::path(L"bench_data") /
+            (L"drag-source-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
+        if (!disk::create_directories(fixture)) return 2;
+        const auto original = fixture / rows->back().name;
+        const auto payload = fixture / L"$Rfixture.txt";
+        std::ofstream(payload) << "OLD";
+        auto recycled = std::make_shared<std::vector<fs::DirEntry>>(*rows);
+        recycled->front().full_path = source_folder;
+        recycled->back().full_path = original.wstring();
+        recycled->back().recycle_path = payload.wstring();
+        tab.current_path = L"pulse:recycle";
+        tab.SetSnapshot(recycled);
+        check(locate_rows(BuildVm(s, false)), "locate recycle rows in their own layout");
+        check(ignored({source_file}, folder_point, MK_RBUTTON) &&
+            ignored({source_file}, folder_point, MK_LBUTTON) &&
+            ResolveVirtualDropTarget(s, folder_point, 0, allowed, 0).empty(),
+            "a recycled folder cannot redirect a drop to its former location");
+        const auto blocked = [&] {
+            tab.SelectOnly(1);
+            return SelectedFileDragPaths(tab).empty() && left_press(false) && press(file_point, -1);
+        };
+        check(disk::exists(payload) && !disk::exists(original) && blocked(),
+            "neither mouse button exports a recycled item with a missing original");
+        std::ofstream(original) << "NEW";
+        check(disk::exists(original) && blocked(),
+            "neither mouse button exports a replacement at the recycled item's original path");
+        tab.current_path = app::MakeSearchPath(L"fixture");
+        tab.SetSnapshot(recycled);
+        tab.SelectAll();
+        check(SelectedFileDragPaths(tab).empty(), "a mixed selection containing a recycled row rejects the whole drag");
+        auto results = std::make_shared<std::vector<fs::DirEntry>>(*recycled);
+        results->back().recycle_path.clear();
+        results->front().full_path = LR"(pulse:device:abcdef012345\Storage\DCIM)";
+        tab.SetSnapshot(results);
+        check(locate_rows(BuildVm(s, false)), "locate both results beneath the search header");
+        tab.SelectOnly(0);
+        check(SelectedFileDragPaths(tab).empty() && press(folder_point, -1),
+            "portable device paths never arm an ordinary file drag");
+        tab.SelectOnly(1);
+        check(SelectedFileDragPaths(tab) == std::vector{original.wstring()} && left_press(true) && press(file_point, 1),
+            "a real file in a search result remains draggable with either button");
+        disk::remove(original);
+        disk::remove(payload);
+        disk::remove(fixture);
+
+        tab.current_path = ArchiveViewPath(LR"(C:\PulseDragFixture\test.zip)");
+        tab.SetSnapshot(rows);
+        tab.ClearSelection();
+        check(locate_rows(BuildVm(s, false)), "locate archive rows in their own layout");
+        const auto file_click = MAKELPARAM(file_point.x, file_point.y);
+        HandleRButtonDown(&s, s.hwnd, WM_RBUTTONDOWN, MK_RBUTTON, file_click);
+        const auto end = MAKELPARAM(file_point.x + 60, folder_point.y - 5);
+        HandleMouseMove(&s, s.hwnd, WM_MOUSEMOVE, MK_RBUTTON, end);
+        check(s.marqueeActive && !s.rightMarqueeCancelled && tab.SelectedCount() == 2,
+            "right drag from an archive row selects the intersected entries");
+        menu_invoked = false;
+        drop_command = app::CmdExtract;
+        const auto timer = SetTimer(nullptr, 0, 100, SelectMenuCommand);
+        if (!timer) return 2;
+        HandleRButtonUp(&s, s.hwnd, WM_RBUTTONUP, 0, end);
+        KillTimer(nullptr, timer);
+        drop_command = 0;
+        check(menu_invoked && !s.marqueeButton && tab.SelectedCount() == 2,
+            "releasing the archive marquee offers Extract for the selected entries");
+        tab.current_path = directory;
+        tab.SetSnapshot(rows);
+        tab.ClearSelection();
+        locate_rows(vm);
     }
 
     const auto theme = ui::MakeTheme(false, s.accentColor);
@@ -409,13 +693,15 @@ int main(int argc, char** argv) {
         catch(const std::exception& error) { std::cerr<<"[FAIL] settings fixture: "<<error.what()<<std::endl;return 2; }
     }
     using namespace pulse;
+    const bool split_only = argc == 2 && std::string_view(argv[1]) == "--tab-split-only";
     const bool file_drag_only = argc == 2 && std::string_view(argv[1]) == "--file-drag-only";
+    const bool delete_only = argc == 2 && std::string_view(argv[1]) == "--delete-selection-only";
     const bool network_sidebar_only = argc == 2 && std::string_view(argv[1]) == "--network-sidebar-only";
     const bool compare_only = argc == 2 && std::string_view(argv[1]) == "--compare-only";
     if (FAILED(OleInitialize(nullptr))) return 2;
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
     const auto output = std::filesystem::absolute(L"docs/validation/upstream-features-20261028/screenshots");
-    if (!file_drag_only && !network_sidebar_only && !compare_only) {
+    if (!split_only && !file_drag_only && !delete_only && !network_sidebar_only && !compare_only) {
         std::filesystem::create_directories(output);
         SetEnvironmentVariableW(L"PULSE_TEST_DATA_DIR", output.c_str());
         SetEnvironmentVariableW(L"PULSE_TEST_CLOUD_SYNC", L"仅在线文档.txt=0;本地可用文档.txt=0;始终保留的文档.txt=0");
@@ -438,11 +724,11 @@ int main(int argc, char** argv) {
     state.renderer.SetCompositor(&state.compositor);
     state.window_tabs.EnsureDefault();
     BindCurrentLayout(state);
-    if (file_drag_only || network_sidebar_only || compare_only) {
+    if (split_only || file_drag_only || delete_only || network_sidebar_only || compare_only) {
         SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
         state.compositor.RecreateTextFormats(state.scale);
-        const int result = compare_only ? CheckPaneComparison(state) :
-            network_sidebar_only ? CheckNetworkSidebar(state) : CheckFileDrag(state);
+        const int result = split_only ? CheckTabSplit(state) : compare_only ? CheckPaneComparison(state) :
+            network_sidebar_only ? CheckNetworkSidebar(state) : delete_only ? CheckDeleteSelection(state) : CheckFileDrag(state);
         state.renderer.SetCompositor(nullptr);
         state.compositor.Shutdown();
         DestroyWindow(state.hwnd);

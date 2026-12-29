@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 // ops_manager.cpp — See ops_manager.h for the contract.
+#include "../common/path_parent.h"
 #include "ops_manager_internal.h"
 #include "operation_presentation.h"
 #include "delete_operation.h"
@@ -78,29 +79,9 @@ bool ReserveOpenWorker() {
     return false;
 }
 
-std::wstring ParentOf(const std::wstring& path) {
-    std::wstring p = path;
-    while (p.size() > 1 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
-
-    std::wstring prefix;
-    std::wstring_view core = p;
-    if (p.starts_with(L"\\\\?\\UNC\\")) {
-        prefix = L"\\\\?\\UNC\\";
-        core.remove_prefix(8);
-    } else if (p.starts_with(L"\\\\?\\")) {
-        prefix = L"\\\\?\\";
-        core.remove_prefix(4);
-    } else if (p.starts_with(L"\\\\")) {
-        prefix = L"\\\\";
-        core.remove_prefix(2);
-    }
-
-    std::wstring temp(core);
-    const auto pos = temp.find_last_of(L"\\/");
-    if (pos == std::wstring::npos || pos == 0) return path;
-    temp.resize(pos);
-    if (temp.size() == 2 && temp[1] == L':') temp += L'\\';
-    return prefix + temp;
+std::wstring ParentOf(const std::wstring& name) {
+    const auto parent = path::ParentDirectory(name);
+    return parent.empty() ? name : parent.wstring();
 }
 
 std::wstring JoinPath(const std::wstring& dir, const std::wstring& name) {
@@ -377,7 +358,8 @@ void OpsManager::Stop() {
     PersistJournal();
 }
 
-uint64_t OpsManager::Submit(OpRequest req) {
+uint64_t OpsManager::Submit(OpRequest req, bool* delete_conflict) {
+    if (delete_conflict) *delete_conflict = false;
     if (HasBlockedDriveSource(req)) return 0;
     QueueItem item;
     item.req = std::move(req);
@@ -387,14 +369,24 @@ uint64_t OpsManager::Submit(OpRequest req) {
         if (!accepting_) return 0;
         if (SingleSelectionDelete(item.req)) {
             const auto& path = item.req.sources.front();
+            const auto existing = [&](OpType type, uint64_t id) -> uint64_t {
+                if (type == item.req.type) return id;
+                // Never queue a second destructive action behind the first.
+                if (delete_conflict) *delete_conflict = true;
+                return 0;
+            };
             if (dequeued_task_status_ && deleting_path_ == path && !path.empty() &&
                 (status_.task_id != dequeued_task_status_->task_id || !IsFinishedTask(status_)))
-                return dequeued_task_status_->task_id;
+                return existing(dequeued_task_status_->type, dequeued_task_status_->task_id);
             for (const auto& pending : queue_) {
                 if (SingleSelectionDelete(pending.req) && pending.req.sources.front() == path)
-                    return pending.seq;
+                    return existing(pending.req.type, pending.seq);
             }
         }
+        item.queued_delete = IsDeleteOperation(item.req.type) && !item.req.is_undo &&
+            (item.req.delete_origin == DeleteOrigin::Selection || item.req.delete_origin == DeleteOrigin::Preview) &&
+            (parallel_item_ || !queue_.empty() || (file_operation_in_flight_ &&
+                (!dequeued_task_status_ || status_.task_id != dequeued_task_status_->task_id || !IsFinishedTask(status_))));
         seq = next_seq_++;
         item.seq = seq;
         queue_.push_back(std::move(item));
@@ -1254,10 +1246,10 @@ void OpsManager::PushUndo(const OpRequest& req,
                           const std::vector<std::wstring>* actual_destinations,
                           const std::vector<FileIdentity>* produced_identities,
                           const std::vector<FileObjectReference>* produced_references,
-                          uint64_t task_id) {
+                          uint64_t task_id, std::vector<ProducedVersion> versions) {
     if (scheduler_owner_) {
         scheduler_owner_->PushUndo(req, actual_destinations, produced_identities, produced_references,
-            task_id ? task_id : Status().task_id);
+            task_id ? task_id : Status().task_id, std::move(versions));
         return;
     }
     CompletedOperation completed;
@@ -1279,7 +1271,7 @@ void OpsManager::PushUndo(const OpRequest& req,
         for (const auto& source : req.sources)
             completed.destinations.push_back(JoinPath(req.dest_dir, FileName(source)));
     }
-    const auto destinations = record_undo_ ? completed.destinations : std::vector<std::wstring>{};
+    auto destinations = record_undo_ ? completed.destinations : std::vector<std::wstring>{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         completed.task_id = task_id ? task_id : status_.task_id;
@@ -1351,9 +1343,21 @@ void OpsManager::PushUndo(const OpRequest& req,
                 for (size_t j = 0; j < req.sources.size() && j < destinations.size(); ++j) {
                     if (i < remaining.destinations.size() && i < remaining.produced_identities.size() &&
                         j < req.undo_produced_identities.size() && remaining.destinations[i] == req.sources[j] &&
-                        remaining.produced_identities[i] == req.undo_produced_identities[j] &&
-                        (remaining.sources[i] == destinations[j] ||
-                            fs::NormalizePath(remaining.sources[i]) == fs::NormalizePath(destinations[j]))) {
+                        remaining.produced_identities[i] == req.undo_produced_identities[j]) {
+                        if (remaining.sources[i] != destinations[j] &&
+                            fs::NormalizePath(remaining.sources[i]) != fs::NormalizePath(destinations[j])) {
+                            // A failed case-only undo can strand the original at its temporary name.
+                            // Retry from the verified Shell receipt, never from a now occupied path.
+                            if ((req.type == OpType::Rename || req.type == OpType::BatchRename) &&
+                                produced_references && j < produced_references->size() &&
+                                (*produced_references)[j].identity.Valid()) {
+                                remaining.destinations[i] = destinations[j];
+                                remaining.produced_identities[i] = (*produced_references)[j].identity;
+                                if (i < remaining.produced_references.size())
+                                    remaining.produced_references[i] = (*produced_references)[j];
+                            }
+                            break;
+                        }
                         remaining.sources.erase(remaining.sources.begin() + i);
                         remaining.destinations.erase(remaining.destinations.begin() + i);
                         remaining.produced_identities.erase(remaining.produced_identities.begin() + i);
@@ -1374,7 +1378,7 @@ void OpsManager::PushUndo(const OpRequest& req,
     e.undo_label = req.undo_label;
     e.folder_metadata = req.folder_metadata;
     e.sources = req.sources;
-    e.destinations = destinations;
+    e.destinations = std::move(destinations);
     e.dest_dir = req.dest_dir;
     e.new_name = req.new_name;
     if (req.type == OpType::RemoveEmptyFolder && produced_identities)
@@ -1387,11 +1391,26 @@ void OpsManager::PushUndo(const OpRequest& req,
         if (!e.supported) e.produced_identities.clear();
         if (e.supported) {
             const auto& paths = e.destinations.empty() ? e.sources : e.destinations;
+            if (!versions.empty()) {
+                e.supported = versions.size() == count;
+                e.produced_versions = std::move(versions);
+            } else if (!IsMutationOperation(req.type)) {
+                e.produced_versions.resize(count);
+                for (size_t i = 0; i < count; ++i) {
+                    if (i >= paths.size() || !ReadProducedVersion(paths[i], e.produced_identities[i], e.produced_versions[i])) {
+                        e.produced_versions.clear();
+                        e.supported = false;
+                        break;
+                    }
+                }
+            }
             for (const auto& path : paths) {
                 const auto plain = pulse::path::StripExtendedPathPrefix(path);
                 const std::wstring root = std::filesystem::path(plain).root_path().wstring();
-                if (plain.starts_with(L"\\\\") || (!root.empty() && GetDriveTypeW(root.c_str()) == DRIVE_REMOTE))
+                if (plain.starts_with(L"\\\\") || (!root.empty() && GetDriveTypeW(root.c_str()) == DRIVE_REMOTE)) {
                     e.session_only = true;
+                    break;
+                }
             }
             if (e.session_only) {
                 if (produced_references) e.produced_references = *produced_references;
@@ -1540,32 +1559,20 @@ uint64_t OpsManager::Undo() {
         }
         return task;
     }
-    case OpType::Copy: {
-        // Explorer semantics: undo copy = delete the produced copies (to bin).
-        OpRequest inv;
-        inv.type = OpType::RecycleDelete;
-        inv.is_undo = true;
-        inv.delete_origin = DeleteOrigin::Undo;
-        inv.undo_revision = deletion_reservation;
-        inv.undo_group = e.undo_group;
-        inv.undo_produced_identities = e.produced_identities;
-        if (!e.destinations.empty()) inv.sources = e.destinations;
-        else for (const auto& src : e.sources)
-            inv.sources.push_back(JoinPath(e.dest_dir, FileName(src)));
-        return Submit(std::move(inv));
-    }
+    case OpType::Copy:
     case OpType::CreateFolder:
     case OpType::PasteAsFile:
     case OpType::CreateTextFile: {
-        // Undo create = recycle-delete the created item.
+        // Only the recorded output names can identify copies, including Keep Both.
         OpRequest inv;
         inv.type = OpType::RecycleDelete;
         inv.is_undo = true;
         inv.delete_origin = DeleteOrigin::Undo;
         inv.undo_revision = deletion_reservation;
         inv.undo_group = e.undo_group;
-        inv.undo_produced_identities = e.produced_identities;
-        inv.sources = e.sources;
+        inv.undo_produced_identities = std::move(e.produced_identities);
+        inv.undo_versions = std::move(e.produced_versions);
+        inv.sources = e.type == OpType::Copy ? std::move(e.destinations) : std::move(e.sources);
         if (e.type == OpType::CreateFolder && e.undo_group) {
             inv.type = OpType::RemoveEmptyFolder;
             inv.folder_action = FolderAction::RemoveCreatedFolder;
@@ -1803,6 +1810,53 @@ void OpsManager::StartShellClient() {
     StartOpenShellClient(open_mailbox_, notify_);
 }
 
+bool OpsManager::RecordOperationStart(const QueueItem& item) {
+    auto blocked = PersistJournal(&item);
+    if (blocked.empty() && !item.recovery_sequence) return true;
+    {
+        std::lock_guard lock(mutex_);
+        if (item.recovery_sequence) {
+            scheduled_recovery_.erase(item.recovery_sequence);
+            if (blocked.empty()) {
+                std::erase_if(pending_recovery_, [&](const RecoveryEntry& entry) {
+                    return entry.sequence == item.recovery_sequence;
+                });
+                return true;
+            }
+        }
+
+        // No backend was entered. Release the owning slot just as completion
+        // would, keeping a recovered request available for a later attempt.
+        if (parallel_item_ && parallel_item_->seq == item.seq) {
+            if (parallel_copy_ && item.req.type == OpType::Copy) {
+                std::lock_guard child_lock(parallel_copy_->mutex_);
+                parallel_copy_->active_item_.reset();
+            }
+            parallel_item_.reset();
+        } else {
+            active_item_.reset();
+            primary_copy_shared_ = false;
+            file_operation_in_flight_ = false;
+            dequeued_task_status_.reset();
+        }
+        auto failed = QueuedTaskStatus(item.req, item.seq);
+        failed.phase = OpPhase::Failed;
+        failed.failure_hr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+        failed.failed_path = std::move(blocked);
+        failed.summary = failed.last_error = Win32Message(ERROR_WRITE_FAULT) + L"\n" + failed.failed_path;
+        failed.completed_ops = ++status_.completed_ops;
+        failed.deletes_without_mutation = status_.deletes_without_mutation;
+        if (!status_.active && !lock_retry_ && !elevation_retry_) status_ = failed;
+        finished_tasks_.push_back(std::move(failed));
+        if (finished_tasks_.size() > kFinishedTaskLimit) finished_tasks_.pop_front();
+        ++schedule_revision_;
+    }
+    cv_.notify_one();
+    scheduler_cv_.notify_one();
+    if (notify_) notify_();
+    return false;
+}
+
 void OpsManager::WorkerThread() {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     uint64_t seen = 0;
@@ -1812,7 +1866,7 @@ void OpsManager::WorkerThread() {
         {
             std::unique_lock<std::mutex> lock(mutex_);
             const auto ready = [&] {
-                if (!running_) return true;
+                if (!running_ || journal_flush_requested_) return true;
                 if (parallel_item_) return !queue_.empty() && schedule_revision_ != seen;
                 return !queue_.empty() || undo_validation_requested_.load();
             };
@@ -1821,6 +1875,12 @@ void OpsManager::WorkerThread() {
             }
             else cv_.wait(lock, ready);
             if (!running_) break;
+            if (journal_flush_requested_) {
+                journal_flush_requested_ = false;
+                lock.unlock();
+                PersistJournal();
+                continue;
+            }
             if (queue_.empty()) {
                 lock.unlock();
                 RefreshRecycleUndoValidity();
@@ -1860,17 +1920,11 @@ void OpsManager::WorkerThread() {
                     active_item_ = item;
                     primary_copy_shared_ = shared && item.req.type == OpType::Copy;
                     short_create = shared && IsCreateOperation(item.req.type);
-                    if (item.recovery_sequence != 0) {
-                        std::erase_if(pending_recovery_, [&](const RecoveryEntry& entry) {
-                            return entry.sequence == item.recovery_sequence;
-                        });
-                        scheduled_recovery_.erase(item.recovery_sequence);
-                    }
                 }
             }
         }
 
-        if (item.open_path.empty() && !IsDeleteOperation(item.req.type)) PersistJournal();
+        if (item.open_path.empty() && !IsDeleteOperation(item.req.type) && !RecordOperationStart(item)) continue;
 
         // Opens/verbs run on OpenThread — never block transfers.
         if (!item.open_path.empty()) continue;

@@ -33,7 +33,8 @@ std::wstring ResolveVirtualDropTarget(AppState& s, POINT pt, DWORD key_state,
                                      DWORD allowed, DWORD preferred);
 DWORD DropExecute(AppState& s, const std::vector<std::wstring>& sources,
                          POINT pt, DWORD key_state, DWORD allowed, DWORD preferred);
-void StartDragOut(AppState& s);
+std::vector<std::wstring> SelectedFileDragPaths(const app::Tab& tab);
+void StartDragOut(AppState& s, int button = VK_LBUTTON);
 float MaxScrollForActivePane(AppState& s, ui::PaneViewModel* out = nullptr);
 void ClampScroll(AppState& s);
 void EnsureRowVisible(AppState& s, app::Tab& tab, int index, bool animate = false);

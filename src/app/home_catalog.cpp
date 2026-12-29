@@ -161,7 +161,7 @@ void HomeCatalog::Refresh(const model::HomeQuickAccessPrefs& prefs) {
                 card.path = entry.first;
                 card.label = l10n::Get(entry.second);
                 card.glyph = entry.second == I::ShellLibraries ? L"\xE8F1" :
-                    entry.second == I::ShellControlPanel ? L"\xE713" : L"\xE71D";
+                    entry.second == I::ShellControlPanel ? L"\xE713" : L"\xE8A9";
                 quick_access_cards[special_index++] = std::move(card);
             }
             const DWORD drives = GetLogicalDrives();

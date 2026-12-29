@@ -32,17 +32,31 @@ void AppendStringArray(std::wstring& out, const std::vector<std::wstring>& value
     out += L']';
 }
 
+bool UniqueMembers(const json::Value& object) {
+    std::set<std::wstring_view> names;
+    for (const auto& member : object.children)
+        if (!names.insert(member.name).second) return false;
+    return true;
+}
+
 bool ParseRecoveryEntry(const json::Value& doc, RecoveryEntry& entry) {
-    if (doc.kind != json::Kind::Object) return false;
+    if (doc.kind != json::Kind::Object || !UniqueMembers(doc)) return false;
+    // A missing or malformed phase is not evidence that execution never started.
+    const auto* active = doc.Find(L"active");
+    const auto* unknown = doc.Find(L"outcome_unknown");
+    const auto* undo = doc.Find(L"undo");
+    if (!active || active->kind != json::Kind::Boolean ||
+        (unknown && unknown->kind != json::Kind::Boolean) ||
+        (undo && undo->kind != json::Kind::Boolean)) return false;
     const int type = json::Int(doc.Find(L"type"), -1);
     const int policy = json::Int(doc.Find(L"policy"), -1);
-    if (type < static_cast<int>(OpType::Copy) || type > static_cast<int>(OpType::BatchRename) ||
+    if (type < static_cast<int>(OpType::Copy) || type > static_cast<int>(OpType::RemoveEmptyFolder) ||
         policy < static_cast<int>(CollisionPolicy::System) ||
         policy > static_cast<int>(CollisionPolicy::KeepBoth)) return false;
     if (!json::ParseUnsigned(json::String(doc.Find(L"seq")), entry.sequence) ||
         entry.sequence == UINT64_MAX) return false;
-    entry.was_active = json::Bool(doc.Find(L"active"), false);
-    entry.outcome_unknown = json::Bool(doc.Find(L"outcome_unknown"), false);
+    entry.was_active = json::Bool(active);
+    entry.outcome_unknown = json::Bool(unknown);
     entry.request.type = static_cast<OpType>(type);
     entry.request.collision_policy = static_cast<CollisionPolicy>(policy);
     entry.request.sources = json::Strings(doc.Find(L"sources"));
@@ -50,17 +64,24 @@ bool ParseRecoveryEntry(const json::Value& doc, RecoveryEntry& entry) {
     entry.request.dest_dir = json::String(doc.Find(L"dest"));
     entry.request.new_name = json::String(doc.Find(L"name"));
     entry.request.new_names = json::Strings(doc.Find(L"names"));
-    const int action = json::Int(doc.Find(L"folder_action"), 0);
-    if (action < 0 || action > static_cast<int>(FolderAction::DissolveFolders)) return false;
+    const auto* folder_action = doc.Find(L"folder_action");
+    const int action = folder_action ? json::Int(folder_action, -1) : 0;
+    if (action < 0 || action > static_cast<int>(FolderAction::RemoveCreatedFolder)) return false;
     entry.request.folder_action = static_cast<FolderAction>(action);
-    if (action && entry.request.type != OpType::Move) return false;
     entry.request.undo_label = json::String(doc.Find(L"undo_label"));
-    entry.request.is_undo = json::Bool(doc.Find(L"undo"), false);
+    entry.request.is_undo = json::Bool(undo);
+    if (entry.request.folder_action == FolderAction::RestoreEmptyFolder) {
+        if (!entry.request.is_undo || entry.request.type != OpType::CreateFolder) return false;
+    } else if (entry.request.folder_action == FolderAction::RemoveCreatedFolder) {
+        if (!entry.request.is_undo || entry.request.type != OpType::RemoveEmptyFolder) return false;
+    } else if (entry.request.type == OpType::RemoveEmptyFolder || (action && entry.request.type != OpType::Move)) {
+        return false;
+    }
     const auto* targets = doc.Find(L"delete_targets");
-    if (targets && targets->kind == json::Kind::Array &&
-        std::all_of(targets->children.begin(), targets->children.end(),
-            [](const auto& target) { return target.kind == json::Kind::Object; })) {
+    if (targets) {
+        if (targets->kind != json::Kind::Array) return false;
         for (const auto& target_value : targets->children) {
+            if (target_value.kind != json::Kind::Object || !UniqueMembers(target_value)) return false;
             DeleteRequestTarget target;
             target.path = json::String(target_value.Find(L"path"));
             target.physical_paths = json::Strings(target_value.Find(L"roots"));
@@ -68,6 +89,15 @@ bool ParseRecoveryEntry(const json::Value& doc, RecoveryEntry& entry) {
             entry.request.delete_targets.push_back(std::move(target));
         }
     }
+    const auto invalid_path = [](const auto& path) { return path.empty() || path.find(L'\0') != std::wstring::npos; };
+    if (std::any_of(entry.request.sources.begin(), entry.request.sources.end(), invalid_path) ||
+        std::any_of(entry.request.recycle_paths.begin(), entry.request.recycle_paths.end(), invalid_path) ||
+        std::any_of(entry.request.new_names.begin(), entry.request.new_names.end(), invalid_path) ||
+        entry.request.dest_dir.find(L'\0') != std::wstring::npos ||
+        entry.request.new_name.find(L'\0') != std::wstring::npos) return false;
+    // The writer never persists unadmitted deletes. A queued record on disk
+    // cannot establish the identities or confirmation held by a live worker.
+    if (!entry.was_active && IsDeleteOperation(entry.request.type)) entry.outcome_unknown = true;
     if (entry.request.type == OpType::EmptyRecycle) return entry.sequence != 0;
     return entry.sequence != 0 && !entry.request.sources.empty();
 }
@@ -78,9 +108,13 @@ std::optional<l10n::StringId> RecoveryBlockReason(const RecoveryEntry& entry) {
     if (entry.was_active && IsDeleteOperation(request.type)) return l10n::StringId::DeleteRecoveryPartial;
     if (entry.was_active && (request.type == OpType::Rename || request.type == OpType::BatchRename))
         return l10n::StringId::RenameRecoveryUnverified;
-    if (request.is_undo && IsMutationOperation(request.type)) return l10n::StringId::OperationUndoReservationMissing;
+    if (request.is_undo) return l10n::StringId::OperationUndoReservationMissing;
     // A matching .pulse-copy/.pulse-backup name is not ownership proof.
-    if (entry.was_active && !request.dest_dir.empty()) return l10n::StringId::TemporaryRecoveryUnverified;
+    if (entry.was_active) {
+        if (request.type == OpType::Copy || request.type == OpType::Move)
+            return l10n::StringId::TemporaryRecoveryUnverified;
+        return l10n::StringId::PermissionOperationOutcomeUnknown;
+    }
     return std::nullopt;
 }
 
@@ -91,6 +125,7 @@ struct OpsManager::JournalState {
     std::map<uint64_t, std::wstring> recovery_sources;
     std::map<std::wstring, std::vector<std::wstring>> opaque_entries;
     std::set<std::wstring> opaque_files;
+    std::set<uint64_t> queued_on_disk; // primary journal, protected by journal_write_mutex_
 };
 
 OpsManager::OpsManager(bool record_undo) : record_undo_(record_undo) {}
@@ -120,6 +155,7 @@ void OpsManager::LoadRecoveryJournal() {
     journal_->recovery_sources.clear();
     journal_->opaque_entries.clear();
     journal_->opaque_files.clear();
+    journal_->queued_on_disk.clear();
     next_seq_ = 1;
     std::set<uint64_t> used_sequences;
     uint64_t remapped_sequence = 1;
@@ -133,7 +169,7 @@ void OpsManager::LoadRecoveryJournal() {
         if (text.empty()) continue;
         const json::Document doc(text);
         const auto* entries_value = doc.Find(L"entries");
-        if (!doc.Is(json::Kind::Object) || json::ExtractInt(doc, L"schema", 0) != 1 ||
+        if (!doc.Is(json::Kind::Object) || !UniqueMembers(doc.Root()) || json::ExtractInt(doc, L"schema", 0) != 1 ||
             !entries_value || entries_value->kind != json::Kind::Array ||
             std::any_of(entries_value->children.begin(), entries_value->children.end(),
                 [](const json::Value& value) { return value.kind != json::Kind::Object; })) {
@@ -169,7 +205,7 @@ RecoverySnapshot OpsManager::PendingRecovery() const {
     RecoverySnapshot result;
     result.entries = pending_recovery_;
     for (const auto& entry : result.entries) {
-        if (entry.was_active && IsDeleteOperation(entry.request.type)) result.has_uncertain_destructive = true;
+        if (IsDeleteOperation(entry.request.type)) result.has_uncertain_destructive = true;
         if (!scheduled_recovery_.contains(entry.sequence) && !RecoveryBlockReason(entry)) ++result.retryable_count;
     }
     return result;
@@ -192,6 +228,9 @@ bool OpsManager::RetryRecovery() {
             QueueItem item;
             item.seq = next_seq_++;
             item.req = recovery.request;
+            // The old replacement decision did not identify today's destination.
+            if (item.req.collision_policy == CollisionPolicy::Replace)
+                item.req.collision_policy = CollisionPolicy::System;
             item.req.delete_origin = DeleteOrigin::Recovery;
             item.recovery_sequence = recovery.sequence;
             scheduled_recovery_.insert(recovery.sequence);
@@ -204,26 +243,26 @@ bool OpsManager::RetryRecovery() {
 }
 
 void OpsManager::DiscardRecovery() {
+    bool defer = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         // Discard forgets the journal only. Never delete files by a temporary
         // name pattern, which may also match user-owned files.
         pending_recovery_.clear();
+        std::erase_if(queue_, [&](const QueueItem& item) {
+            return scheduled_recovery_.contains(item.recovery_sequence);
+        });
         scheduled_recovery_.clear();
-        std::erase_if(queue_, [](const QueueItem& item) { return item.recovery_sequence != 0; });
-        if (journal_) {
-            journal_->recovery_sources.clear();
-            journal_->opaque_entries.clear();
-            journal_->opaque_files.clear();
-        }
+        defer = running_ && journal_;
+        journal_flush_requested_ = defer;
     }
-    if (journal_) {
-        for (const auto& path : journal_->paths) DeleteFileW(path.c_str());
-    }
+    // New work can already be running by the time the startup prompt closes.
+    // Retain live requests and opaque data, serialized with all other writes.
+    if (!defer) PersistJournal();
     cv_.notify_one();
 }
 
-std::wstring OpsManager::JournalJsonLocked(const std::wstring& path) const {
+std::wstring OpsManager::JournalJsonLocked(const std::wstring& path, std::set<uint64_t>* queued) const {
     const std::wstring_view primary_path = journal_->paths.empty() ? std::wstring_view{} : journal_->paths.front();
     std::wstring out;
     const auto begin_entry = [&] {
@@ -283,8 +322,18 @@ std::wstring OpsManager::JournalJsonLocked(const std::wstring& path) const {
         if (parallel_item_) append(parallel_item_->req, parallel_item_->seq, true);
         if (active_item_ && active_item_->recovery_sequence == 0)
             append(active_item_->req, active_item_->seq, true, active_item_->elevated_retry);
-        for (const auto& item : queue_)
-            if (!IsDeleteOperation(item.req.type) && item.recovery_sequence == 0) append(item.req, item.seq, false);
+        for (const auto& item : queue_) {
+            if (IsDeleteOperation(item.req.type) || item.recovery_sequence != 0) continue;
+            // These retries require live identities, a frozen subset, or a
+            // specific authorization. Never downgrade one to a fresh request.
+            const bool session_only = item.lock_retry || item.elevated_retry || item.retry_rename_identity ||
+                !item.retry_transfer_plan.empty() || !item.retry_source_references.empty() ||
+                (item.req.name_input && item.req.name_input->retry_anchor.Valid());
+            const size_t before = out.size();
+            append(item.req, item.seq, false, session_only);
+            if (queued && out.size() != before && !session_only && !item.req.is_undo)
+                queued->insert(item.seq);
+        }
     }
     if (active_item_ && active_item_->recovery_sequence != 0) {
         const auto source = journal_->recovery_sources.find(active_item_->recovery_sequence);
@@ -313,19 +362,37 @@ std::wstring OpsManager::JournalJsonLocked(const std::wstring& path) const {
     return out;
 }
 
-void OpsManager::PersistJournal() {
-    if (!journal_) return;
+std::wstring OpsManager::PersistJournal(const QueueItem* starting) {
+    if (!journal_) return {};
     std::lock_guard write_lock(journal_write_mutex_);
+    std::wstring blocked_path;
     for (const auto& path : journal_->paths) {
         std::wstring text;
+        std::set<uint64_t> queued;
+        bool stale_if_failed = false;
+        const bool primary = path == journal_->paths.front();
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (journal_->opaque_files.contains(path)) continue;
-            text = JournalJsonLocked(path);
+            if (starting) {
+                const auto source = journal_->recovery_sources.find(starting->recovery_sequence);
+                stale_if_failed = (primary && journal_->queued_on_disk.contains(starting->seq)) ||
+                    (source != journal_->recovery_sources.end() && source->second == path);
+            }
+            text = JournalJsonLocked(path, primary ? &queued : nullptr);
         }
-        if (!text.empty()) WriteUtf8FileAtomic(path, text);
-        else DeleteFileW(path.c_str());
+        // An unrelated unwritable journal must not stop other windows' work.
+        // But if the previous snapshot still says queued, running the task
+        // would allow a second execution after a crash.
+        const bool written = !text.empty() ? WriteUtf8FileAtomic(path, text)
+            : (DeleteFileW(path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND);
+        if (written) {
+            if (primary) journal_->queued_on_disk = std::move(queued);
+        } else if (stale_if_failed) {
+            blocked_path = path;
+        }
     }
+    return blocked_path;
 }
 
 // ---------------------------------------------------------------------------
@@ -351,6 +418,13 @@ std::wstring OpsManager::UndoToJson() const {
         for (size_t j = 0; j < e.produced_identities.size(); ++j) {
             if (j) out += L',';
             AppendJsonString(out, ProducedIdentityText(e.produced_identities[j]));
+        }
+        out += L"],\"versions\":[";
+        for (size_t j = 0; j < e.produced_versions.size(); ++j) {
+            if (j) out += L',';
+            const auto& version = e.produced_versions[j];
+            AppendStringArray(out, {std::to_wstring(version.size), std::to_wstring(version.written),
+                std::to_wstring(version.changed), std::to_wstring(version.kind)});
         }
         out += L"],\"cleanup\":";
         AppendStringArray(out, e.cleanup_directories);
@@ -434,6 +508,19 @@ bool OpsManager::UndoFromJson(const std::wstring& in) {
                 e.produced_identities.push_back(identity);
             }
         }
+        if (const auto* versions = object.Find(L"versions")) {
+            if (versions->kind != json::Kind::Array) return false;
+            for (const auto& tuple : versions->children) {
+                if (tuple.kind != json::Kind::Array || tuple.children.size() != 4) return false;
+                uint64_t values[4]{};
+                for (size_t i = 0; i < 4; ++i) {
+                    if (tuple.children[i].kind != json::Kind::String ||
+                        !json::ParseUnsigned(tuple.children[i].text, values[i])) return false;
+                }
+                if (values[3] & ~uint64_t{FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT}) return false;
+                e.produced_versions.push_back({values[0], values[1], values[2], static_cast<DWORD>(values[3])});
+            }
+        }
         if (const auto* cleanup = object.Find(L"cleanup")) {
             if (cleanup->kind != json::Kind::Array) return false;
             for (const auto& value : cleanup->children) {
@@ -445,7 +532,7 @@ bool OpsManager::UndoFromJson(const std::wstring& in) {
         if (RequiresProducedIdentity(e.type)) {
             const size_t count = e.type == OpType::Copy ? e.destinations.size() : e.sources.size();
             e.supported = e.supported && HasProducedIdentities(count, e.produced_identities) &&
-                (!IsMutationOperation(e.type) || e.destinations.size() == count);
+                (IsMutationOperation(e.type) ? e.destinations.size() == count : e.produced_versions.size() == count);
         }
         parsed.push_back(std::move(e));
     }

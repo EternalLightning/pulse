@@ -17,16 +17,6 @@ namespace {
 std::wstring Join(const std::wstring& parent, const std::wstring& name) {
     return parent + (parent.ends_with(L"\\") ? L"" : L"\\") + name;
 }
-std::wstring Parent(const std::wstring& path) {
-    const auto slash = path.find_last_of(L"\\/");
-    auto result = path.substr(0, slash);
-    const auto plain = path::StripExtendedPathPrefix(result);
-    if (plain.size() == 2 && plain[1] == L':') result += L'\\';
-    return result;
-}
-std::wstring Leaf(const std::wstring& path) {
-    return path.substr(path.find_last_of(L"\\/") + 1);
-}
 uint64_t UndoGroup() {
     static std::atomic<uint64_t> next{0};
     FILETIME time{};
@@ -127,6 +117,7 @@ void OpsManager::RunFolderAction(const OpRequest& input, uint64_t task_id) {
         if (!valid) { failure(ERROR_INVALID_DATA, L""); return; }
         const auto& folder = input.sources.front();
         auto reference = FileObjectReference::Open(folder);
+        if (cancelled()) { failure(ERROR_CANCELLED, folder); return; }
         DWORD error = ERROR_FILE_INVALID;
         if (reference.identity != input.undo_produced_identities.front() || !reference.Delete(folder, error)) {
             failure(error, folder); return;
@@ -148,10 +139,14 @@ void OpsManager::RunFolderAction(const OpRequest& input, uint64_t task_id) {
         if (create(input)) completed();
         return;
     }
-    if (input.type != OpType::Move || input.sources.empty() || input.dest_dir.empty() ||
+    auto parent = path::StripExtendedPathPrefix(input.dest_dir);
+    while (parent.ends_with(L"\\")) parent.pop_back();
+    if (input.type != OpType::Move || input.sources.empty() || parent.empty() ||
+        (parent.starts_with(L"\\\\") && parent.find(L'\\', 2) == std::wstring::npos) ||
         (input.folder_action != FolderAction::GroupSelection && input.folder_action != FolderAction::DissolveFolders) ||
         input.is_undo || std::any_of(input.sources.begin(), input.sources.end(), [&](const auto& source) {
-            return path::IsDriveRootPath(source) || _wcsicmp(Parent(source).c_str(), input.dest_dir.c_str());
+            const auto full = path::StripExtendedPathPrefix(source);
+            return !path::IsValidFileName(path::RelativeDescendantPath(parent, full));
         })) {
         failure(ERROR_INVALID_PARAMETER, input.dest_dir); return;
     }
@@ -181,13 +176,17 @@ void OpsManager::RunFolderAction(const OpRequest& input, uint64_t task_id) {
         std::vector<std::wstring> names;
         DWORD error = ERROR_SUCCESS;
         if (!Children(folder, names, cancelled, error)) { failure(error, folder); return; }
-        const auto leaf = Leaf(folder);
-        if (std::any_of(names.begin(), names.end(), [&](const auto& name) { return !_wcsicmp(name.c_str(), leaf.c_str()); })) {
+        const auto leaf = path::FileNameOf(folder);
+        if (std::any_of(names.begin(), names.end(), [&](const auto& name) { return path::EqualInsensitive(name, leaf); })) {
             std::wstring aside;
             for (unsigned number = 2; number != 100000; ++number) {
+                if (cancelled()) { failure(ERROR_CANCELLED, folder); return; }
                 aside = leaf + L" (" + std::to_wstring(number) + L")";
-                if (GetFileAttributesW(Join(input.dest_dir, aside).c_str()) == INVALID_FILE_ATTRIBUTES &&
-                    GetLastError() == ERROR_FILE_NOT_FOUND) break;
+                if (GetFileAttributesW(Join(input.dest_dir, aside).c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    const DWORD probe_error = GetLastError();
+                    if (probe_error == ERROR_FILE_NOT_FOUND) break;
+                    failure(probe_error, folder); return;
+                }
                 aside.clear();
             }
             if (aside.empty()) { failure(ERROR_ALREADY_EXISTS, folder); return; }
@@ -199,6 +198,7 @@ void OpsManager::RunFolderAction(const OpRequest& input, uint64_t task_id) {
             folder = Join(input.dest_dir, aside);
         }
         if (!names.empty()) {
+            if (cancelled()) { failure(ERROR_CANCELLED, folder); return; }
             OpRequest move;
             move.type = OpType::Move; move.dest_dir = input.dest_dir;
             move.collision_policy = CollisionPolicy::KeepBoth;

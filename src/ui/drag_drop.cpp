@@ -893,7 +893,7 @@ HRESULT WindowDropTarget::DragOver(DWORD key_state, POINTL pt, DWORD* effect) {
         return S_OK;
     }
     drag_point_ = ClientPoint(pt);
-    drag_keys_ = key_state | ((GetKeyState(VK_MENU) & 0x8000) ? 0x20u : 0u);
+    drag_keys_ = (drag_keys_ & MK_RBUTTON) | (key_state & ~MK_RBUTTON);
     drag_allowed_ = *effect & (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
     *effect = RefreshDragFeedback();
     return S_OK;
@@ -926,6 +926,9 @@ HRESULT WindowDropTarget::DragLeave() {
 HRESULT WindowDropTarget::Drop(IDataObject* obj, DWORD key_state, POINTL pt, DWORD* effect) {
     if (!effect) return E_POINTER;
     if (virtual_drop_active_) { *effect = DROPEFFECT_NONE; return S_OK; }
+    // Drop normally arrives after button release. Keep the initiating button
+    // through the last DragOver, but never carry it over to another drag.
+    if (drag_allowed_) key_state = (key_state & ~MK_RBUTTON) | (drag_keys_ & MK_RBUTTON);
     // Stop hover actions before asking the data object for formats, which can pump messages.
     drag_allowed_ = DROPEFFECT_NONE;
     const DWORD allowed = *effect & (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);

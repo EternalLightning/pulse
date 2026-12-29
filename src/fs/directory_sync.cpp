@@ -22,7 +22,7 @@ void TrimTrailingSeparator(std::wstring_view& path) {
 
 bool HasDotSegment(std::wstring_view path) {
     while (!path.empty()) {
-        const auto separator = path.find(L'\\');
+        const auto separator = path.find_first_of(L"\\/");
         const auto part = path.substr(0, separator);
         if (part == L"." || part == L"..") return true;
         if (separator == path.npos) break;
@@ -68,10 +68,7 @@ uint64_t PackedTime(FILETIME time) {
     return static_cast<uint64_t>(time.dwHighDateTime) << 32 | time.dwLowDateTime;
 }
 
-struct PendingFolder {
-    std::array<std::wstring, 2> dirs;
-    std::wstring relative;
-};
+using PendingFolder = std::array<std::wstring, 2>;
 
 struct Comparison {
     DirectorySyncPlan plan;
@@ -152,9 +149,9 @@ struct Comparison {
     void Add(const PendingFolder& parent, const DirEntry& entry, size_t from, SyncChange change,
              const DirEntry* destination = nullptr) {
         DirectorySyncItem item;
-        item.relative = Join(parent.relative, entry.name);
-        item.source = Join(parent.dirs[from], entry.name);
-        item.destination_dir = parent.dirs[1 - from];
+        item.source = Join(parent[from], entry.name);
+        item.relative = path::RelativeDescendantPath(plan.roots[from], item.source);
+        item.destination_dir = parent[1 - from];
         item.change = change;
         item.from = from;
         item.source_size = entry.size;
@@ -172,12 +169,12 @@ struct Comparison {
     }
 
     void Scan() {
-        std::vector<PendingFolder> pending{{plan.roots, {}}};
+        std::vector<PendingFolder> pending{plan.roots};
         while (!pending.empty() && Continue()) {
             const auto parent = std::move(pending.back());
             pending.pop_back();
             std::array<std::vector<DirEntry>, 2> entries;
-            if (!Read(parent.dirs[0], entries[0]) || !Read(parent.dirs[1], entries[1])) break;
+            if (!Read(parent[0], entries[0]) || !Read(parent[1], entries[1])) break;
             size_t left = 0, right = 0;
             while ((left < entries[0].size() || right < entries[1].size()) && Continue()) {
                 const int order = left == entries[0].size() ? 1 : right == entries[1].size() ? -1 :
@@ -196,8 +193,7 @@ struct Comparison {
                 } else if (a.is_dir != b.is_dir) {
                     Add(parent, a, 0, SyncChange::TypeConflict, &b);
                 } else if (a.is_dir) {
-                    pending.push_back({{Join(parent.dirs[0], a.name), Join(parent.dirs[1], b.name)},
-                        Join(parent.relative, a.name)});
+                    pending.push_back({Join(parent[0], a.name), Join(parent[1], b.name)});
                 } else if (a.name != b.name) {
                     Add(parent, a, 0, SyncChange::NameConflict, &b);
                 } else {

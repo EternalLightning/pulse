@@ -65,6 +65,8 @@ int main() {
             "navigation does not map a same-prefix sibling");
         Check(MapLinkedDirectory({L"D:\\left", L"E:\\right"}, 0, L"D:\\left\\..\\sub").empty(),
             "navigation does not map dot segments");
+        Check(MapLinkedDirectory({L"D:\\left", L"E:\\right"}, 0, L"D:\\left\\child/../../sub").empty(),
+            "navigation rejects dot segments with mixed separators");
         Check(MapLinkedDirectory({L"\\\\?\\UNC\\srv\\share\\", L"E:\\right"}, 0,
             L"\\\\?\\UNC\\SRV\\share\\sub") == L"E:\\right\\sub", "navigation maps a share root");
 
@@ -74,7 +76,10 @@ int main() {
         fixture::create_directories(left / L"new folder" / L"empty child");
         fixture::create_directories(left / L"clash");
         fixture::create_directories(right / L"paired");
+        fixture::create_directories(left / L"Reports");
+        fixture::create_directories(right / L"reports");
         constexpr uint64_t older = 133000000000000000ull, newer = older + 100000000ull;
+        File(right / L"reports" / L"summary.txt", "right only", older);
         File(left / L"paired" / L"left-only.txt", "left only", older);
         File(right / L"paired" / L"right-only.txt", "right only", older);
         File(left / L"paired" / L"equal.txt", "same", older);
@@ -110,6 +115,10 @@ int main() {
         Check(forward == CompareDirectories(roots, M::LeftToRight), "the same tree produces the same plan");
 
         const auto reverse = CompareDirectories(roots, M::RightToLeft);
+        const auto* summary = Find(reverse, L"reports\\summary.txt");
+        Check(summary && summary->from == 1 && summary->change == SyncChange::AddFile &&
+            summary->destination_dir == reverse.roots[0] + L"\\Reports",
+            "reverse preview preserves source folder casing and targets the actual destination folder");
         Check(Is(reverse, L"paired\\right-only.txt", SyncChange::AddFile, 1) &&
             !Find(reverse, L"paired\\left-only.txt"), "reverse sync swaps the copy side");
         const auto both = CompareDirectories(roots, M::NewerBothWays);

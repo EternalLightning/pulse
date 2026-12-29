@@ -36,6 +36,7 @@
 #include "snapshot_patch.h"
 #include "session.h"
 #include "context_menu.h"
+#include "status_hint.h"
 #include "batch_rename.h"
 #include "link_resolve.h"
 #include "duplicate_scan.h"
@@ -1120,39 +1121,6 @@ bool TickTrayDeck(AppState& s, double now) {
     return dirty;
 }
 
-static bool HoverHintIsCommand(ui::HitTestResult::Region region) {
-    using R = ui::HitTestResult;
-    switch (region) {
-    case R::None:
-    case R::Row:
-    case R::Pane:
-    case R::Tab:
-    case R::SidebarItem:
-    case R::SidebarHeader:
-    case R::TrayCard:
-    case R::AddressBar:
-    case R::ColumnHeader:
-    case R::StatusBar:
-    case R::StatusBarTask:
-        return false;
-    default:
-        return true;
-    }
-}
-
-static std::wstring ContextStatusHint(const app::Tab* tab) {
-    if (!tab) return {};
-    if (IsSettingsTab(tab)) return l10n::Get(l10n::StringId::Settings);
-    if (IsRecycleTab(tab)) return l10n::Get(l10n::StringId::StatusHintRecycle);
-    std::wstring kind;
-    app::ParsePulsePath(tab->current_path, &kind, nullptr);
-    if (kind == L"search") return l10n::Get(l10n::StringId::StatusHintSearch);
-    if (IsArchiveView(tab->current_path) && CanEditArchive(*tab)) return {};
-    if (tab->net_readonly) return l10n::Get(l10n::StringId::StatusHintReadonly);
-    if (tab->SelectedCount() > 0) return l10n::Get(l10n::StringId::StatusHintSelected);
-    return l10n::Get(l10n::StringId::StatusHintIdle);
-}
-
 bool PumpClipboardAvailability(AppState& s, ULONGLONG now) {
     const bool tray_present = s.appPrefs.staging_tray_enabled && !s.tray.batches().empty();
     auto& availability = s.clipboard_availability;
@@ -1193,7 +1161,7 @@ bool CanPasteIntoCurrent(AppState& s, bool refresh) {
         !tab->net_readonly && s.clipboard_availability.Available();
 }
 
-static void FillStatusVm(AppState& s, ui::WindowViewModel& vm) {
+static void FillStatusVm(AppState& s, ui::WindowViewModel& vm, const app::CommandContext& context) {
     if (app::Tab* sel_tab = ActiveTab(s); sel_tab && sel_tab->content_results && sel_tab->SelectedCount() > 1) {
         wchar_t count[64]{};
         swprintf_s(count, l10n::Get(l10n::StringId::SelectedCountFormat).c_str(), sel_tab->SelectedCount());
@@ -1250,11 +1218,19 @@ static void FillStatusVm(AppState& s, ui::WindowViewModel& vm) {
         }
         vm.status.performance_compact_text = compactPerf;
     } else {
-        const auto region = static_cast<ui::HitTestResult::Region>(s.hoverRegion);
-        if (HoverHintIsCommand(region))
-            vm.status.hint_text = TooltipForHover(s);
-        if (vm.status.hint_text.empty())
-            vm.status.hint_text = ContextStatusHint(ActiveTab(s));
+        const auto* tab = ActiveTab(s);
+        if (!tab || vm.pane.is_home || IsSettingsTab(tab) || tab->listing_failed ||
+            s.renameIndex >= 0 || !s.tagRenameId.empty() || s.filterEditing || s.addressEditing || s.addressSearching) return;
+        if (context.archive_view && CanEditArchive(*tab)) return;
+        bool preview = false;
+        if (context.selected_count > 0 && tab->snapshot && tab->selected_index >= 0 &&
+            static_cast<size_t>(tab->selected_index) < tab->EntryCount()) {
+            const auto entry = tab->EntryAt(tab->selected_index);
+            if (entry.change_record_only) return;
+            preview = !entry.is_dir && !entry.pc_device && context.selection_filesystem &&
+                !context.device_selection && !context.shell_selection;
+        }
+        vm.status.hint_text = app::ContextStatusHint(context, vm.pane.is_query_search, preview);
     }
 }
 
@@ -1490,7 +1466,7 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
         if (s.pinGapVisible) vm.sidebar_pin_gap_line_y = s.pinGapLineY;
     }
     vm_profile.Mark(profile::VmPhase::Other);
-    if (include_status) FillStatusVm(s, vm);
+    if (include_status) FillStatusVm(s, vm, command_context);
     vm_profile.Mark(profile::VmPhase::Status);
     vm.pane.drop_target_index = s.dropRow;
     vm.address_editing = s.addressEditing;
@@ -1748,6 +1724,18 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     vm.drag_badge_y = s.dropBadgeY;
     vm.hover_region = s.hoverRegion;
     vm.hover_control_index = s.hoverControlIndex;
+    if (s.tabDrag.split_target && s.tabDrag.split_index >= 0 &&
+        static_cast<size_t>(s.tabDrag.split_index) < vm.tabs.size() &&
+        vm.tabs[s.tabDrag.split_index].identity == s.tabDrag.split_target) {
+        vm.hover_region = ui::HitTestResult::Tab;
+        vm.hover_control_index = s.tabDrag.split_index;
+        vm.drag_badge = s.tabDrag.stacked ? l10n::Pick(L"上下分栏", L"Split top and bottom")
+                                          : l10n::Pick(L"左右分栏", L"Split side by side");
+        const auto& title = vm.tabs[s.tabDrag.split_index].title;
+        if (!title.empty()) vm.drag_badge += L" · " + title;
+        vm.drag_badge_x = static_cast<float>(s.tabDrag.split_point.x);
+        vm.drag_badge_y = static_cast<float>(s.tabDrag.split_point.y);
+    }
     vm.hover_sub_index = s.hoverSubIndex;
     vm.hover_pane_index = s.hoverPaneIndex;
     vm.column_resize_pressed = s.columnResize.drag.Active();
@@ -2052,12 +2040,12 @@ std::wstring TooltipForHover(AppState& s) {
     }
 }
 
-// Full path of a directory entry (normalized, empty when out of range).
-std::wstring EntryFullPath(const app::Tab& tab, int index) {
+static std::wstring SnapshotEntryPath(const app::Tab& tab, int index, FileIdentity* identity) {
     if (IsArchiveView(tab.current_path)) return L"";
     if (!tab.snapshot || index < 0 || index >= static_cast<int>(tab.EntryCount())) return L"";
     const fs::DirEntry& e = tab.EntryAt(static_cast<size_t>(index));
     if (e.change_record_only) return L"";
+    if (identity) *identity = e.identity;
     if (!e.full_path.empty()) return e.full_path;
     if (fs::IsVirtualPath(tab.current_path)) return L"";
     std::wstring full = tab.current_path;
@@ -2066,14 +2054,23 @@ std::wstring EntryFullPath(const app::Tab& tab, int index) {
     return full;
 }
 
-std::vector<std::wstring> SelectedFullPaths(const app::Tab& tab) {
+std::wstring EntryFullPath(const app::Tab& tab, int index) {
+    return SnapshotEntryPath(tab, index, nullptr);
+}
+
+std::vector<std::wstring> SelectedFullPaths(const app::Tab& tab, std::vector<FileIdentity>* identities) {
     std::vector<std::wstring> out;
+    if (identities) identities->clear();
     if (!tab.snapshot) return out;
     const auto indices = tab.SelectedIndices();
     out.reserve(indices.size());
+    if (identities) identities->reserve(indices.size());
     for (int index : indices) {
-        std::wstring full = EntryFullPath(tab, index);
-        if (!full.empty()) out.push_back(std::move(full));
+        FileIdentity identity;
+        std::wstring full = SnapshotEntryPath(tab, index, identities ? &identity : nullptr);
+        if (full.empty()) continue;
+        out.push_back(std::move(full));
+        if (identities) identities->push_back(identity);
     }
     return out;
 }

@@ -515,6 +515,8 @@ if(PULSE_APP_SOURCES)
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fluent/globe_24_color.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fluent/search_visual_24_color.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fluent/apps_24_color.svg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/fluent/library_24_color.svg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/fluent/settings_24_color.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fluent/panel_right_24_color.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/delete_color_dark.svg"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/files_toolbar/group.svg"
@@ -1495,9 +1497,10 @@ add_executable(pulse_photo_view_test EXCLUDE_FROM_ALL src/bench/photo_view_appli
 pulse_use_application_objects(pulse_photo_view_test)
 add_dependencies(pulse_photo_view_test pulse_preview)
 
-add_executable(pulse_file_check_hash_test EXCLUDE_FROM_ALL src/bench/file_check_hash_test.cpp src/app/file_check_hash.cpp)
+add_executable(pulse_file_check_hash_test EXCLUDE_FROM_ALL
+    src/bench/file_check_hash_test.cpp src/app/file_check_hash.cpp src/app/file_check_gpg.cpp)
 target_compile_options(pulse_file_check_hash_test PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(pulse_file_check_hash_test PRIVATE bcrypt)
+target_link_libraries(pulse_file_check_hash_test PRIVATE bcrypt advapi32)
 
 foreach(fixture duplicate_settings_ui duplicate_interaction duplicate_recycle file_check_ui)
     add_executable(pulse_${fixture}_test EXCLUDE_FROM_ALL src/bench/${fixture}_test.cpp)

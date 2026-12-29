@@ -3,6 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
+#include "../common/path_parent.h"
 #include "archive_dialog.h"
 #include "../ui/input_dialog.h"
 #include "../ui/edit_host.h"
@@ -26,7 +27,7 @@ bool ShowArchiveExtractDialog(HWND owner, bool dark, COLORREF accent,
                               const std::function<bool(HWND, std::wstring&)>& pick_folder) {
     const std::filesystem::path archive(archive_path);
     const auto destination = options.destination.empty()
-        ? path::StripExtendedPathPrefix(archive.parent_path().wstring()) : options.destination;
+        ? path::StripExtendedPathPrefix(pulse::path::ParentDirectory(archive).wstring()) : options.destination;
     ui::InputDialogSpec spec;
     spec.window_class = L"PulseArchiveDialog";
     spec.title = l10n::Get(l10n::StringId::ArchiveExtractTitle);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ops_manager.h"
 #include "link_migration.h"
+#include "transfer_link_destinations.h"
 #include "../common/file_operation_error.h"
 #include "../common/localization.h"
 #include "../common/path_utils.h"
@@ -47,7 +48,7 @@ struct PendingSymbolicLink {
         GUID id{};
         wchar_t name[40]{};
         if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, ARRAYSIZE(name))) return ERROR_GEN_FAILURE;
-        const auto temp = fsys::path(source).parent_path() / (std::wstring(L".pulse-link-") + name);
+        const auto temp = path::ParentDirectory(source) / (std::wstring(L".pulse-link-") + name);
         auto full = fs::NormalizePath(temp.native());
         if (const DWORD error = create_link(type, temp.native(), target)) return error;
         path = std::move(full);
@@ -92,6 +93,12 @@ LinkMigrationResult MigrateWithLink(const std::wstring& source, const std::wstri
         LinkMigrationPath(folder, false) != folder) return Failure(ERROR_INVALID_NAME);
     const auto source_path = fs::NormalizePath(source);
     const auto folder_path = fs::NormalizePath(folder);
+    // A handle on the resolved folder alone does not protect a junction along
+    // the route. Keep both routes stable through the move, link and rollback.
+    TransferLinkDestinations routes;
+    std::wstring failed_path;
+    if (!routes.Inspect(path::ParentDirectory(source_path).native()) || !routes.Inspect(folder_path) ||
+        !routes.Pin(failed_path, true)) return Failure(ERROR_FILE_INVALID);
     const auto target = (fsys::path(folder) / fsys::path(source).filename()).wstring();
     const auto target_path = fs::NormalizePath(target);
     auto original = FileObjectReference::Open(source_path);

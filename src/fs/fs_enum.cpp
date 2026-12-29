@@ -4,7 +4,9 @@
 // Existing third-party notices and license terms remain applicable.
 
 // fs_enum.cpp
+#include "../common/path_parent.h"
 #include "fs_enum.h"
+#include "device_path.h"
 #include "drive_kind.h"
 #include "../common/unique_resource.h"
 #include "../common/drive_display_name.h"
@@ -78,6 +80,7 @@ struct NtFileFullDirInformation {
 
 enum NtFileInformationClass : int {
     NtFileFullDirectoryInformation = 2,
+    NtFileIdExtdDirectoryInformation = 60,
 };
 
 constexpr ULONG NT_FILE_LIST_DIRECTORY = 0x0001;
@@ -221,23 +224,18 @@ std::wstring NormalizePath(std::wstring path) {
 }
 
 std::wstring ParentPath(const std::wstring& path) {
-    std::wstring normalized = NormalizePath(path);
-    std::wstring_view view = normalized;
-    // Strip long-path prefix for find_last_of logic.
-    std::wstring_view core = view;
-    if (core.starts_with(L"\\\\?\\UNC\\")) {
-        core.remove_prefix(8);
-    } else if (core.starts_with(L"\\\\?\\")) {
-        core.remove_prefix(4);
+    auto normalized = NormalizePath(path);
+    if (normalized.starts_with(kDevicePathPrefix)) {
+        // Device paths have a lexical hierarchy. Skipping a sole storage
+        // when navigating up is a separate decision made by the app.
+        if (normalized.back() == L'\\') normalized.pop_back();
+        const auto slash = normalized.rfind(L'\\');
+        if (slash != normalized.npos) normalized.resize(slash);
+        return normalized;
     }
-    std::wstring temp(core);
-    auto pos = temp.find_last_of(L'\\');
-    if (pos == std::wstring::npos || pos == 0) return normalized; // no parent
-    temp.resize(pos);
-    if (temp.size() == 2 && temp[1] == L':') temp += L'\\'; // drive root
-    if (view.starts_with(L"\\\\?\\UNC\\")) return std::wstring(L"\\\\?\\UNC\\") + temp;
-    if (view.starts_with(L"\\\\?\\")) return std::wstring(L"\\\\?\\") + temp;
-    return temp;
+    if (IsVirtualPath(normalized)) return normalized;
+    const auto parent = pulse::path::ParentDirectory(normalized);
+    return parent.empty() ? normalized : parent.wstring();
 }
 
 std::wstring StripLnkSuffix(const std::wstring& name) {
@@ -391,6 +389,10 @@ static bool EnumerateNtQuery(const std::wstring& path, std::vector<DirEntry>& ou
 
     const WinHandleOwner directory_owner(h);
     if (cancelled && cancelled()) return false;
+    // Get IDs in the existing batched read, without opening each entry.
+    FILE_ID_INFO directory_id{};
+    bool with_ids = !IsUncPath(path) &&
+        GetFileInformationByHandleEx(h, FileIdInfo, &directory_id, sizeof(directory_id));
     constexpr SIZE_T kBufSize = 64 * 1024;
     std::vector<BYTE> buffer(kBufSize);
     bool restart = true;
@@ -419,12 +421,10 @@ static bool EnumerateNtQuery(const std::wstring& path, std::vector<DirEntry>& ou
             &iosb,
             buffer.data(),
             static_cast<ULONG>(kBufSize),
-            NtFileFullDirectoryInformation,
+            with_ids ? NtFileIdExtdDirectoryInformation : NtFileFullDirectoryInformation,
             FALSE,
             nullptr,
             restart ? TRUE : FALSE);
-
-        restart = false;
 
         if (status == STATUS_PENDING) {
             while (WaitForSingleObject(hEvent, 50) == WAIT_TIMEOUT) {
@@ -442,10 +442,15 @@ static bool EnumerateNtQuery(const std::wstring& path, std::vector<DirEntry>& ou
         // The native request must finish before releasing its buffer/IOSB.
         if (cancelled && cancelled()) return false;
         if (status == STATUS_NO_MORE_FILES) break;
+        if (restart && with_ids && (status == kStatusNotImplemented || status == kStatusNotSupported ||
+            status == static_cast<NTSTATUS>(0xC0000003L) || status == static_cast<NTSTATUS>(0xC000000DL))) {
+            with_ids = false;
+            continue;
+        }
         if (status != STATUS_SUCCESS) ThrowNativeError("NtQueryDirectoryFile", status, true);
+        restart = false;
 
-        auto* info = reinterpret_cast<NtFileFullDirInformation*>(buffer.data());
-        for (;;) {
+        const auto append = [&](const auto* info) {
             if (cancelled && cancelled()) return false;
             DirEntry e;
             e.name.assign(info->FileName, info->FileNameLength / sizeof(WCHAR));
@@ -458,12 +463,19 @@ static bool EnumerateNtQuery(const std::wstring& path, std::vector<DirEntry>& ou
                 e.is_dir = (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 e.is_reparse = (info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
                 e.cloud_recall = (info->FileAttributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0;
+                if constexpr (requires { info->FileId; }) {
+                    e.identity = {{directory_id.VolumeSerialNumber, info->FileId}, true};
+                }
                 out.push_back(std::move(e));
             }
-
-            if (info->NextEntryOffset == 0) break;
-            info = reinterpret_cast<NtFileFullDirInformation*>(
-                reinterpret_cast<BYTE*>(info) + info->NextEntryOffset);
+            return true;
+        };
+        for (const BYTE* row = buffer.data();;) {
+            if (with_ids ? !append(reinterpret_cast<const FILE_ID_EXTD_DIR_INFO*>(row))
+                         : !append(reinterpret_cast<const NtFileFullDirInformation*>(row))) return false;
+            const auto next = *reinterpret_cast<const ULONG*>(row);
+            if (!next) break;
+            row += next;
         }
     }
     return true;

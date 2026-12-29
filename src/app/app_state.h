@@ -864,6 +864,8 @@ struct AppState : AppCoreOwner {
     bool marqueeActive = false;
     bool marqueeAdditive = false;
     WPARAM marqueeButton = 0;
+    int rightDragRow = -1;
+    std::wstring rightDragPath;
     uint64_t marqueeTabIdentity = 0, marqueeViewGeneration = 0;
     bool rightMarqueeCancelled = false;
     app::Pane* blankClickPane = nullptr;

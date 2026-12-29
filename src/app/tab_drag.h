@@ -10,6 +10,7 @@
 
 namespace pulse {
 struct AppState;
+namespace app { struct LayoutTab; }
 namespace ui { struct WindowViewModel; }
 
 struct TabDrag {
@@ -26,6 +27,12 @@ struct TabDrag {
     float chip_width = 0; // A collapsed group occupies the chip plus its gap.
     int run_start = 0, run_length = 1;
     std::vector<int> order; // Display position to original window tab index.
+
+    const app::LayoutTab* source = nullptr;
+    const app::LayoutTab* split_target = nullptr;
+    int split_index = -1;
+    bool stacked = false;
+    POINT split_point{};
 
     int Position() const;
 };

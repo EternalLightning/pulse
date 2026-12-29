@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../common/path_parent.h"
 #include "app_file_picker.h"
 #include "app_state.h"
 #include "cloud_roots.h"
@@ -78,7 +79,7 @@ bool PickPulsePath(AppState& state, HWND owner, ui::FilePickerSpec spec, std::ws
             }
             if (mode == ui::PickerMode::Save) {
                 // The writer creates the new file exclusively after the dialog closes.
-                const auto parent = std::filesystem::path(chosen).parent_path();
+                const auto parent = pulse::path::ParentDirectory(chosen);
                 const DWORD directory = GetFileAttributesW(fs::NormalizePath(parent.native()).c_str());
                 if (directory == INVALID_FILE_ATTRIBUTES || !(directory & FILE_ATTRIBUTE_DIRECTORY) ||
                     (validate && !validate(chosen))) return std::wstring{};

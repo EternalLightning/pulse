@@ -2,6 +2,7 @@
 // Adapted from jimmgreen/pulse at b32436831a066e18448b2810bef4bf989024fc68.
 // Modified for this Pulse distribution. See LICENSE and NOTICE.
 
+#include "../common/path_parent.h"
 #include "file_save_model.h"
 #include "../common/path_utils.h"
 #include "../common/picker_user_storage.h"
@@ -62,16 +63,22 @@ bool Missing(DWORD error) { return error == ERROR_FILE_NOT_FOUND || error == ERR
 
 } // namespace
 
+bool SetSaveTargetPath(std::wstring_view path, SaveTargetRequest& request) {
+    picker_user_storage::Path parsed;
+    if (path.ends_with(L'\\') || !picker_user_storage::Parse(path, parsed) ||
+        parsed.value.size() == parsed.root_length) return false;
+    const auto slash = parsed.value.rfind(L'\\');
+    request.directory = parsed.value.substr(0, (std::max)(slash, parsed.root_length));
+    request.filename = parsed.value.substr(slash + 1);
+    return true;
+}
+
 SaveTargetResult ResolveSaveTarget(const SaveTargetRequest& request) {
     if (request.no_test_file_create && request.filename.find_first_of(L"\\/") != std::wstring::npos) {
         auto input = std::filesystem::path(request.filename);
         if (!input.is_absolute()) input = std::filesystem::path(request.directory) / input;
-        pulse::picker_user_storage::Path parsed;
-        if (!pulse::picker_user_storage::Parse(input.wstring(), parsed)) return {};
         SaveTargetRequest leaf = request;
-        leaf.directory = std::filesystem::path(parsed.value).parent_path().wstring();
-        leaf.filename = std::filesystem::path(parsed.value).filename().wstring();
-        if (leaf.filename.empty()) return {};
+        if (!SetSaveTargetPath(input.native(), leaf)) return {};
         return ResolveSaveTarget(leaf);
     }
     SaveTargetResult result;
@@ -133,7 +140,7 @@ SaveTargetResult ResolveSaveTarget(const SaveTargetRequest& request) {
 SaveTargetResult ValidateSaveTarget(const SaveTargetRequest& request) {
     auto result = ResolveSaveTarget(request);
     if (result.state != SaveTargetState::Resolved) return result;
-    const auto parent = std::filesystem::path(result.path).parent_path().wstring();
+    const auto parent = pulse::path::ParentDirectory(result.path).wstring();
     const DWORD parent_attributes = GetFileAttributesW(Native(parent).c_str());
     if (parent_attributes == INVALID_FILE_ATTRIBUTES) {
         result.error = GetLastError();

@@ -91,4 +91,17 @@ inline bool SamePath(std::wstring_view requested, std::wstring_view resolved) no
         return false; // Identity cannot be established; callers still close their probe handle.
     }
 }
+
+// A mapped drive can point to a subdirectory of a share. Compare the complete
+// relative path under the independently resolved root, including that prefix.
+inline bool MatchesResolvedRoot(const Path& requested, std::wstring_view root, std::wstring_view actual) {
+    if (root.empty()) return false;
+    auto relative = std::wstring_view(requested.value).substr(requested.root_length);
+    if (relative.starts_with(L'\\')) relative.remove_prefix(1);
+    std::wstring expected(root);
+    if (!expected.ends_with(L'\\')) expected += L'\\';
+    expected += relative;
+    return CompareStringOrdinal(actual.data(), static_cast<int>(actual.size()),
+        expected.data(), static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
+}
 }

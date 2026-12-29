@@ -295,20 +295,31 @@ void ProgressTests() {
 void Word(std::ofstream& stream, uint32_t value, unsigned bytes) {
     for (unsigned i = 0; i < bytes; ++i) stream.put(static_cast<char>(value >> (i * 8)));
 }
-void UnsafeZip(const fs::path& file, const std::string& name, uint32_t attributes = 0) {
+void EmptyZipEntries(const fs::path& file, const std::vector<std::string>& names, uint32_t attributes = 0) {
     std::ofstream stream(file, std::ios::binary);
-    Word(stream, 0x04034b50, 4); Word(stream, 20, 2); Word(stream, 0, 2); Word(stream, 0, 2);
-    Word(stream, 0, 4); Word(stream, 0, 4); Word(stream, 0, 4); Word(stream, 0, 4);
-    Word(stream, static_cast<uint32_t>(name.size()), 2); Word(stream, 0, 2); stream << name;
+    std::vector<uint32_t> offsets;
+    for (const auto& name : names) {
+        offsets.push_back(static_cast<uint32_t>(stream.tellp()));
+        Word(stream, 0x04034b50, 4); Word(stream, 20, 2); Word(stream, 0, 2); Word(stream, 0, 2);
+        Word(stream, 0, 4); Word(stream, 0, 4); Word(stream, 0, 4); Word(stream, 0, 4);
+        Word(stream, static_cast<uint32_t>(name.size()), 2); Word(stream, 0, 2); stream << name;
+    }
     auto offset = static_cast<uint32_t>(stream.tellp());
-    Word(stream, 0x02014b50, 4); Word(stream, 0x0314, 2); Word(stream, 20, 2);
-    Word(stream, 0, 2); Word(stream, 0, 2); Word(stream, 0, 4); Word(stream, 0, 4);
-    Word(stream, 0, 4); Word(stream, 0, 4); Word(stream, static_cast<uint32_t>(name.size()), 2);
-    Word(stream, 0, 2); Word(stream, 0, 2); Word(stream, 0, 2); Word(stream, 0, 2);
-    Word(stream, attributes, 4); Word(stream, 0, 4); stream << name;
+    for (size_t i = 0; i < names.size(); ++i) {
+        const auto& name = names[i];
+        Word(stream, 0x02014b50, 4); Word(stream, 0x0314, 2); Word(stream, 20, 2);
+        Word(stream, 0, 2); Word(stream, 0, 2); Word(stream, 0, 4); Word(stream, 0, 4);
+        Word(stream, 0, 4); Word(stream, 0, 4); Word(stream, static_cast<uint32_t>(name.size()), 2);
+        Word(stream, 0, 2); Word(stream, 0, 2); Word(stream, 0, 2); Word(stream, 0, 2);
+        Word(stream, attributes, 4); Word(stream, offsets[i], 4); stream << name;
+    }
     auto size = static_cast<uint32_t>(stream.tellp()) - offset;
-    Word(stream, 0x06054b50, 4); Word(stream, 0, 2); Word(stream, 0, 2); Word(stream, 1, 2);
-    Word(stream, 1, 2); Word(stream, size, 4); Word(stream, offset, 4); Word(stream, 0, 2);
+    const auto count = static_cast<uint32_t>(names.size());
+    Word(stream, 0x06054b50, 4); Word(stream, 0, 2); Word(stream, 0, 2); Word(stream, count, 2);
+    Word(stream, count, 2); Word(stream, size, 4); Word(stream, offset, 4); Word(stream, 0, 2);
+}
+void UnsafeZip(const fs::path& file, const std::string& name, uint32_t attributes = 0) {
+    EmptyZipEntries(file, {name}, attributes);
 }
 bool Junction(const fs::path& link, const fs::path& target, DWORD sharing = 0) {
     fs::create_directories(link);
@@ -599,6 +610,100 @@ void JournalErrorTests(const wchar_t* archive) {
         fs::remove_all(root, cleanup);
         Check(!cleanup, "isolated journal diagnostics fixtures are cleaned");
     }
+}
+
+void ArchiveSafetyTests() {
+    const auto root = fs::absolute(fs::path(L"bench_data") / (L"archive-safety-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
+    const auto read = [](const fs::path& file) {
+        std::ifstream stream(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+    fs::create_directories(root / L"folder");
+    std::ofstream(root / L"foo.txt") << "next";
+    std::ofstream(root / L"folder/new.txt") << "next";
+    const auto archive = (root / L"case.zip").wstring();
+    const auto replace = [&](const wchar_t* prefix, const wchar_t* leaf) {
+        return EditArchive(archive, prefix, {{(root / leaf).wstring(), ArchiveCollision::Replace}}, {}, nullptr);
+    };
+    const auto ambiguous = [&](const std::vector<std::string>& names, const wchar_t* prefix, const wchar_t* leaf) {
+        EmptyZipEntries(archive, names);
+        const auto before = read(archive);
+        const auto listing = ListArchive(archive);
+        const auto result = replace(prefix, leaf);
+        Check(listing.outcome == ArchiveOutcome::Success && listing.entries.size() == names.size() &&
+            result.outcome == ArchiveOutcome::Failed && result.error.find(std::wstring(prefix) + leaf) != std::wstring::npos &&
+            read(archive) == before, "ambiguous replacement reports the member and preserves every ZIP byte");
+    };
+    ambiguous({"Foo.txt", "foo.txt", "ok.txt"}, L"", L"foo.txt");
+    ambiguous({"Folder/x", "folder/y", "ok.txt"}, L"", L"folder");
+    ambiguous({"Parent/foo.txt", "parent/foo.txt"}, L"parent/", L"foo.txt");
+    ambiguous({"Parent/foo.txt"}, L"parent/", L"foo.txt");
+    ambiguous({"folder", "folder/x"}, L"", L"folder");
+    EmptyZipEntries(archive, {"Folder/x", "Folder/y", "ok.txt"});
+    const auto replaced = replace(L"", L"folder");
+    const auto updated = ListArchive(archive);
+    const auto contains = [&](const wchar_t* name) {
+        return std::ranges::any_of(updated.entries, [&](const auto& entry) { return entry.path == name; });
+    };
+    Check(replaced.outcome == ArchiveOutcome::Success && contains(L"folder/new.txt") && contains(L"ok.txt") &&
+        !contains(L"Folder/x") && !contains(L"Folder/y"), "one implicit folder may be replaced with different case");
+
+    const auto source = (root / L"source.zip").wstring();
+    const auto target = root / L"retry";
+    fs::create_directory(target);
+    const auto created = CreateArchive(source, {(root / L"foo.txt").wstring()}, {}, false, nullptr);
+    Check(created.outcome == ArchiveOutcome::Success, "create isolated ZIP for retry and open");
+    {
+        ArchiveRetry journal;
+        std::wstring error;
+        const bool started = journal.Open(target, source, error) && journal.Begin({{L"foo.txt", false, 4}}, error);
+        std::ofstream(target / L"foo.txt") << "prev";
+        journal.Feed("- foo.txt\n");
+        Check(started && journal.Finish(false, error), "record a previously extracted file");
+    }
+    std::atomic_bool cancel = false;
+    const auto interrupted = ExtractArchiveForTest(source, target.wstring(), [&](auto point, const auto&, const auto&) {
+        if (point == ArchiveExtractionPoint::DestinationCaptured) cancel = true;
+    }, &cancel);
+    Check(cancel && interrupted.outcome == ArchiveOutcome::Cancelled && read(target / L"foo.txt") == "prev" &&
+        fs::exists(target / ArchiveRetry::kName), "cancel before recovery retains prior output and journal");
+    const auto resumed = ExtractArchive(source, target.wstring(), {}, L"");
+    Check(resumed.outcome == ArchiveOutcome::Success && read(target / L"foo.txt") == "next" &&
+        !fs::exists(target / ArchiveRetry::kName), "subsequent retry still repairs the file");
+
+    const auto temp = root / L"temp";
+    const auto prior = temp / L"PulseArchive" / std::to_wstring(GetCurrentProcessId()) / L"1";
+    fs::create_directories(prior);
+    std::ofstream(prior / L"foo.txt") << "prev";
+    wchar_t previous[32768]{};
+    GetEnvironmentVariableW(L"TMP", previous, ARRAYSIZE(previous));
+    if (!SetEnvironmentVariableW(L"TMP", temp.c_str()) || !fs::equivalent(fs::temp_directory_path(), temp)) {
+        SetEnvironmentVariableW(L"TMP", *previous ? previous : nullptr);
+        Check(false, "isolate temporary member directory");
+        return;
+    }
+    const auto opened = ExtractArchiveMemberForOpen(source, L"foo.txt", {}, nullptr);
+    const auto second = ExtractArchiveMemberForOpen(source, L"foo.txt", {}, nullptr);
+    if (opened.outcome != ArchiveOutcome::Success) std::cerr << "[DIAG] " << DiagnosticUtf8(opened.error) << '\n';
+    Check(opened.outcome == ArchiveOutcome::Success && second.outcome == ArchiveOutcome::Success &&
+        opened.path != second.path && read(opened.path) == "next" && read(second.path) == "next",
+        "repeated member opens extract into distinct fresh directories");
+    bool inserted = false;
+    const auto skipped = ExtractArchiveMemberForOpenForTest(source, L"foo.txt",
+        [&](auto point, const auto& destination, const auto&) {
+            if (point == ArchiveExtractionPoint::BeforeExtract) {
+                std::ofstream output(fs::path(destination) / L"foo.txt");
+                inserted = static_cast<bool>(output << "prev");
+            }
+        });
+    Check(inserted && skipped.outcome == ArchiveOutcome::Failed && skipped.path.empty() && skipped.exit_code == 0u,
+        "a late same-size collision skipped by 7-Zip cannot become the opened file");
+    CleanupOpenedArchiveMembers();
+    SetEnvironmentVariableW(L"TMP", *previous ? previous : nullptr);
+    Check(!fs::exists(opened.path) && !fs::exists(second.path) && read(prior / L"foo.txt") == "prev",
+        "cleanup removes only owned directories and leaves stale PID paths alone");
+    if (!failures) fs::remove_all(root);
 }
 
 void RetryOwnershipTests() {
@@ -900,6 +1005,14 @@ void ProcessTests() {
     const auto streaming_ms = GetTickCount64() - streaming_started;
     std::cout << "[INFO] archive_stream_16MiB_ms=" << streaming_ms << '\n';
     Check(streaming_ms < 10000, "large listing output is not throttled by small-pipe polling stalls");
+    const auto silent = RunArchiveProcessForTest(fixture, {L"silent-error"}, 1024);
+    Check(silent.outcome == ArchiveOutcome::Failed && silent.exit_code == 2u &&
+        silent.output.find(L"7-Zip") != std::wstring::npos && silent.output.ends_with(L" 2"),
+        "silent archive failure includes the actual child exit code");
+    const auto unlaunchable = RunArchiveProcessForTest(fs::path(fixture).parent_path().wstring(), {}, 1024);
+    Check(unlaunchable.outcome == ArchiveOutcome::Failed && !unlaunchable.exit_code &&
+        unlaunchable.output.find(L"0x") != std::wstring::npos,
+        "archive launch failure retains the system error without fabricating an exit code");
     const auto unavailable = RunArchiveProcessForTest(fixture + L".missing", {}, 1024);
     Check(unavailable.outcome == ArchiveOutcome::Failed && !unavailable.exit_code && !unavailable.output.empty(),
         "unstarted archive process does not fabricate an exit code 2");
@@ -1027,6 +1140,10 @@ void RecoveryTests() {
 }
 #endif
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--archive-safety-only") {
+        ArchiveSafetyTests();
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--extract-conflicts-only") {
         const auto root = fs::absolute(fs::path(L"bench_data") / (L"archive-conflicts-" +
             std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));

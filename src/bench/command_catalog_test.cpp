@@ -5,6 +5,7 @@
 
 #include "../app/command_catalog.h"
 #include "../app/context_menu.h"
+#include "../app/status_hint.h"
 #include <algorithm>
 #include <cstdio>
 #include <set>
@@ -76,6 +77,38 @@ void CheckPalette(const wchar_t* language) {
 
 int main(int argc, char** argv) {
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
+    if (argc == 2 && std::string_view(argv[1]) == "--status-hints") {
+        CommandContext c;
+        Check(ContextStatusHint(c, false, false).empty(), "empty virtual page has no selection commands");
+        c.recycle_selection = true;
+        c.selected_count = 1;
+        Check(ContextStatusHint(c, false, false) == L"Enter 还原    Delete 永久删除", "recycle shortcuts");
+        c.recycle_selection = false;
+        c.selected_count = 0;
+        c.filesystem_folder = true;
+        Check(ContextStatusHint(c, false, false) == L"Ctrl+F 筛选    Ctrl+K 搜索", "idle folder");
+        c.selected_count = 1;
+        c.selection_filesystem = true;
+        Check(ContextStatusHint(c, false, true) == L"Enter 打开    空格 预览    F2 重命名", "file selection");
+        Check(ContextStatusHint(c, false, false) == L"Enter 打开    F2 重命名", "folder selection");
+        const CommandShortcutOverride overrides[] = {
+            {CmdRename, {VK_F9, true}}, {CmdDelete, {}}, {CmdAdvancedSearch, {VK_F8, true}}};
+        ConfigureCommandShortcuts(overrides);
+        Check(ContextStatusHint(c, false, false) == L"Enter 打开    Ctrl+F9 重命名", "remapped rename");
+        c.shell_selection = true;
+        Check(ContextStatusHint(c, false, false) == L"Enter 打开", "shell item omits rename");
+        c.shell_selection = false;
+        c.selected_count = 2;
+        Check(ContextStatusHint(c, false, true) == L"Ctrl+Shift+R 批量重命名", "multi-selection uses batch rename");
+        l10n::SetLanguage(L"en-US");
+        Check(ContextStatusHint(c, true, false) == L"Ctrl+F8 Advanced search", "remapped search");
+        c.recycle_selection = true;
+        Check(ContextStatusHint(c, false, false) == L"Enter Restore", "unbound delete is omitted");
+        c.read_only = true;
+        Check(ContextStatusHint(c, false, false) == L"This location is read-only", "read-only takes priority");
+        ConfigureCommandShortcuts({});
+        return failed ? 1 : 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--group-order-only") {
         CheckGrouping(L"zh-CN");
         CheckGrouping(L"en-US");

@@ -357,7 +357,7 @@ bool QueueHeaderDrop(AppState& s, const std::vector<std::wstring>& sources,
 // spring-loaded folder enter and Esc-back.
 static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>& sources,
                                   POINT pt, DWORD key_state, DWORD allowed, DWORD preferred,
-                                  bool virtual_files) {
+                                  bool virtual_files, DWORD* choices = nullptr) {
     ResetDropTarget(s);
 
     // Esc after a spring-loaded enter: go back instead of cancelling (self drags).
@@ -404,13 +404,19 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
     } else if (hit.region == ui::HitTestResult::Row && hit.index >= 0 &&
         tab->snapshot && hit.index < (int)tab->EntryCount() &&
         tab->EntryAt(hit.index).is_dir) {
-        if (tab->EntryAt(hit.index).change_record_only) return DROPEFFECT_NONE;
+        const auto& entry = tab->EntryAt(hit.index);
+        // Recycled folders name their former location, which may have been reused.
+        if (entry.change_record_only || IsRecycleTab(tab) || !entry.recycle_path.empty()) {
+            s.springRow = -1;
+            InvalidateRect(s.hwnd, nullptr, FALSE);
+            return DROPEFFECT_NONE;
+        }
         std::wstring full = EntryFullPath(*tab, hit.index);
         if (full.empty()) return DROPEFFECT_NONE;
         s.dropDestDir = full;
         s.dropRow = hit.index;
         s.dropPaneIndex = hit.pane_index;
-        destName = tab->EntryAt(hit.index).name;
+        destName = entry.name;
     } else if (hit.region == ui::HitTestResult::BreadcrumbSegment && !hit.path.empty()) {
         s.dropDestDir = hit.path;
         s.dropBreadcrumb = hit.index;
@@ -448,7 +454,7 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
                PointOnPaneHeader(s, vm, hit.pane_index,
                                  static_cast<float>(pt.x), static_cast<float>(pt.y))) {
         // Drag a folder onto a pane title bar (path + nav/view) to open it there.
-        const std::wstring folder = virtual_files || app::ShortcutDropRequested(key_state)
+        const std::wstring folder = virtual_files || (key_state & MK_RBUTTON) || app::ShortcutDropRequested(key_state)
             ? std::wstring() : HeaderDropHint(s.header_drop_query, s.worker, s.hwnd, sources);
         if (!folder.empty()) {
             s.dropHeader = true;
@@ -494,10 +500,26 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
             return DROPEFFECT_COPY; // staging never moves the source
         }
     }
-    const DWORD effect = s.dropDestDir.empty() ? DROPEFFECT_NONE : virtual_files ? (allowed & DROPEFFECT_COPY)
-        : FileDropEffect(s, sources, s.dropDestDir, key_state, allowed, preferred);
-    if (effect == DROPEFFECT_NONE || (!virtual_files &&
-        IsRedundantFileDrop(sources, s.dropDestDir, row_path, effect))) {
+    const bool ask = !virtual_files && (key_state & MK_RBUTTON);
+    DWORD effect = DROPEFFECT_NONE;
+    if (!s.dropDestDir.empty()) {
+        if (ask && !fs::IsVirtualPath(s.dropDestDir)) {
+            DWORD available = allowed & (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+            if (IsRedundantFileDrop(sources, s.dropDestDir, row_path, DROPEFFECT_COPY))
+                available &= ~(DROPEFFECT_COPY | DROPEFFECT_MOVE);
+            if ((available & DROPEFFECT_LINK) && (!app::CanCreateDropShortcuts(sources, s.dropDestDir) ||
+                IsRedundantFileDrop(sources, s.dropDestDir, row_path, DROPEFFECT_LINK)))
+                available &= ~DROPEFFECT_LINK;
+            if (choices) *choices = available;
+            effect = ui::ComputeDropEffect(key_state, false, available, preferred);
+        } else if (virtual_files) {
+            effect = allowed & DROPEFFECT_COPY;
+        } else if (!ask) {
+            effect = FileDropEffect(s, sources, s.dropDestDir, key_state, allowed, preferred);
+            if (IsRedundantFileDrop(sources, s.dropDestDir, row_path, effect)) effect = DROPEFFECT_NONE;
+        }
+    }
+    if (effect == DROPEFFECT_NONE) {
         ResetDropTarget(s);
         s.springRow = -1;
         InvalidateRect(s.hwnd, nullptr, FALSE);
@@ -518,7 +540,8 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
             return DROPEFFECT_NONE;
         }
     }
-    s.dropBadge = (effect == DROPEFFECT_LINK ? l10n::Get(l10n::StringId::DropLink).c_str() :
+    s.dropBadge = ask ? l10n::Pick(L"选择操作 · ", L"Choose action · ") + destName :
+        (effect == DROPEFFECT_LINK ? l10n::Get(l10n::StringId::DropLink).c_str() :
         effect == DROPEFFECT_MOVE ? l10n::Get(l10n::StringId::DropMove).c_str() :
         l10n::Get(l10n::StringId::DropCopy).c_str()) + destName;
     s.dropBadgeX = (float)pt.x;
@@ -548,6 +571,29 @@ std::wstring ResolveVirtualDropTarget(AppState& s, POINT pt, DWORD key_state,
     return {};
 }
 
+static DWORD ChooseRightDrop(AppState& s, POINT pt, DWORD choices, bool tray, bool tag) {
+    if (!EnsureMenu(s)) return DROPEFFECT_NONE;
+    std::vector<ui::FluentMenuItem> items;
+    if (tray || tag) {
+        items.push_back({DROPEFFECT_COPY, l10n::Get(tray ? l10n::StringId::DropStage : l10n::StringId::DropTag)});
+    } else {
+        if (choices & DROPEFFECT_COPY)
+            items.push_back({DROPEFFECT_COPY, l10n::Pick(L"复制到此处", L"Copy here"), L"\xE8C8"});
+        if (choices & DROPEFFECT_MOVE)
+            items.push_back({DROPEFFECT_MOVE, l10n::Pick(L"移动到此处", L"Move here"), L"\xE72A"});
+        if (choices & DROPEFFECT_LINK)
+            items.push_back({DROPEFFECT_LINK, l10n::Pick(L"在此处创建快捷方式", L"Create shortcuts here"), L"\xE71B"});
+    }
+    if (items.empty()) return DROPEFFECT_NONE;
+    items.back().separator_after = true;
+    constexpr int cancel = 8; // Separate from the three DROPEFFECT command IDs.
+    items.push_back({cancel, l10n::Get(l10n::StringId::Cancel), L"\xE711"});
+    ClientToScreen(s.hwnd, &pt);
+    const int choice = s.menu->TrackPopup(pt, std::move(items));
+    return choice == DROPEFFECT_COPY || choice == DROPEFFECT_MOVE || choice == DROPEFFECT_LINK
+        ? static_cast<DWORD>(choice) : DROPEFFECT_NONE;
+}
+
 DWORD DropExecute(AppState& s, const std::vector<std::wstring>& sources,
                          POINT pt, DWORD key_state, DWORD allowed, DWORD preferred) {
     {
@@ -557,13 +603,20 @@ DWORD DropExecute(AppState& s, const std::vector<std::wstring>& sources,
     }
     // Resolve once more for the final position.
     CancelDragHoverTab(s);
-    DWORD effect = ResolveDropTarget(s, sources, pt, key_state, allowed, preferred);
+    DWORD choices = 0;
+    DWORD effect = ResolveDropTargetImpl(s, sources, pt, key_state, allowed, preferred, false, &choices);
     std::wstring dest = s.dropDestDir;
     bool tray = s.dropTray;
     const bool header = s.dropHeader;
     const int header_pane = s.dropPaneIndex;
     ClearDropFeedback(s);
     s.springEntered = false;
+
+    if (key_state & MK_RBUTTON) {
+        if (!effect || !(effect & allowed)) return DROPEFFECT_NONE;
+        effect = ChooseRightDrop(s, pt, choices, tray, dest.starts_with(L"pulse:tag:"));
+        if (!(effect & allowed) || s.exit_requested) return DROPEFFECT_NONE;
+    }
 
     if (header) {
         if (effect == DROPEFFECT_NONE) return DROPEFFECT_NONE;
@@ -636,14 +689,36 @@ DWORD DropExecute(AppState& s, const std::vector<std::wstring>& sources,
     return submitted ? effect : DROPEFFECT_NONE;
 }
 
+static std::wstring FileDragPath(const app::Tab& tab, int row) {
+    // A recycled item's full_path identifies its former location, which may have been reused.
+    if (IsRecycleTab(&tab)) return {};
+    auto full = EntryFullPath(tab, row);
+    if (full.empty() || fs::IsVirtualPath(full) || path::IsDriveRootPath(full) ||
+        !tab.EntryAt(static_cast<size_t>(row)).recycle_path.empty()) return {};
+    return full;
+}
+
+std::vector<std::wstring> SelectedFileDragPaths(const app::Tab& tab) {
+    const auto indices = tab.SelectedIndices();
+    std::vector<std::wstring> paths;
+    paths.reserve(indices.size());
+    for (int index : indices) {
+        auto full = FileDragPath(tab, index);
+        if (full.empty()) return {};
+        paths.push_back(ClipboardPath(full));
+    }
+    return paths;
+}
+
 // Starts the modal OLE drag-out for the selected entries.
-void StartDragOut(AppState& s) {
-    if(DeferContentSelection(s,[](AppState& v){if(GetKeyState(VK_LBUTTON)&0x8000) StartDragOut(v);})) return;
+void StartDragOut(AppState& s, int button) {
+    if (DeferContentSelection(s, [button](AppState& v) {
+        if (GetKeyState(button) & 0x8000) StartDragOut(v, button);
+    })) return;
     app::Tab* tab = ActiveTab(s);
     if (!tab || !tab->snapshot) return;
-    std::vector<std::wstring> paths = SelectedFullPaths(*tab);
-    if (paths.empty() || std::any_of(paths.begin(), paths.end(), path::IsDriveRootPath)) return;
-    for (auto& path : paths) path = ClipboardPath(path);
+    const auto paths = SelectedFileDragPaths(*tab);
+    if (paths.empty()) return;
 
     s.clickCollapseIndex = -1;
     CancelScrollAnimation(s); // DoDragDrop's modal loop coexists with on-demand render
@@ -746,6 +821,8 @@ void ResetMarquee(AppState& s) {
     s.marqueeActive = false;
     s.marqueeAdditive = false;
     s.marqueeButton = 0;
+    s.rightDragRow = -1;
+    s.rightDragPath.clear();
     s.marqueeTabIdentity = s.marqueeViewGeneration = 0;
     s.marqueeBase.clear();
     s.blankClickPane = nullptr;
@@ -833,11 +910,14 @@ void ApplyMarqueeSelection(AppState& s) {
     }
 }
 
+static bool MovedPastDragThreshold(POINT start, POINT point) {
+    return std::abs(point.x - start.x) >= GetSystemMetrics(SM_CXDRAG) ||
+        std::abs(point.y - start.y) >= GetSystemMetrics(SM_CYDRAG);
+}
+
 static void UpdateMarquee(AppState& s, POINT point) {
     s.marqueeCur = point;
-    if (!s.marqueeActive &&
-        (std::abs(point.x - s.marqueeStart.x) >= GetSystemMetrics(SM_CXDRAG) ||
-         std::abs(point.y - s.marqueeStart.y) >= GetSystemMetrics(SM_CYDRAG))) {
+    if (!s.marqueeActive && MovedPastDragThreshold(s.marqueeStart, point)) {
         s.marqueeActive = true;
         s.marqueePending = false;
         if (s.marqueeButton == MK_RBUTTON) s.context_menu.Close();
@@ -1523,6 +1603,10 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             } else if (UpdateTabDrag(*s, mx, my)) {
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
+            } else if (!s->tabDrag.pending) {
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
             }
         }
 
@@ -1530,6 +1614,20 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             if ((wParam & s->marqueeButton) == 0 || !MatchesMarqueeTab(*s, ActiveTab(*s))) {
                 CancelMarquee(*s);
                 if (GetCapture() == hwnd) ReleaseCapture();
+            } else if (s->rightDragRow >= 0) {
+                if (MovedPastDragThreshold(s->marqueeStart, {mx, my})) {
+                    auto* tab = ActiveTab(*s);
+                    const int row = s->rightDragRow;
+                    // A refresh or sort can replace the row under the pointer during the press.
+                    const bool same_item = !s->rightDragPath.empty() && s->rightDragPath == FileDragPath(*tab, row);
+                    CancelMarquee(*s);
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    if (same_item) {
+                        if (!tab->IsSelected(row)) tab->SelectOnly(row);
+                        else tab->selected_index = row;
+                        StartDragOut(*s, VK_RBUTTON);
+                    }
+                }
             } else {
                 if ((GetKeyState(VK_CONTROL) & 0x8000) != 0 ||
                     (GetKeyState(VK_SHIFT) & 0x8000) != 0 ||
@@ -2043,7 +2141,7 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 s->renameClickPath = EntryFullPath(*tab, hit.index);
             }
             // Potential drag-out start; resolved by movement in WM_MOUSEMOVE.
-            s->dragPending = true;
+            s->dragPending = tab && !FileDragPath(*tab, hit.index).empty();
             s->dragStartPt = POINT{ mx, my };
             SetCapture(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -2058,13 +2156,15 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     [gid](const auto& tab) { return tab->tab_group == gid; });
                 if (first != items.end()) {
                     s->tabDrag = {.pending = true, .from_chip = true, .group_id = gid,
-                        .index = static_cast<int>(first - items.begin()), .press = {mx, my}};
+                        .index = static_cast<int>(first - items.begin()), .press = {mx, my}, .source = first->get()};
                     SetCapture(hwnd);
                 }
             }
-        } else if (hit.region == ui::HitTestResult::Tab && hit.index >= 0) {
+        } else if (hit.region == ui::HitTestResult::Tab && hit.index >= 0 &&
+                   static_cast<size_t>(hit.index) < s->window_tabs.items.size()) {
+            const auto* source = s->window_tabs.items[hit.index].get();
             SwitchTab(*s, hit.index);
-            s->tabDrag = {.pending = true, .index = hit.index, .press = {mx, my}};
+            s->tabDrag = {.pending = true, .index = hit.index, .press = {mx, my}, .source = source};
             SetCapture(hwnd);
         } else if (hit.region == ui::HitTestResult::TabClose && hit.index >= 0) {
             CloseLayoutTab(*s, static_cast<size_t>(hit.index));
@@ -2766,10 +2866,12 @@ LRESULT HandleLButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             const auto& drag = s->tabDrag;
             if (drag.pending || drag.active) {
                 if (drag.active) {
-                    POINT screen{};
-                    const bool transferred = !drag.from_chip && drag.index >= 0 && GetCursorPos(&screen) &&
+                    POINT screen{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    if (!drag.split_target || drag.split_point.x != screen.x || drag.split_point.y != screen.y)
+                        UpdateTabDrag(*s, screen.x, screen.y);
+                    const bool transferred = drag.active && !drag.from_chip && drag.index >= 0 && ClientToScreen(hwnd, &screen) &&
                         TryTransferLayoutTabAtScreenPoint(*s, static_cast<size_t>(drag.index), screen);
-                    if (!transferred) CommitTabDrag(*s);
+                    if (drag.active && !transferred) CommitTabDrag(*s);
                 } else if (drag.from_chip && drag.group_id != 0) {
                     s->tabs.ToggleGroupCollapse(s->window_tabs, drag.group_id);
                     BindCurrentLayout(*s);
@@ -2955,9 +3057,13 @@ LRESULT HandleRButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (hit.region == ui::HitTestResult::PaneHeader || PointInList(*s, mx, my)) {
                 CancelScrollAnimation(*s);
                 BeginMarquee(*s, tab, POINT{mx, my}, MK_RBUTTON, (wParam & MK_CONTROL) != 0);
+                if (hit.region == ui::HitTestResult::Row) {
+                    s->rightDragPath = FileDragPath(*tab, hit.index);
+                    if (!s->rightDragPath.empty()) s->rightDragRow = hit.index;
+                }
             }
         }
-        if (hit.region == ui::HitTestResult::Row && hit.index >= 0 && tab) {
+        if (hit.region == ui::HitTestResult::Row && hit.index >= 0 && tab && !IsRecycleTab(tab)) {
             // Selection changes on WM_RBUTTONUP; predict what it will be.
             std::vector<std::wstring> paths;
             std::wstring ext;
@@ -3013,7 +3119,7 @@ LRESULT HandleRButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            UpdateMarquee(*s, POINT{mx, my});
+            if (s->rightDragRow < 0) UpdateMarquee(*s, POINT{mx, my});
             const bool dragged = s->marqueeActive;
             ResetMarquee(*s);
             if (GetCapture() == hwnd) ReleaseCapture();

@@ -44,6 +44,13 @@ void RunFolderActionsMenuChecks(Check check) {
     check(!CanGroupSelection(&tab) && !CanDissolveSelection(&tab), "UNC server share lists cannot be grouped or dissolved");
     tab.current_path = L"\\\\server\\share";
     check(CanGroupSelection(&tab) && CanDissolveSelection(&tab), "writable UNC share folders support both actions");
+    tab.current_path = L"\\\\?\\UNC\\server\\share\\";
+    (*entries)[0].full_path = L"\\\\server\\share\\folder";
+    check(CanGroupSelection(&tab) && CanDissolveSelection(&tab), "UNC share trailing separator and mixed prefixes admit children");
+    (*entries)[0].full_path = L"\\\\server\\share";
+    check(!CanGroupSelection(&tab) && !CanDissolveSelection(&tab), "the share itself is never its own child");
+    (*entries)[0].full_path = L"\\\\server\\share\\nested\\folder";
+    check(!CanGroupSelection(&tab) && !CanDissolveSelection(&tab), "nested descendants cannot be dissolved into the current view");
     app::CommandContext context;
     context.selected_count = 2; context.selection_filesystem = true; context.filesystem_folder = true;
     context.can_group_selection = context.can_dissolve_selection = true;
@@ -59,6 +66,6 @@ void RunFolderActionsMenuChecks(Check check) {
     check(l10n::Get(l10n::StringId::NewFolderWithSelection) == L"合并到文件夹" &&
         l10n::Get(l10n::StringId::UngroupFolder) == L"解散文件夹", "folder action commands have Chinese labels");
     l10n::Initialize(GetModuleHandleW(nullptr), L"en-US");
-    check(l10n::Get(l10n::StringId::NewFolderWithSelection) == L"New Folder with Selection" &&
-        l10n::Get(l10n::StringId::UngroupFolder) == L"Dissolve Folders", "folder action commands have English labels");
+    check(l10n::Get(l10n::StringId::NewFolderWithSelection) == L"Move selection into new folder" &&
+        l10n::Get(l10n::StringId::UngroupFolder) == L"Ungroup folder", "folder action commands have English labels");
 }

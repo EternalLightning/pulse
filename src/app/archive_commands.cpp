@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../common/path_parent.h"
 #include "archive_commands.h"
 #include "about_info.h"
 #include "app_file_picker.h"
@@ -119,7 +120,7 @@ void Compress(AppState& state, int command, const std::vector<std::wstring>& sou
             ui::FilePickerSpec picker;
             picker.mode = ui::PickerMode::Folder;
             picker.title = Pick(L"选择压缩包保存位置", L"Choose archive destination");
-            auto folder = output.parent_path().wstring();
+            auto folder = pulse::path::ParentDirectory(output).wstring();
             picker.initial_path = folder;
             if (!PickPulsePath(state, owner, std::move(picker), folder)) return false;
             target = (disk::path(folder) / output.filename()).wstring();
@@ -130,7 +131,7 @@ void Compress(AppState& state, int command, const std::vector<std::wstring>& sou
             return ops::CreateArchive(destination, sources, options, !advanced, cancel, progress);
         });
     if (result.outcome != ops::ArchiveOutcome::Success || state.exit_requested) return;
-    const auto folder = disk::path(result.path).parent_path().wstring();
+    const auto folder = pulse::path::ParentDirectory(result.path).wstring();
     state.store.MarkDirty(fs::NormalizePath(folder));
     if (const auto* current = ActiveTab(state);
         current && path::EqualInsensitive(path::StripExtendedPathPrefix(current->current_path), folder))

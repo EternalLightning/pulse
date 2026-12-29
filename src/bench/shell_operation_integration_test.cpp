@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "ops/ops_manager.h"
+#include "ops/create_link.h"
 #include "shell_host/file_operations.h"
 #include "fixture_cleanup.h"
 #include <objbase.h>
@@ -27,6 +28,24 @@
 namespace pulse::ops {
 struct TransferIntegrationProbe {
     static uint32_t RequestId(const OpsManager& manager) { return manager.current_req_id_.load(); }
+    static bool RecordInterruptedRenameUndo(OpsManager& manager, const std::wstring& retained) {
+        OpRequest inverse;
+        inverse.type = OpType::Rename;
+        inverse.is_undo = true;
+        {
+            std::lock_guard lock(manager.mutex_);
+            if (manager.undo_.empty() || manager.undo_.back().type != OpType::Rename) return false;
+            inverse.sources = manager.undo_.back().destinations;
+            inverse.undo_produced_identities = manager.undo_.back().produced_identities;
+            inverse.undo_revision = manager.undo_revision_;
+        }
+        const std::vector<std::wstring> paths{retained};
+        const std::vector<FileObjectReference> references{FileObjectReference::Open(retained)};
+        const std::vector<FileIdentity> identities{references.front().identity};
+        manager.PushUndo(inverse, &paths, &identities, &references);
+        manager.FinishMutationUndo(inverse);
+        return true;
+    }
 };
 }
 
@@ -163,6 +182,7 @@ public:
 };
 
 #include "operation_permission_cases.h"
+#include "operation_link_cases.h"
 
 void SmallFileCopy(const fs::path& root, HWND owner, size_t count) {
     Session session(root, owner);
@@ -376,6 +396,8 @@ void OverwriteConflicts(const fs::path& root, HWND owner) {
         Check(status.phase == OpPhase::Completed && !status.elevation_retry_available && conflicts == 1 && Read(source) == incoming &&
             Read(destination / source.filename()) == incoming,
             "repeated same-name Replace preserves source and overwrites destination bytes");
+        Check(!session.manager.CanUndo() && !session.manager.Undo() && Read(destination / source.filename()) == incoming,
+            "overwrite without an original backup never offers a destructive copy inverse");
     }
     Write(source, "moved replacement");
     status = session.Run(Request(OpType::Move, {source}, destination), [&] {
@@ -402,6 +424,61 @@ void OverwriteConflicts(const fs::path& root, HWND owner) {
         Read(source) == "different object at the selected path" && Read(parked) == "selected source" &&
         Read(destination / source.filename()) == "moved replacement",
         "replacing a selected source while the conflict prompt is open never moves its substitute");
+
+    for (const auto type : {OpType::Copy, OpType::Move}) {
+        const auto target = destination / source.filename();
+        Write(target, "shown version");
+        pulse::FileIdentity before, after;
+        const bool captured = pulse::ReadPathFileIdentity(target.wstring(), before);
+        uint64_t handled = 0;
+        status = session.Run(Request(type, {source}, destination), [&] {
+            const auto pending = session.manager.PendingConflict();
+            if (!pending || handled) return;
+            handled = pending->token;
+            Write(target, "other window edited this file in place");
+            session.manager.ResolveConflict(handled, ConflictChoice::Replace, false);
+        });
+        Check(handled && captured && pulse::ReadPathFileIdentity(target.wstring(), after) && before == after &&
+            status.phase == OpPhase::Failed && status.failure_hr == HRESULT_FROM_WIN32(ERROR_FILE_INVALID) &&
+            Read(source) == "different object at the selected path" && Read(target) == "other window edited this file in place",
+            type == OpType::Copy ? "copy rejects stale approval after an in-place target edit" :
+                "move rejects stale approval after an in-place target edit");
+    }
+
+    for (const auto type : {OpType::Copy, OpType::Move}) {
+        const auto test = root / (type == OpType::Copy ? L"late-copy" : L"late-move");
+        const auto first = test / L"first/shared.txt", second = test / L"second/shared.txt";
+        const auto output = test / L"output";
+        Write(first, "first");
+        Write(second, "second");
+        fs::create_directories(output);
+        // Both plans initially see an absent destination. The first operation
+        // creates a collision for the second after planning has completed.
+        status = session.Run(Request(type, {first, second}, output));
+        size_t second_copies = 0;
+        for (const auto& item : fs::directory_iterator(output)) second_copies += Read(item.path()) == "second";
+        Check(status.phase == OpPhase::Completed && Read(output / first.filename()) == "first" && second_copies == 1,
+            type == OpType::Copy ? "late copy collision preserves both products" :
+                "late move collision preserves both products");
+    }
+
+    const auto alias = root / L"alias" / source.filename();
+    fs::create_directories(alias.parent_path());
+    std::error_code error;
+    fs::create_hard_link(source, alias, error);
+    if (error) {
+        std::printf("[SKIP] cannot create hard-link fixture: %d\n", error.value());
+    } else {
+        for (const auto type : {OpType::Copy, OpType::Move}) {
+            auto request = Request(type, {source}, alias.parent_path());
+            request.collision_policy = CollisionPolicy::Replace;
+            status = session.Run(std::move(request));
+            Check(status.phase == OpPhase::Failed && status.failure_hr == HRESULT_FROM_WIN32(ERROR_FILE_INVALID) &&
+                Read(source) == "different object at the selected path" && fs::equivalent(source, alias),
+                type == OpType::Copy ? "copy refuses to overwrite another name of its source" :
+                    "move refuses to overwrite another name of its source");
+        }
+    }
 }
 
 void MergeConflicts(const fs::path& root, HWND owner) {
@@ -479,9 +556,80 @@ void MergeConflicts(const fs::path& root, HWND owner) {
         Read(move_root / L"source/tree/inner/leaf.txt") == "merged move" &&
         !fs::exists(move_root / L"destination/tree/inner/leaf.txt"),
         "merged move undo recreates missing source parents through Shell");
+
+    for (const bool recreate : {false, true}) {
+        const auto test = root / (recreate ? L"retargeted" : L"missing");
+        const auto empty = test / L"source" / L"empty", target = test / L"destination" / L"empty";
+        fs::create_directories(empty);
+        fs::create_directories(target);
+        Write(test / L"source/gate.txt", "source");
+        Write(test / L"destination/gate.txt", "existing");
+        uint64_t gate = 0;
+        status = moved.Run(Request(OpType::Move, {empty, test / L"source/gate.txt"}, test / L"destination"), [&] {
+            const auto pending = moved.manager.PendingConflict();
+            if (!pending || gate) return;
+            gate = pending->token;
+            fs::rename(target, test / L"parked");
+            if (recreate) fs::create_directory(target);
+            moved.manager.ResolveConflict(gate, ConflictChoice::Skip, false);
+        });
+        Check(gate && status.phase == OpPhase::Failed && status.failure_hr == HRESULT_FROM_WIN32(ERROR_FILE_INVALID) &&
+            fs::path(status.failed_path) == target && fs::is_directory(empty) && fs::is_directory(test / L"parked") &&
+            fs::exists(target) == recreate && Read(test / L"destination/gate.txt") == "existing",
+            recreate ? "merged move keeps the empty source when the target was replaced" :
+                "merged move keeps the empty source when the target vanished");
+    }
 }
 
 void LateRenameConflicts(const fs::path& root, HWND owner) {
+    {
+        const auto test = root / L"retry-case";
+        Session session(test, owner);
+        const auto source = test / L"old.txt", target = test / L"OLD.txt", retained = test / L"retained.tmp";
+        Write(source, "original");
+        auto rename = Request(OpType::Rename, {source});
+        rename.new_name = target.filename().wstring();
+        if (session.Run(rename).phase != OpPhase::Completed) throw std::runtime_error("case rename failed");
+        // Inject the same retained-file receipt exercised by the direct case-recovery fixture.
+        fs::rename(target, retained);
+        Write(source, "occupied");
+        Check(TransferIntegrationProbe::RecordInterruptedRenameUndo(session.manager, retained.wstring()) &&
+            Read(source) == "occupied", "interrupted undo preserves an occupied original name");
+        fs::rename(source, test / L"occupied.txt");
+        const auto retry = session.manager.Undo();
+        Check(retry && session.Finish(retry).phase == OpPhase::Completed && Read(source) == "original" &&
+            Read(test / L"occupied.txt") == "occupied" && !fs::exists(retained),
+            "retrying a case-only undo uses its retained intermediate instead of the stale path");
+    }
+    {
+        const auto test = root / L"batch-plan";
+        Session session(test, owner);
+        const auto a = test / L"a.txt", b = test / L"b.txt", c = test / L"c.txt", out = test / L"out.txt";
+        Write(a, "a");
+        Write(b, "b");
+        Write(c, "c");
+        auto batch = Request(OpType::BatchRename, {a, b, c});
+        const auto reject = [&](const wchar_t* second, const wchar_t* third, HRESULT error, const char* message) {
+            batch.new_names = {L"out.txt", second, third};
+            const auto status = session.Run(batch);
+            Check(status.phase == OpPhase::Failed && status.failure_hr == error && !status.completed_items &&
+                !session.manager.CanUndo() && Read(a) == "a" && Read(b) == "b" && Read(c) == "c" && !fs::exists(out),
+                message);
+        };
+        reject(L"c.txt", L"b.txt", HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS),
+            "a trailing cycle rejects the whole plan before an unrelated rename");
+        reject(L"OUT.txt", L"end.txt", HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS),
+            "case-insensitive duplicate destinations leave all sources untouched");
+        reject(L"middle.txt", L"bad|name", HRESULT_FROM_WIN32(ERROR_INVALID_NAME),
+            "an invalid last component leaves the earlier entries untouched");
+        batch.new_names = {L"out.txt", L"a.txt", L"b.txt"};
+        const auto status = session.Run(batch);
+        Check(status.phase == OpPhase::Completed && Read(out) == "a" && Read(a) == "b" && Read(b) == "c" &&
+            !fs::exists(c), "ordered renames can use names vacated by earlier items");
+        const auto undo = session.manager.Undo();
+        Check(undo && session.Finish(undo).phase == OpPhase::Completed && Read(a) == "a" && Read(b) == "b" &&
+            Read(c) == "c" && !fs::exists(out), "reverse undo restores a rename chain and its exact contents");
+    }
     for (const bool batch : {false, true}) {
         const auto test = root / (batch ? L"batch" : L"single");
         Session session(test, owner);
@@ -522,6 +670,19 @@ void LateRenameConflicts(const fs::path& root, HWND owner) {
 }
 
 void Cancellation(const fs::path& root, HWND owner) {
+    {
+        const auto test = root / L"incomplete-scan";
+        Session session(test, owner);
+        const auto first = test / L"first.txt", missing = test / L"missing.txt", dest = test / L"out";
+        Write(first, "keep");
+        fs::create_directory(dest);
+        const auto failed = session.Run(Request(OpType::Copy, {first, missing}, dest));
+        const auto outcomes = session.manager.DrainTransferOutcomes();
+        Check(failed.phase == OpPhase::Failed && failed.failed_path == missing && outcomes.size() == 1 &&
+            !outcomes.front().plan_complete && !outcomes.front().can_resume &&
+            !session.manager.CanResumeTransfer(failed.task_id) && fs::is_empty(dest) && Read(first) == "keep",
+            "an incomplete scan cannot be resumed as a successful copy of just its prefix");
+    }
     {
         const auto test = root / L"before-start";
         Session session(test, owner);
@@ -627,6 +788,84 @@ void Cancellation(const fs::path& root, HWND owner) {
 }
 
 void UndoIdentity(const fs::path& root, HWND owner) {
+    {
+        const auto test = root / L"edit-during-batch";
+        Session session(test, owner);
+        const auto first = test / L"first.txt", second = test / L"second.txt", out = test / L"out";
+        Write(first, "copy"); Write(second, "other"); Write(out / second.filename(), "existing");
+        const auto product = out / first.filename();
+        bool edited = false;
+        const auto result = session.Run(Request(OpType::Copy, {first, second}, out), [&] {
+            const auto conflict = session.manager.PendingConflict();
+            if (!conflict || edited) return;
+            edited = Read(product) == "copy";
+            Write(product, "edited before the task ended");
+            session.manager.ResolveConflict(conflict->token, ConflictChoice::Skip, false);
+        });
+        const auto inverse = session.manager.Undo();
+        const auto undone = inverse ? session.Finish(inverse, [&] { session.ConfirmFixtureDelete(); }) : OpStatus{};
+        Check(result.phase == OpPhase::Completed && edited && inverse && undone.phase == OpPhase::Failed &&
+            Read(product) == "edited before the task ended" && Read(out / second.filename()) == "existing",
+            "copy undo preserves edits made while a later conflict was pending");
+    }
+    for (const auto type : {OpType::Copy, OpType::CreateTextFile}) {
+        const auto test = root / (type == OpType::Copy ? L"edit-copy" : L"edit-create");
+        Session session(test, owner);
+        const auto source = test / L"item.txt", destination = test / L"destination";
+        fs::create_directories(destination);
+        const auto product = destination / source.filename();
+        Write(source, "original");
+        const auto status = session.Run(type == OpType::Copy ? Request(type, {source}, destination) : Request(type, {product}));
+        pulse::FileIdentity before, after;
+        const bool captured = pulse::ReadPathFileIdentity(product.wstring(), before);
+        const auto history = session.manager.UndoToJson();
+        Write(product, "modified");
+        const bool same = captured && pulse::ReadPathFileIdentity(product.wstring(), after) && before == after;
+        const bool loaded = session.manager.UndoFromJson(history);
+        const auto id = session.manager.Undo();
+        const auto result = id ? session.Finish(id, [&] { session.ConfirmFixtureDelete(); }) : OpStatus{};
+        Check(status.phase == OpPhase::Completed && same && loaded && id && result.phase == OpPhase::Failed &&
+            result.failure_hr == E_ACCESSDENIED && result.failed_path == product && Read(product) == "modified" &&
+            Read(source) == "original", type == OpType::Copy ? "copy undo preserves an equal-length in-place edit" :
+                "create undo preserves user data written to a new file");
+    }
+    {
+        const auto test = root / L"folder-review";
+        Session session(test, owner);
+        const auto source = test / L"tree", destination = test / L"destination";
+        fs::create_directories(destination);
+        Write(source / L"sub/file.txt", "original");
+        const auto status = session.Run(Request(OpType::Copy, {source}, destination));
+        const auto child = destination / L"tree/sub/file.txt";
+        Write(child, "edited");
+        bool reviewed = false;
+        const auto result = session.Finish(session.manager.Undo(), [&] {
+            if (const auto pending = session.manager.PendingDeleteConfirmation()) {
+                reviewed = pending->plan.review_folder_contents;
+                session.manager.ResolveDeleteConfirmation(pending->token, false);
+            }
+        });
+        Check(status.phase == OpPhase::Completed && reviewed && result.phase == OpPhase::Cancelled &&
+            Read(child) == "edited" && session.manager.CanUndo(), "declining folder undo preserves edited descendants and history");
+    }
+    {
+        const auto test = root / L"two-managers";
+        Session first(test, owner), second(test / L"peer", owner);
+        const auto path = test / L"file.txt", parked = test / L"peer";
+        Write(path, "selected object");
+        const auto id = first.manager.Submit(Request(OpType::RealDelete, {path}));
+        if (!Wait([&] { return first.manager.PendingDeleteConfirmation().has_value(); }))
+            throw std::runtime_error("delete did not request confirmation");
+        const auto pending = first.manager.PendingDeleteConfirmation();
+        const auto move = second.Run(Request(OpType::Move, {path}, parked));
+        const auto create = second.Run(Request(OpType::CreateTextFile, {path}));
+        if (create.phase == OpPhase::Completed) Write(path, "new object");
+        first.ConfirmFixtureDelete();
+        const auto result = first.Finish(id);
+        Check(pending && move.phase == OpPhase::Completed && create.phase == OpPhase::Completed &&
+            result.phase == OpPhase::Failed && Read(parked / path.filename()) == "selected object" &&
+            Read(path) == "new object", "another window moving and recreating a pending delete target preserves both files");
+    }
     for (const auto type : {OpType::Copy, OpType::Move}) {
         const auto test = root / (type == OpType::Copy ? L"copy-roundtrip" : L"move-roundtrip");
         Session session(test, owner);
@@ -747,6 +986,29 @@ void CaseRenameRecovery(const fs::path& root) {
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     Check(SUCCEEDED(initialized), "case-rename recovery fixture initializes STA");
     if (FAILED(initialized)) return;
+    {
+        const auto folder = root / L"replacement";
+        const auto source = folder / L"case.txt", target = folder / L"CASE.txt", displaced = folder / L"displaced.txt";
+        Write(source, "original");
+        pulse::ipc::ShellOperationRequest request;
+        request.kind = pulse::ipc::ShellOperationKind::Rename;
+        request.items.push_back({source.wstring(), target.wstring(), {}, {}});
+        fs::path intermediate;
+        pulse::shell::FileOperationCallbacks callbacks;
+        callbacks.progress = [&](float, const std::wstring&, size_t done, size_t) {
+            if (!done || !intermediate.empty()) return;
+            for (const auto& entry : fs::directory_iterator(folder)) {
+                if (entry.path().filename().wstring().starts_with(L"pulse-rename-")) intermediate = entry.path();
+            }
+            if (intermediate.empty()) return;
+            fs::rename(intermediate, displaced);
+            Write(intermediate, "replacement");
+        };
+        const auto result = pulse::shell::ExecuteFileOperation(request, callbacks);
+        Check(!intermediate.empty() && result.hr == HRESULT_FROM_WIN32(ERROR_FILE_INVALID) &&
+            result.items.empty() && Read(intermediate) == "replacement" && Read(displaced) == "original" &&
+            !fs::exists(target), "case-only rename never adopts a replacement at its temporary name");
+    }
     for (const bool collide : {false, true}) {
         const auto folder = root / (collide ? L"collision" : L"cancel");
         const auto source = folder / L"case.txt", target = folder / L"CASE.txt";
@@ -769,8 +1031,15 @@ void CaseRenameRecovery(const fs::path& root) {
                 Read(result.items.front().destination) == "original case bytes" && Read(target) == "late replacement",
                 "late case-rename collision preserves both objects and reports the retained intermediate name");
         } else {
-            Check(interrupted && result.cancelled && result.items.empty() && Read(source) == "original case bytes" &&
-                std::distance(fs::directory_iterator(folder), fs::directory_iterator{}) == 1,
+            const auto contents = Read(source);
+            const auto count = std::distance(fs::directory_iterator(folder), fs::directory_iterator{});
+            const bool ok = interrupted && result.cancelled && result.items.empty() &&
+                contents == "original case bytes" && count == 1;
+            if (!ok) std::printf("[DIAG] cancel case rename interrupted=%d hr=%08lx cancelled=%d items=%zu "
+                "destination=%ls source_bytes=%zu entries=%lld\n", interrupted, static_cast<unsigned long>(result.hr),
+                result.cancelled, result.items.size(), result.items.empty() ? L"" : result.items.front().destination.c_str(),
+                contents.size(), static_cast<long long>(count));
+            Check(ok,
                 "cancelling between case-rename steps restores the original and leaves no temporary name");
         }
     }
@@ -854,6 +1123,27 @@ void OptionalCrossVolume(const fs::path& root, HWND owner, const fs::path& paren
     std::printf("[FIXTURE] second volume: %ls\n", second.c_str());
     Session session(root, owner);
     Write(root / L"source.txt", "cross-volume source");
+    uint64_t locked_copy = 0;
+    if (mode == L"cross-volume") {
+        const auto target = second / L"source.txt";
+        Write(target, "original destination");
+        for (const auto type : {OpType::Copy, OpType::Move}) {
+            auto request = Request(type, {root / L"source.txt"}, second);
+            request.collision_policy = CollisionPolicy::Replace;
+            const HANDLE lock = CreateFileW(target.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (lock == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot lock isolated destination");
+            const auto blocked = session.Run(std::move(request));
+            CloseHandle(lock);
+            if (type == OpType::Copy) locked_copy = blocked.task_id;
+            Check(blocked.phase == OpPhase::Failed && !blocked.completed_items &&
+                Read(root / L"source.txt") == "cross-volume source" && Read(target) == "original destination",
+                type == OpType::Copy ? "failed cross-volume copy preserves source and locked destination" :
+                    "failed cross-volume move preserves source and locked destination");
+        }
+        if (failures) throw std::runtime_error("failed cross-volume replacement was not safely rejected");
+        fs::remove(target);
+    }
     const bool exercise_uac = mode == L"cross-volume-admin";
     OpStatus status;
     uint64_t denied_copy = 0, denied_move = 0, denied_batch = 0;
@@ -901,6 +1191,9 @@ void OptionalCrossVolume(const fs::path& root, HWND owner, const fs::path& paren
         }
     }
     if (!exercise_uac) status = session.Run(Request(OpType::Move, {root / L"source.txt"}, second));
+    if (locked_copy) Check(!session.manager.CanResumeTransfer(locked_copy) &&
+        !session.manager.IsLockedFailureCurrent(locked_copy),
+        "cross-volume move retires both the old copy prompt and its continuation");
     if (denied_move) Check(!session.manager.CanResumeTransfer(denied_copy) &&
         !session.manager.CanResumeTransfer(denied_move), "moved source is retired from earlier continuation plans");
     Check(status.phase == OpPhase::Completed && !fs::exists(root / L"source.txt") && Read(second / L"source.txt") == "cross-volume source",
@@ -987,14 +1280,14 @@ int wmain(int argc, wchar_t** argv) {
             else if (option == L"--fixture-parent") fixture_parent = argv[++i];
             else cross_volume_parent = argv[++i];
         } else {
-            std::printf("usage: pulse_shell_operation_integration_test --case CASE [--small-count N] [--fixture-parent DIRECTORY] [--cross-volume-parent DIRECTORY]\nCASES: small-copy transfer overwrite permissions permissions-admin (real UAC) merge rename cancel undo names-attributes case-recovery paths shell-path create-delete cross-volume cross-volume-permissions cross-volume-admin (real UAC) exfat-read native-progress\n");
+            std::printf("usage: pulse_shell_operation_integration_test --case CASE [--small-count N] [--fixture-parent DIRECTORY] [--cross-volume-parent DIRECTORY]\nCASES: small-copy transfer overwrite permissions permissions-admin (real UAC) merge links rename cancel undo names-attributes case-recovery paths shell-path create-delete cross-volume cross-volume-permissions cross-volume-admin (real UAC) exfat-read native-progress\n");
             return 2;
         }
     }
     if (small_count && selected != L"small-copy") return 2;
     if (selected.empty()) { std::printf("[FAIL] select an explicit --case before running file operations\n"); return 2; }
     if (selected != L"small-copy" && selected != L"transfer" && selected != L"overwrite" && selected != L"permissions" &&
-        selected != L"permissions-admin" && selected != L"merge" && selected != L"rename" &&
+        selected != L"permissions-admin" && selected != L"merge" && selected != L"links" && selected != L"rename" &&
         selected != L"cancel" && selected != L"undo" && selected != L"create-delete" && selected != L"cross-volume" &&
         selected != L"cross-volume-permissions" && selected != L"cross-volume-admin" &&
         selected != L"exfat-read" && selected != L"native-progress" && selected != L"names-attributes" &&
@@ -1017,6 +1310,7 @@ int wmain(int argc, wchar_t** argv) {
             PermissionOperations(root / L"permissions", owner, run(L"permissions-admin"));
         if (run(L"native-progress")) NativeByteProgress(root / L"native-progress");
         if (run(L"merge")) MergeConflicts(root / L"merge", owner);
+        if (run(L"links")) TransferLinks(root / L"links", owner);
         if (run(L"rename")) LateRenameConflicts(root / L"rename", owner);
         if (run(L"cancel")) Cancellation(root / L"cancel", owner);
         if (run(L"undo")) UndoIdentity(root / L"undo", owner);

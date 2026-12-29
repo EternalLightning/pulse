@@ -2994,11 +2994,11 @@ bool Engine::IndexVolumeMft(const VolumeInfo& volume) {
         node.name_type = f.name_type;
         frn_nodes.push_back(std::move(node));
         return true;
-    });
+    }, [&] { frn_nodes.clear(); });
 
-    if (mft_status == MftReadStatus::Cancelled || mft_status == MftReadStatus::Capped) {
+    if (!running_ || mft_status == MftReadStatus::Cancelled || mft_status == MftReadStatus::Capped) {
         CloseHandle(h);
-        SetLastError(mft_status == MftReadStatus::Cancelled ? ERROR_OPERATION_ABORTED : ERROR_MORE_DATA);
+        SetLastError(!running_ || mft_status == MftReadStatus::Cancelled ? ERROR_OPERATION_ABORTED : ERROR_MORE_DATA);
         return false;
     }
     if (mft_status == MftReadStatus::Failed) {
@@ -3010,8 +3010,10 @@ bool Engine::IndexVolumeMft(const VolumeInfo& volume) {
         std::vector<BYTE> buffer(1024 * 1024);
         DWORD br = 0;
         while (running_) {
-            if (!DeviceIoControl(h, FSCTL_ENUM_USN_DATA, &med, sizeof(med),
-                                 buffer.data(), static_cast<DWORD>(buffer.size()), &br, nullptr)) {
+            const BOOL enumerated = DeviceIoControl(h, FSCTL_ENUM_USN_DATA, &med, sizeof(med),
+                buffer.data(), static_cast<DWORD>(buffer.size()), &br, nullptr);
+            if (!running_) break;
+            if (!enumerated) {
                 DWORD err = GetLastError();
                 if (err != ERROR_HANDLE_EOF) {
                     CloseHandle(h);
@@ -3029,7 +3031,7 @@ bool Engine::IndexVolumeMft(const VolumeInfo& volume) {
             med.StartFileReferenceNumber = *reinterpret_cast<USN*>(buffer.data());
             const BYTE* record_data = buffer.data() + sizeof(USN);
             const BYTE* end = buffer.data() + br;
-            while (record_data < end) {
+            while (running_ && record_data < end) {
                 UsnRecordView view;
                 if (!ReadUsnRecord(record_data, static_cast<size_t>(end - record_data), view)) {
                     CloseHandle(h);

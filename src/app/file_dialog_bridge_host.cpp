@@ -23,6 +23,7 @@
 #include "../ui/file_operation_dialog.h"
 #include "../ui/file_picker_dialog.h"
 #include "../ui/file_save_access_policy.h"
+#include "../ui/file_save_model.h"
 #include "../ui/typography.h"
 
 #include <ole2.h>
@@ -107,32 +108,36 @@ bool CheckOpenFile(const std::wstring& source, uint32_t options, const std::atom
     if (!GetFileInformationByHandleEx(file.Get(), FileBasicInfo, &info, sizeof(info)) ||
         (info.FileAttributes & (picker_user_storage::kUnsupportedAttributes | FILE_ATTRIBUTE_DIRECTORY))) return false;
     std::wstring final_path(wire::kMaxStringUnits, L'\0');
-    const DWORD length = GetFinalPathNameByHandleW(file.Get(), final_path.data(), static_cast<DWORD>(final_path.size()),
-        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (length) return length < final_path.size() && !cancelled &&
-        picker_user_storage::SamePath(storage.value, std::wstring_view(final_path.data(), length));
-    if (GetLastError() != ERROR_UNRECOGNIZED_VOLUME || cancelled) return false;
+    constexpr DWORD dos_path = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    const DWORD length = GetFinalPathNameByHandleW(file.Get(), final_path.data(),
+        static_cast<DWORD>(final_path.size()), dos_path);
+    if (length) {
+        if (length >= final_path.size() || cancelled) return false;
+        const std::wstring_view actual(final_path.data(), length);
+        if (picker_user_storage::SamePath(storage.value, actual)) return true;
+        picker_user_storage::Path resolved;
+        if (storage.unc || !picker_user_storage::Parse(actual, resolved) || !resolved.unc ||
+            GetDriveTypeW(storage.root.c_str()) != DRIVE_REMOTE || cancelled) return false;
+    } else if (GetLastError() != ERROR_UNRECOGNIZED_VOLUME || cancelled) {
+        return false;
+    }
 
-    // A provider can expose a normalized NT path without a DOS volume name.
-    // Resolve the selected root in that namespace too, so the comparison
-    // still verifies the volume and the complete relative path.
+    // A mapped drive may resolve to UNC. Providers without a DOS name must
+    // instead resolve both handles in the NT namespace.
     wire::PipeHandle root(CreateFileW(fs::NormalizePath(storage.root).c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!root || cancelled) return false;
     std::wstring expected(wire::kMaxStringUnits, L'\0');
-    constexpr DWORD nt_path = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
-    const DWORD root_length = GetFinalPathNameByHandleW(root.Get(), expected.data(), static_cast<DWORD>(expected.size()), nt_path);
+    const DWORD flags = length ? dos_path : FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
+    const DWORD root_length = GetFinalPathNameByHandleW(root.Get(), expected.data(),
+        static_cast<DWORD>(expected.size()), flags);
     if (!root_length || root_length >= expected.size() || cancelled) return false;
-    expected.resize(root_length);
-    if (!expected.ends_with(L'\\')) expected += L'\\';
-    auto relative = std::wstring_view(storage.value).substr(storage.root_length);
-    if (relative.starts_with(L'\\')) relative.remove_prefix(1);
-    expected += relative;
-    const DWORD actual_length = GetFinalPathNameByHandleW(file.Get(), final_path.data(), static_cast<DWORD>(final_path.size()), nt_path);
+    const DWORD actual_length = length ? length : GetFinalPathNameByHandleW(file.Get(), final_path.data(),
+        static_cast<DWORD>(final_path.size()), flags);
     return actual_length && actual_length < final_path.size() && !cancelled &&
-        CompareStringOrdinal(final_path.data(), static_cast<int>(actual_length),
-            expected.c_str(), static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
+        picker_user_storage::MatchesResolvedRoot(storage, std::wstring_view(expected.data(), root_length),
+            std::wstring_view(final_path.data(), actual_length));
 }
 
 struct Validation {
@@ -153,10 +158,11 @@ Validation ValidateSelection(const wire::Request& request, ui::FilePickerResult 
         if (consent) {
             current = ui::RevalidateSaveConfirmation(*consent, cancelled_check);
         } else {
-            const std::filesystem::path chosen(selection.paths.front());
             ui::SaveTargetRequest save;
-            save.directory = chosen.parent_path().wstring();
-            save.filename = chosen.filename().wstring();
+            if (!ui::SetSaveTargetPath(selection.paths.front(), save)) {
+                result.error = ERROR_INVALID_NAME;
+                return result;
+            }
             for (const auto& filter : request.filters) save.filters.push_back({Wide(filter.label), Wide(filter.pattern)});
             save.filter_index = selection.filter_index;
             save.filter_changed = selection.filter_index != request.filter_index;

@@ -5,6 +5,7 @@
 
 #include "tab_drag.h"
 #include "app_state.h"
+#include "tab_transfer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,7 +20,7 @@ int TabDrag::Position() const {
 
 void FillTabStripView(const AppState& s, ui::WindowViewModel& vm) {
     const auto& drag = s.tabDrag;
-    const bool dragging = drag.active && drag.order.size() == s.window_tabs.items.size();
+    const bool dragging = drag.active && !drag.split_target && drag.order.size() == s.window_tabs.items.size();
     const auto order = dragging ? std::span<const int>(drag.order) : std::span<const int>{};
     app::FillWindowTabStrip(vm, s.window_tabs, order);
     vm.show_pinned_tab_names = s.appPrefs.show_pinned_tab_names;
@@ -106,6 +107,7 @@ bool BeginDrag(AppState& s, int x) {
     }
 
     drag.active = true;
+    drag.source = items[drag.index].get();
     drag.slot_width = self->right - self->left;
     drag.pitch = strip.pitch;
     drag.press_left = self->left;
@@ -240,6 +242,38 @@ void Reorder(AppState& s, int dir) {
     }
 }
 
+// Pull toward the file pane to switch from reordering to splitting. Resolve
+// against the original strip so passing other tabs cannot change the target.
+bool UpdateSplitTarget(AppState& s, int x, int y) {
+    auto& drag = s.tabDrag;
+    drag.split_target = nullptr;
+    drag.split_index = -1;
+    const bool vertical = s.renderer.VerticalTabs();
+    const int inward = vertical ? x - drag.press.x : y - drag.press.y;
+    if (drag.from_chip || inward < 9.0f * s.scale || s.window_tabs.items[drag.index]->pinned) return false;
+    ui::WindowViewModel vm;
+    app::FillWindowTabStrip(vm, s.window_tabs);
+    vm.show_pinned_tab_names = s.appPrefs.show_pinned_tab_names;
+    vm.vertical_tabs = vertical;
+    const auto strip = s.renderer.ComputeTabStrip(vm, static_cast<float>(s.compositor.Width()));
+    const float depth = (vertical ? x : y) - (strip.y + strip.h);
+    const float along = static_cast<float>(vertical ? y : x);
+    if (depth < -std::min(14.0f * s.scale, strip.h * 0.35f) || depth >= 54.0f * s.scale ||
+        along < (vertical ? strip.viewport.top : strip.viewport.left) ||
+        along >= (vertical ? strip.viewport.bottom : strip.viewport.right)) return false;
+    for (int i = 0; i < static_cast<int>(vm.tabs.size()); ++i) {
+        const auto* slot = strip.Tab(i);
+        if (!slot || along < slot->left || along >= slot->right) continue;
+        if (!CanSplitLayoutTabs(s, drag.index, i)) return false;
+        drag.split_target = s.window_tabs.items[i].get();
+        drag.split_index = i;
+        drag.stacked = depth >= 20.0f * s.scale;
+        drag.split_point = {x, y};
+        return true;
+    }
+    return false;
+}
+
 void SettleDrag(AppState& s, int pos) {
     const auto& drag = s.tabDrag;
     if (drag.pitch <= 0) return;
@@ -262,6 +296,7 @@ bool UpdateTabDrag(AppState& s, int x, int y) {
     const int origin = s.renderer.VerticalTabs() ? drag.press.y : drag.press.x;
     const auto count = s.window_tabs.items.size();
     if (!s.pane || drag.index < 0 || static_cast<size_t>(drag.index) >= count ||
+        (drag.source && s.window_tabs.items[drag.index].get() != drag.source) ||
         (drag.active && drag.order.size() != count)) {
         CancelTabDrag(s);
         return false;
@@ -273,6 +308,11 @@ bool UpdateTabDrag(AppState& s, int x, int y) {
             drag.pending = false;
             return false;
         }
+    }
+    const bool was_split = drag.split_target != nullptr;
+    if (UpdateSplitTarget(s, x, y)) {
+        if (!was_split) ClearSlides(s);
+        return true;
     }
     const float width = drag.chip_width > 0 ? drag.chip_width : drag.slot_width * drag.run_length;
     drag.left = std::clamp(drag.press_left + static_cast<float>(axis - origin),
@@ -288,6 +328,16 @@ bool UpdateTabDrag(AppState& s, int x, int y) {
 void CommitTabDrag(AppState& s) {
     const auto& drag = s.tabDrag;
     auto& tabs = s.window_tabs;
+    if (drag.split_target) {
+        const auto source = static_cast<size_t>(drag.index);
+        const auto target = static_cast<size_t>(drag.split_index);
+        const bool valid = source < tabs.items.size() && target < tabs.items.size() &&
+            tabs.items[source].get() == drag.source && tabs.items[target].get() == drag.split_target;
+        const bool stacked = drag.stacked;
+        CancelTabDrag(s);
+        if (valid) SplitLayoutTabs(s, source, target, stacked);
+        return;
+    }
     const int pos = drag.Position();
     if (!s.pane || pos < 0 || drag.order.size() != tabs.items.size()) return;
     SettleDrag(s, pos);

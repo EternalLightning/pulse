@@ -49,12 +49,15 @@ void SplitLines(const std::wstring& text, DiffSide& out) {
     else out.eol.clear();
 }
 
-std::wstring NormalizeKey(const std::wstring& line, const DiffOptions& options) {
-    if (!options.ignore_whitespace && !options.ignore_case) return line;
+std::wstring NormalizeKey(std::wstring_view line, const DiffOptions& options,
+                          std::vector<int>* positions = nullptr) {
+    if (!options.ignore_whitespace && !options.ignore_case) return std::wstring(line);
     std::wstring key;
     key.reserve(line.size());
-    for (const wchar_t ch : line) {
+    for (size_t i = 0; i < line.size(); ++i) {
+        const wchar_t ch = line[i];
         if (options.ignore_whitespace && std::iswspace(ch)) continue;
+        if (positions) positions->push_back(static_cast<int>(i));
         key.push_back(options.ignore_case ? static_cast<wchar_t>(std::towlower(ch)) : ch);
     }
     return key;
@@ -147,12 +150,22 @@ void MergeSpans(std::vector<CharSpan>& spans, int gap) {
     spans.swap(merged);
 }
 
-void DropWhitespaceSpans(std::wstring_view text, std::vector<CharSpan>& spans) {
-    spans.erase(std::remove_if(spans.begin(), spans.end(), [&](const CharSpan& s) {
-        for (int i = s.begin; i < s.end; ++i)
-            if (!std::iswspace(text[static_cast<size_t>(i)])) return false;
-        return true;
-    }), spans.end());
+void RestorePositions(const std::vector<int>& positions, std::vector<CharSpan>& spans) {
+    for (auto& span : spans) {
+        span.begin = positions[static_cast<size_t>(span.begin)];
+        span.end = positions[static_cast<size_t>(span.end - 1)] + 1;
+    }
+}
+
+void IncludeSurrogatePairs(std::wstring_view text, std::vector<CharSpan>& spans) {
+    auto splits_pair = [&](int offset) {
+        const size_t i = static_cast<size_t>(offset);
+        return i > 0 && i < text.size() && IS_SURROGATE_PAIR(text[i - 1], text[i]);
+    };
+    for (auto& span : spans) {
+        if (splits_pair(span.begin)) --span.begin;
+        if (splits_pair(span.end)) ++span.end;
+    }
 }
 
 } // namespace
@@ -276,6 +289,16 @@ void ComputeCharDiff(std::wstring_view left, std::wstring_view right, const Diff
                      std::vector<CharSpan>& left_spans, std::vector<CharSpan>& right_spans) {
     left_spans.clear();
     right_spans.clear();
+    if (options.ignore_whitespace) {
+        // Match the same keys as the line diff, then highlight in original UTF-16 offsets.
+        std::vector<int> left_positions, right_positions;
+        const auto a = NormalizeKey(left, options, &left_positions);
+        const auto b = NormalizeKey(right, options, &right_positions);
+        ComputeCharDiff(a, b, {}, left_spans, right_spans);
+        RestorePositions(left_positions, left_spans);
+        RestorePositions(right_positions, right_spans);
+        return;
+    }
     auto fold = [&](wchar_t ch) {
         return options.ignore_case ? static_cast<wchar_t>(std::towlower(ch)) : ch;
     };
@@ -346,10 +369,8 @@ void ComputeCharDiff(std::wstring_view left, std::wstring_view right, const Diff
             MergeSpans(right_spans, 2);
         }
     }
-    if (options.ignore_whitespace) {
-        DropWhitespaceSpans(left, left_spans);
-        DropWhitespaceSpans(right, right_spans);
-    }
+    IncludeSurrogatePairs(left, left_spans);
+    IncludeSurrogatePairs(right, right_spans);
 }
 
 } // namespace pulse::diff

@@ -985,6 +985,8 @@ void CheckSearch(Engine& e) {
 }
 }
 
+#include "index_mft_image_fixture.h"
+#include "index_mft_layout_fixture.h"
 #include "index_name_pool_fixture.h"
 #include "index_quiet_diagnostics_fixture.h"
 
@@ -1033,7 +1035,7 @@ bool MftReadFixture() {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     check(file != INVALID_HANDLE_VALUE, "open isolated MFT stream without a volume or elevation");
     if (file == INVALID_HANDLE_VALUE) return false;
-    MftReadIo io;
+    mft_image::ImageIo io;
     uint64_t queried_valid_bytes = valid_bytes;
     io.query = [&](NTFS_VOLUME_DATA_BUFFER& geometry) {
         geometry.BytesPerFileRecordSegment = 512; geometry.BytesPerCluster = 512;
@@ -1048,7 +1050,66 @@ bool MftReadFixture() {
             (record.name == L"y" && (record.frn & 0xffffffffffffull) == 16384);
         return true;
     };
-    check(EnumerateMft(file, &running, {}, emit, &io) == MftReadStatus::Complete && emitted == 2 && identities,
+    MftReadIo logical;
+    logical.query = io.query;
+    std::vector<uint64_t> cursors;
+    auto read_record = [&](uint64_t cursor, NTFS_FILE_RECORD_OUTPUT_BUFFER& result, DWORD capacity, DWORD& bytes) {
+        cursors.push_back(cursor);
+        if (capacity < sizeof(result) + 511) return false;
+        const uint64_t number = cursor >= 16384 ? 16384 : cursor ? 1 : 0;
+        result.FileReferenceNumber.QuadPart = (1LL << 48) | number;
+        result.FileRecordLength = 512;
+        bytes = static_cast<DWORD>(offsetof(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer)) + 512;
+        BYTE* record = result.FileRecordBuffer;
+        std::memcpy(record, disk.data() + (number == 16384 ? second_extent : number * 512), 512);
+        record[510] = record[511] = 0; // NTFS has already applied the sector fixup.
+        return true;
+    };
+    logical.record = read_record;
+    std::cout << "[INFO] Production NTFS file layout enumeration (injected I/O)\n";
+    MftLayoutFixture(logical, check);
+    std::cout << "[INFO] Production NTFS logical record fallback (injected I/O)\n";
+    const auto scan = [&] {
+        cursors.clear();
+        emitted = 0;
+        return EnumerateMft(INVALID_HANDLE_VALUE, &running, {}, emit, [&] { emitted = 0; }, &logical);
+    };
+    check(scan() == MftReadStatus::Complete && emitted == 2 && identities &&
+          cursors == std::vector<uint64_t>{16384, 16383, 0},
+          "NTFS record scan skips holes and sequence bits and stops at record zero");
+    check(EnumerateMft(INVALID_HANDLE_VALUE, &running, {}, [](MftFile&&) { return false; }, [] {}, &logical)
+          == MftReadStatus::Capped, "logical record cap cannot publish a partial baseline");
+    logical.record = [&](auto cursor, auto& result, auto capacity, auto& bytes) {
+        if (!read_record(cursor, result, capacity, bytes)) return false;
+        if (cursor < 16384) --bytes;
+        return true;
+    };
+    check(scan() == MftReadStatus::Failed && emitted == 1, "short NTFS record after a valid prefix fails");
+    logical.record = [&](auto cursor, auto& result, auto capacity, auto& bytes) {
+        if (!read_record(cursor, result, capacity, bytes)) return false;
+        result.FileReferenceNumber.QuadPart = 16384;
+        return true;
+    };
+    check(scan() == MftReadStatus::Failed && emitted == 1 && cursors.size() == 2,
+          "repeated NTFS ordinal cannot loop or duplicate a record");
+    logical.record = read_record;
+    put(second_extent + 152, uint32_t{0x80});
+    check(scan() == MftReadStatus::Failed && !emitted, "truncated attribute after a name never emits a partial record");
+    put(second_extent + 152, uint32_t{0xffffffff});
+    logical.record = [&](auto cursor, auto& result, auto capacity, auto& bytes) {
+        running = false;
+        return read_record(cursor, result, capacity, bytes);
+    };
+    check(scan() == MftReadStatus::Cancelled && !emitted && cursors.size() == 1,
+          "stop during NTFS request discards its result before parsing");
+    running = true;
+    logical.query = [&](auto&) { running = false; return false; };
+    check(scan() == MftReadStatus::Cancelled && cursors.empty(),
+          "stop during volume query takes priority over fallback enumeration");
+    running = true;
+    emitted = 0;
+    std::cout << "[INFO] Test-only physical image mapping and shared record parser\n";
+    check(mft_image::EnumerateImage(file, &running, {}, emit, io) == MftReadStatus::Complete && emitted == 2 && identities,
           "fragmented mapping yields both records with logical FRN identities");
     io.read = [&](uint64_t offset, void* buffer, DWORD bytes) {
         std::memcpy(buffer, disk.data() + offset, bytes); return true;
@@ -1057,59 +1118,59 @@ bool MftReadFixture() {
     put(second_extent + 512 + 146, wchar_t{L'z'});
     disk[125] = 2;
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, emit, &io) == MftReadStatus::Complete && emitted == 2,
+    check(mft_image::EnumerateImage(file, &running, {}, emit, io) == MftReadStatus::Complete && emitted == 2,
           "allocated mapping tail beyond valid data cannot emit stale records");
     disk[125] = 1;
     put(510, uint16_t{0x1234});
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, emit, &io) == MftReadStatus::Failed && emitted == 0,
+    check(mft_image::EnumerateImage(file, &running, {}, emit, io) == MftReadStatus::Failed && emitted == 0,
           "corrupt record zero rejects mapping before later valid records can emit");
     put(510, uint16_t{0xabcd});
     disk[124] = 0x19;
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, emit, &io) == MftReadStatus::Failed && emitted == 0,
+    check(mft_image::EnumerateImage(file, &running, {}, emit, io) == MftReadStatus::Failed && emitted == 0,
           "malformed mapping after a valid prefix cannot append a guessed extent");
     disk[120] = 0;
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, emit, &io) == MftReadStatus::Failed && emitted == 0,
+    check(mft_image::EnumerateImage(file, &running, {}, emit, io) == MftReadStatus::Failed && emitted == 0,
           "empty mapping cannot guess a contiguous physical baseline");
     disk[120] = 0x12;
     disk[124] = 0;
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, emit, &io) == MftReadStatus::Failed && emitted == 0,
+    check(mft_image::EnumerateImage(file, &running, {}, emit, io) == MftReadStatus::Failed && emitted == 0,
           "mapping shorter than valid MFT data fails before emitting a partial baseline");
     disk[124] = 0x21;
     put(72, uint64_t{1});
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, emit, &io) == MftReadStatus::Failed && emitted == 0,
+    check(mft_image::EnumerateImage(file, &running, {}, emit, io) == MftReadStatus::Failed && emitted == 0,
           "mapping starting after VCN zero cannot establish a baseline");
     put(72, uint64_t{0});
     queried_valid_bytes = valid_bytes - 1;
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, emit, &io) == MftReadStatus::Failed && emitted == 0,
+    check(mft_image::EnumerateImage(file, &running, {}, emit, io) == MftReadStatus::Failed && emitted == 0,
           "nonrecord aligned valid data length fails before emitting records");
     queried_valid_bytes = valid_bytes;
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, emit, &io) == MftReadStatus::Complete && emitted == 2,
+    check(mft_image::EnumerateImage(file, &running, {}, emit, io) == MftReadStatus::Complete && emitted == 2,
           "restored mapping and update sequence admit both valid records");
     io.read = {};
     LARGE_INTEGER length{}; length.QuadPart = chunk_bytes + 256;
     check(SetFilePointerEx(file, length, nullptr, FILE_BEGIN) && SetEndOfFile(file), "truncate only second MFT chunk");
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, emit, &io) == MftReadStatus::Failed && emitted == 1,
+    check(mft_image::EnumerateImage(file, &running, {}, emit, io) == MftReadStatus::Failed && emitted == 1,
           "native short second read rejects nonempty partial MFT baseline");
     io.read = [&](uint64_t offset, void* buffer, DWORD bytes) {
         if (offset >= chunk_bytes) { SetLastError(ERROR_READ_FAULT); return false; }
         std::memcpy(buffer, disk.data() + offset, bytes); return true;
     };
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, emit, &io) == MftReadStatus::Failed && emitted == 1,
+    check(mft_image::EnumerateImage(file, &running, {}, emit, io) == MftReadStatus::Failed && emitted == 1,
           "failed second chunk never reports complete after prior records");
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, [&](MftFile&&) { ++emitted; return false; }, &io) == MftReadStatus::Capped && emitted == 1,
+    check(mft_image::EnumerateImage(file, &running, {}, [&](MftFile&&) { ++emitted; return false; }, io) == MftReadStatus::Capped && emitted == 1,
           "consumer cap is distinct from complete baseline");
     emitted = 0;
-    check(EnumerateMft(file, &running, {}, [&](MftFile&&) { ++emitted; running = false; return true; }, &io) == MftReadStatus::Cancelled && emitted == 1,
+    check(mft_image::EnumerateImage(file, &running, {}, [&](MftFile&&) { ++emitted; running = false; return true; }, io) == MftReadStatus::Cancelled && emitted == 1,
           "cancellation after first record is distinct from complete baseline");
     CloseHandle(file);
     std::error_code error; std::filesystem::remove(path, error);

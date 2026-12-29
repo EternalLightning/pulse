@@ -84,6 +84,8 @@ using ArchiveExtractionHook = std::function<void(ArchiveExtractionPoint,
 ArchiveOperationResult ExtractArchiveForTest(const std::wstring& path, const std::wstring& destination,
     const ArchiveExtractionHook& hook, const std::atomic_bool* cancel = nullptr,
     const ArchiveProgressCallback& progress = {}, const std::vector<std::wstring>& selected_paths = {});
+ArchiveWriteResult ExtractArchiveMemberForOpenForTest(const std::wstring& path, const std::wstring& member,
+    const ArchiveExtractionHook& hook);
 #endif
 bool IsArchivePath(const std::wstring& path);
 bool IsWritableArchivePath(const std::wstring& path);
@@ -102,6 +104,10 @@ FileChecksumResult CalculateFileChecksums(const std::vector<std::wstring>& paths
     const std::atomic_bool* cancel, const ArchiveProgressCallback& progress = {});
 ArchiveResult ListArchive(const std::wstring& path, const std::wstring& password = {},
     const std::atomic_bool* cancel = nullptr);
+// Only return a path when this invocation produced the requested file in a new directory.
+ArchiveWriteResult ExtractArchiveMemberForOpen(const std::wstring& path, const std::wstring& member,
+    const std::wstring& password, const std::atomic_bool* cancel, const ArchiveProgressCallback& progress = {});
+void CleanupOpenedArchiveMembers();
 // Empty selection extracts all; a trailing slash selects a directory recursively.
 // The resolver can authorize replacing or renaming colliding files. Without a
 // resolver, existing files are skipped. Unsafe names and links reject the archive.

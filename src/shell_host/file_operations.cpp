@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../common/path_parent.h"
 #include "file_operations.h"
 #include "recycle_item.h"
+#include "transfer_link.h"
+#include "link_replacement.h"
 #include "../common/file_operation_error.h"
 #include "../common/path_utils.h"
 #include "../common/shell_id.h"
@@ -27,8 +30,7 @@ std::wstring Name(IShellItem* item) {
     CoTaskMemFree(text); return result;
 }
 std::wstring Parent(const std::wstring& name) {
-    const auto slash = name.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? std::wstring{} : name.substr(0, slash == 2 && name[1] == L':' ? 3 : slash);
+    return path::ParentDirectory(name).wstring();
 }
 std::wstring Leaf(const std::wstring& name) {
     const auto slash = name.find_last_of(L"\\/");
@@ -109,6 +111,26 @@ public:
         if (source && !batch_done_) original_names_[source] = source_name;
         const bool matches = SameName(source_name, item_.source);
         if (batch_done_ && !matches) return Error(E_UNEXPECTED);
+        if (request_.kind == ShellOperationKind::Copy && source) {
+            for (const auto& [link, pending] : directory_links_) {
+                if (source_name.size() > link.size() && source_name[link.size()] == L'\\' &&
+                    !_wcsnicmp(source_name.c_str(), link.c_str(), link.size()))
+                    return Error(HRESULT_FROM_WIN32(ERROR_REPARSE_POINT_ENCOUNTERED), source_name);
+            }
+            TransferLink link;
+            const HRESULT read = link.Read(source_name);
+            if (FAILED(read)) return Error(read, source_name);
+            if (read == S_OK) {
+                if (matches || !link.directory || !folder)
+                    return Error(HRESULT_FROM_WIN32(ERROR_REPARSE_POINT_ENCOUNTERED), source_name);
+                const auto parent = Name(folder);
+                const auto target = parent + L"\\" + (new_name && *new_name ? std::wstring(new_name) : Leaf(source_name));
+                if (parent.empty() || GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES ||
+                    GetLastError() != ERROR_FILE_NOT_FOUND)
+                    return Error(HRESULT_FROM_WIN32(ERROR_FILE_INVALID), target);
+                directory_links_[source_name] = {std::move(link), target, {}};
+            }
+        }
         if (item_.expected_identity.Valid() && matches) {
             FileIdentity current;
             if (!ReadPathFileIdentity(item_.source, current) || current != item_.expected_identity)
@@ -122,9 +144,14 @@ public:
                 ((flags & TSF_OVERWRITE_EXIST) || GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES))
                 return Error(HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS), target);
         }
-        if (item_.expected_destination_identity.Valid() && folder && matches) {
+        if (request_.collision == ShellCollisionPolicy::Replace && folder) {
+            // The decision covers only the pair shown to the user. Never apply
+            // it to a different Shell item or an implicit descendant.
+            if (!matches) return Error(HRESULT_FROM_WIN32(ERROR_FILE_INVALID), item_.source);
+            const auto leaf = new_name && *new_name ? std::wstring(new_name) : Leaf(source_name);
             FileIdentity current;
-            if (!ReadPathFileIdentity(item_.destination, current) || current != item_.expected_destination_identity)
+            if (!SameName(Name(folder), Parent(item_.destination)) || !SameName(leaf, Leaf(item_.destination)) ||
+                !ReadPathFileIdentity(item_.destination, current) || current != item_.expected_destination_identity)
                 return Error(HRESULT_FROM_WIN32(ERROR_FILE_INVALID), item_.destination);
         }
         return S_OK;
@@ -171,16 +198,18 @@ public:
     HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT hr) override {
         // Shell can report an error before prompting and retrying the same item.
         // Only its last Post result is final; caller/validation errors stay sticky.
-        const auto record = [&](const ShellOperationItemResult& item) {
-            if (item.hr == E_PENDING) return;
-            const bool destination_error = item.hr == COPYENGINE_E_SHARING_VIOLATION_DEST ||
-                item.hr == COPYENGINE_E_ACCESS_DENIED_DEST || item.hr == COPYENGINE_E_PATH_NOT_FOUND_DEST ||
-                item.hr == COPYENGINE_E_NET_DISCONNECT_DEST || item.hr == COPYENGINE_E_PATH_TOO_DEEP_DEST;
-            Error(item.hr, destination_error ? item_.destination : item.source);
+        const auto record = [&](HRESULT error, const std::wstring& source) {
+            if (SUCCEEDED(error) || error == E_PENDING) return;
+            const auto code = format::FileOperationMessageCode(error);
+            const bool destination_error = (!item_.destination.empty() && (code == ERROR_DISK_FULL ||
+                code == ERROR_HANDLE_DISK_FULL)) || error == COPYENGINE_E_SHARING_VIOLATION_DEST ||
+                error == COPYENGINE_E_ACCESS_DENIED_DEST || error == COPYENGINE_E_PATH_NOT_FOUND_DEST ||
+                error == COPYENGINE_E_NET_DISCONNECT_DEST || error == COPYENGINE_E_PATH_TOO_DEEP_DEST;
+            Error(error, destination_error ? item_.destination : source);
         };
-        record(result);
-        for (const auto& item : nested) record(item);
-        Error(hr);
+        record(result.hr, result.source);
+        for (const auto& item : nested) record(item.hr, item.source);
+        record(hr, item_.source);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD flags, IShellItem* source, LPCWSTR name) override {
@@ -204,6 +233,20 @@ public:
         return hr;
     }
     HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem* source, IShellItem*, LPCWSTR, HRESULT hr, IShellItem* created) override {
+        if (!directory_links_.empty() && SUCCEEDED(hr) && !Skipped(hr)) {
+            const auto found = directory_links_.find(Name(source));
+            if (found != directory_links_.end()) {
+                auto& entry = found->second;
+                if (!SameName(Name(created), entry.path)) return Error(HRESULT_FROM_WIN32(ERROR_FILE_INVALID), entry.path);
+                entry.handle.reset(CreateFileW(entry.path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+                FILE_ATTRIBUTE_TAG_INFO info{};
+                if (entry.handle.get() == INVALID_HANDLE_VALUE ||
+                    !GetFileInformationByHandleEx(entry.handle.get(), FileAttributeTagInfo, &info, sizeof(info)) ||
+                    !(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                    return Error(HRESULT_FROM_WIN32(ERROR_FILE_INVALID), entry.path);
+            }
+        }
         const HRESULT checked = Post(source, hr, created);
         if (!batch_done_) return checked;
         if (SUCCEEDED(result.hr) && !result.skipped && !completion_reported_) {
@@ -232,12 +275,27 @@ public:
     HRESULT STDMETHODCALLTYPE ResetTimer() override { return Check(); }
     HRESULT STDMETHODCALLTYPE PauseTimer() override { return Check(); }
     HRESULT STDMETHODCALLTYPE ResumeTimer() override { return Check(); }
+    // Shell creates an empty directory for a nested junction. Do not install
+    // the redirect until Shell has stopped issuing descendant operations.
+    void CommitDirectoryLinks() {
+        for (auto& [source, entry] : directory_links_) {
+            if (FAILED(Check())) return;
+            const HRESULT hr = entry.handle ? entry.link.Attach(entry.handle.get()) : HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+            if (FAILED(hr)) { Error(hr, entry.path); return; }
+        }
+    }
     ShellOperationItemResult result;
     std::vector<ShellOperationItemResult> nested;
     HRESULT failure = S_OK;
     std::wstring failed_path;
     bool started = false;
 private:
+    struct DirectoryLink {
+        TransferLink link;
+        std::wstring path;
+        TransferLink::Handle handle;
+    };
+    std::map<std::wstring, DirectoryLink> directory_links_;
     ULONG references_ = 1;
     const ShellOperationRequest& request_;
     const ShellOperationItem& item_;
@@ -372,6 +430,10 @@ ShellOperationResult CopyBatch(const ShellOperationRequest& request, const FileO
     return result;
 }
 
+bool Renamed(const ShellOperationItemResult& result) {
+    return SUCCEEDED(result.hr) && !result.skipped && !result.destination.empty();
+}
+
 ShellOperationResult RenameCase(const ShellOperationRequest& request, const ShellOperationItem& item,
     const FileOperationCallbacks& callbacks) {
     FileIdentity identity;
@@ -379,7 +441,10 @@ ShellOperationResult RenameCase(const ShellOperationRequest& request, const Shel
     wchar_t suffix[40]{};
     ShellOperationResult failed;
     failed.failed_path = item.source;
-    if (!ReadPathFileIdentity(item.source, identity) ||
+    const auto raw = CreateFileW(item.source.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    const std::unique_ptr<void, decltype(&CloseHandle)> original(raw == INVALID_HANDLE_VALUE ? nullptr : raw, CloseHandle);
+    if (!original || !ReadFileIdentity(original.get(), identity) || !identity.Valid() ||
         (item.expected_identity.Valid() && identity != item.expected_identity)) {
         failed.hr = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
         return failed;
@@ -391,26 +456,44 @@ ShellOperationResult RenameCase(const ShellOperationRequest& request, const Shel
     // Both steps use IFileOperation; retain the confirmed intermediate if rollback also fails.
     auto step = request;
     step.collision = ShellCollisionPolicy::Fail;
-    step.items = {{item.source, Parent(item.source) + L"\\pulse-rename-" + std::wstring(suffix + 1, 36) + L".tmp", identity, {}}};
+    const auto temporary_name = L"pulse-rename-" + std::wstring(suffix + 1, 36) + L".tmp";
+    step.items = {{item.source, (path::ParentDirectory(item.source) / temporary_name).wstring(), identity, {}}};
     auto first = ExecuteFileOperation(step, callbacks);
-    if (FAILED(first.hr) || first.items.empty()) return first;
+    if (first.items.empty() || !Renamed(first.items.front())) return first;
     const auto temporary = first.items.front().destination;
-    // exFAT may assign a new file ID when the directory entry is renamed.
-    if (!ReadPathFileIdentity(temporary, identity)) {
-        first.hr = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
-        first.failed_path = temporary;
-        return first;
+    // exFAT can change the ID on rename. Re-read the retained object, never adopt
+    // a replacement that appeared at the intermediate path between Shell calls.
+    const auto still_original = [&](const std::wstring& path) {
+        FileIdentity current;
+        return ReadFileIdentity(original.get(), identity) && identity.Valid() &&
+            ReadPathFileIdentity(path, current) && current == identity;
+    };
+    if (!still_original(temporary)) {
+        failed.hr = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+        failed.failed_path = temporary;
+        return failed;
     }
-    step.items = {{temporary, item.destination, identity, {}}};
-    auto second = ExecuteFileOperation(step, callbacks);
-    if (SUCCEEDED(second.hr) && !second.items.empty()) {
-        second.items.front().source = item.source;
-        return second;
+    ShellOperationResult second;
+    if (SUCCEEDED(first.hr)) {
+        step.items = {{temporary, item.destination, identity, {}}};
+        second = ExecuteFileOperation(step, callbacks);
+        if (!second.items.empty() && Renamed(second.items.front())) {
+            second.items.front().source = item.source;
+            return second;
+        }
+    } else {
+        second.hr = first.hr;
+        second.cancelled = first.cancelled;
     }
     step.items = {{temporary, item.source, identity, {}}};
-    const auto restored = ExecuteFileOperation(step, {});
-    if (SUCCEEDED(restored.hr)) second.items.clear();
-    else second.items = std::move(first.items);
+    auto restored = ExecuteFileOperation(step, {});
+    second.items.clear();
+    if (!restored.items.empty() && Renamed(restored.items.front())) {
+        if (!SameName(restored.items.front().destination, item.source)) {
+            restored.items.front().source = item.source;
+            second.items = std::move(restored.items);
+        }
+    } else if (still_original(temporary)) second.items = std::move(first.items);
     second.failed_path = item.destination;
     return second;
 }
@@ -441,10 +524,51 @@ ipc::ShellOperationResult ExecuteFileOperation(const ipc::ShellOperationRequest&
         ProgressSink sink(request, item, callbacks, index);
         ProgressDialog dialog(sink, callbacks);
         HRESULT hr = sink.Check();
+        if (SUCCEEDED(hr) && request.collision == ShellCollisionPolicy::Replace &&
+            (!item.expected_identity.Valid() || !item.expected_destination_identity.Valid() ||
+                item.expected_identity == item.expected_destination_identity))
+            hr = sink.Error(HRESULT_FROM_WIN32(ERROR_FILE_INVALID), item.destination);
         if (SUCCEEDED(hr) && item.expected_identity.Valid()) {
             FileIdentity identity;
             if (!ReadPathFileIdentity(item.source, identity) || identity != item.expected_identity)
                 hr = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+        }
+        if (SUCCEEDED(hr) && request.collision == ShellCollisionPolicy::Replace &&
+            (request.kind == ShellOperationKind::Copy || request.kind == ShellOperationKind::Move)) {
+            LinkReplacement replacement;
+            const auto begin = replacement.Begin(item.destination, item.expected_destination_identity);
+            if (FAILED(begin)) hr = sink.Error(begin, item.destination);
+            if (begin == S_OK) {
+                auto step = request;
+                step.collision = ShellCollisionPolicy::Fail;
+                step.items = {{item.source, item.destination, item.expected_identity, {}}};
+                auto applied = ExecuteFileOperation(step, callbacks);
+                const bool committed = !applied.items.empty() && Renamed(applied.items.front()) &&
+                    SameName(applied.items.front().destination, item.destination);
+                const auto finish = replacement.Finish(committed, applied.failed_path);
+                for (auto& output : applied.items) result.items.push_back(std::move(output));
+                if (FAILED(finish) || FAILED(applied.hr) || !committed) {
+                    result.hr = FAILED(finish) ? finish : FAILED(applied.hr) ? applied.hr : E_FAIL;
+                    result.cancelled = SUCCEEDED(finish) && applied.cancelled;
+                    result.failed_path = applied.failed_path.empty() ? item.destination : applied.failed_path;
+                    break;
+                }
+                continue;
+            }
+        }
+        if (SUCCEEDED(hr) && request.kind == ShellOperationKind::Copy) {
+            TransferLink link;
+            const HRESULT read = link.Read(item.source, item.expected_identity);
+            if (FAILED(read)) hr = read;
+            if (read == S_OK) {
+                hr = link.CopyTo(item.destination);
+                if (SUCCEEDED(hr)) {
+                    result.items.push_back({item.source, item.destination, S_OK, false});
+                    if (callbacks.progress) callbacks.progress(100.0f, item.source, index + 1, request.items.size());
+                    continue;
+                }
+                sink.Error(hr, item.destination);
+            }
         }
         IFileOperation* raw = nullptr;
         const bool recycling = request.kind == ShellOperationKind::Recycle;
@@ -472,8 +596,26 @@ ipc::ShellOperationResult ExecuteFileOperation(const ipc::ShellOperationRequest&
         }
         if (SUCCEEDED(hr) && recycling) {
             IShellItem* recycled = nullptr;
-            hr = RecycleShellItem(source.get(), item.source, callbacks, &recycled,
-                [&] { return sink.PreDeleteItem(0, source.get()); });
+            const auto attempt = [&] {
+                return RecycleShellItem(source.get(), item.source, callbacks, &recycled,
+                    [&] { return sink.PreDeleteItem(0, source.get()); });
+            };
+            hr = attempt();
+            // A short-lived reader can deny delete sharing. Never replay a batch,
+            // a directory transfer, or an attempt that returned a destination.
+            if (!recycled && item.expected_identity.Valid() &&
+                (hr == COPYENGINE_E_SHARING_VIOLATION_SRC || hr == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION))) {
+                const auto attributes = GetFileAttributesW(item.source.c_str());
+                if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+                    constexpr DWORD retry_delay_ms = 120;
+                    for (DWORD elapsed = 0; elapsed < retry_delay_ms && SUCCEEDED(sink.Check()); elapsed += 20) Sleep(20);
+                    FileIdentity current;
+                    if (FAILED(sink.Check())) hr = sink.failure;
+                    else if (!ReadPathFileIdentity(item.source, current) || current != item.expected_identity)
+                        hr = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+                    else hr = attempt();
+                }
+            }
             ComPtr<IShellItem> created(recycled);
             sink.PostDeleteItem(0, source.get(), hr, created.get());
         } else if (SUCCEEDED(hr)) {
@@ -496,10 +638,13 @@ ipc::ShellOperationResult ExecuteFileOperation(const ipc::ShellOperationRequest&
         if (SUCCEEDED(hr) && operation) hr = PerformOperations(*operation, aborted);
         if (advised) operation->Unadvise(cookie);
         sink.FinishOperations(hr);
+        if (SUCCEEDED(sink.failure) && !aborted) sink.CommitDirectoryLinks();
         if (FAILED(sink.failure)) hr = sink.failure;
         if (SUCCEEDED(hr) && (aborted || sink.result.skipped || FAILED(sink.result.hr)))
             hr = FAILED(sink.result.hr) && sink.result.hr != E_PENDING ? sink.result.hr : E_ABORT;
-        if (FAILED(hr)) sink.result.hr = hr;
+        // A later cancellation can fail the operation after PostRenameItem confirmed a change.
+        if (FAILED(hr) && !(request.kind == ShellOperationKind::Rename && Renamed(sink.result)))
+            sink.result.hr = hr;
         result.items.push_back(std::move(sink.result));
         for (auto& completed : sink.nested) result.items.push_back(std::move(completed));
         result.cancelled = Cancelled(hr) && ((callbacks.cancelled && callbacks.cancelled()) || aborted || hr == COPYENGINE_E_USER_CANCELLED);

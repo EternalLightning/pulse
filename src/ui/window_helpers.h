@@ -29,7 +29,7 @@ bool PrepareDialogSurface(Compositor& compositor, fluent::Painter& painter, floa
 void BeginSurface(Compositor& compositor, fluent::Painter& painter,
                   const Theme& theme, bool dark, bool high_contrast,
                   bool backdrop_enabled, float scale);
-void EndSurface(Compositor& compositor);
+bool EndSurface(Compositor& compositor);
 
 D2D1_RECT_F DialogCloseRect(float width, float scale);
 void DrawDialogHeader(Compositor& compositor, fluent::Painter& painter,

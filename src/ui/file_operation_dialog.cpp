@@ -107,6 +107,21 @@ ConfirmDialogSpec BuildDeleteConfirmationSpec(const ops::DeleteConfirmation& con
         else if (target.disposition == ops::DeleteDisposition::Recyclable ||
             target.disposition == ops::DeleteDisposition::RecycleRequested) ++recyclable;
     }
+    if (pending->plan.review_queued_selection || pending->plan.review_folder_contents) {
+        if (!permanent) {
+            spec.title = l10n::Get(I::Delete);
+            spec.confirm_text = l10n::Pick(L"移入回收站", L"Move to Recycle Bin");
+            spec.message.clear();
+        } else {
+            spec.message += L"\n";
+        }
+        if (pending->plan.review_folder_contents)
+            spec.message += l10n::Pick(L"撤销会一并删除文件夹中的所有内容，包括后来新增或修改的文件。是否继续？",
+                L"Undo will remove all folder contents, including files added or changed later. Continue?");
+        else
+            spec.message += l10n::Pick(L"无法确认排队期间文件是否被替换。请核对以下项目后再继续。",
+                L"Files may have been replaced while queued. Review the current items before continuing.");
+    }
     wchar_t count[256]{};
     swprintf_s(count, l10n::Get(I::DeleteCountFormat).c_str(),
         static_cast<unsigned long long>(pending->plan.targets.size()),

@@ -86,6 +86,16 @@ int wmain() {
     diff::ComputeCharDiff(L"abc old xyz", L"abc new xyz", {}, a_spans, b_spans);
     check(a_spans.size() == 1 && b_spans.size() == 1 && a_spans[0].begin == 4 && a_spans[0].end == 7,
           "character highlights isolate the edit");
+    diff::ComputeCharDiff(L" A\tbX", L"abY ", {true, true}, a_spans, b_spans);
+    check(a_spans.size() == 1 && a_spans[0].begin == 4 && a_spans[0].end == 5 &&
+          b_spans.size() == 1 && b_spans[0].begin == 2 && b_spans[0].end == 3,
+          "ignored whitespace does not widen highlights or shift original offsets");
+    diff::ComputeCharDiff(L"a b c", L"abc", {true, false}, a_spans, b_spans);
+    check(a_spans.empty() && b_spans.empty(), "whitespace-only differences have no highlights");
+    diff::ComputeCharDiff(L"x\U0001F600", L"x\U0001F601", {}, a_spans, b_spans);
+    check(a_spans.size() == 1 && a_spans[0].begin == 1 && a_spans[0].end == 3 &&
+          b_spans.size() == 1 && b_spans[0].begin == 1 && b_spans[0].end == 3,
+          "a shared high surrogate cannot split a changed character highlight");
     std::vector<std::wstring> many_a(3000, L"a"), many_b(3000, L"b");
     check(diff::ComputeLineDiff(many_a, many_b, {}, result) && result.capped && result.modified == 3000,
           "large edit distance uses bounded fallback");

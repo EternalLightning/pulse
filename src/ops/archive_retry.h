@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../common/path_parent.h"
 #include "../common/localization.h"
 #include "archive.h"
 #include "destination_guard.h"
@@ -32,7 +33,8 @@ public:
         }
     }
 
-    bool Open(const std::filesystem::path& target, const std::wstring& source, std::wstring& error) {
+    bool Open(const std::filesystem::path& target, const std::wstring& source, std::wstring& error,
+              bool allow_existing = true) {
         target_ = target;
         source_ = std::filesystem::absolute(source).lexically_normal().wstring();
         DestinationGuard::Handle directory(CreateFileW(target.c_str(), FILE_READ_ATTRIBUTES,
@@ -47,7 +49,7 @@ public:
         file_ = CreateFileW((target / kName).c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
             FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         const bool created = file_ != INVALID_HANDLE_VALUE;
-        if (!created && (GetLastError() == ERROR_FILE_EXISTS || GetLastError() == ERROR_ALREADY_EXISTS))
+        if (!created && allow_existing && (GetLastError() == ERROR_FILE_EXISTS || GetLastError() == ERROR_ALREADY_EXISTS))
             file_ = CreateFileW((target / kName).c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
                 FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (file_ == INVALID_HANDLE_VALUE)
@@ -93,16 +95,18 @@ public:
         return true;
     }
 
-    bool Recover(const std::vector<ArchiveEntry>& selected, DestinationGuard& guard, std::wstring& error) {
+    bool Recover(const std::vector<ArchiveEntry>& selected, DestinationGuard& guard, std::wstring& error,
+                 const std::atomic_bool* cancel = nullptr) {
         // Validate the entire retry before removing any confirmed residual.
         std::vector<DestinationGuard::Handle> handles;
         for (const auto& entry : selected) {
+            if (cancel && cancel->load()) return false;
             if (entry.is_dir) continue;
             const auto found = items_.find(entry.path);
             if (found == items_.end()) continue;
             const auto output = target_ / entry.path;
             if (!guard.Capture(output.wstring(), error) ||
-                !guard.PinDirectories(output.parent_path().wstring(), error) ||
+                !guard.PinDirectories(pulse::path::ParentDirectory(output).wstring(), error) ||
                 std::any_of(guard.Impacts().begin(), guard.Impacts().end(), [](const auto& impact) {
                     return impact.kind != DestinationLinkKind::HardLink;
                 })) return Fail(error);
@@ -121,6 +125,7 @@ public:
             handles.push_back(std::move(handle));
         }
         for (const auto& handle : handles) {
+            if (cancel && cancel->load()) return false;
             FILE_BASIC_INFO basic{};
             if (!GetFileInformationByHandleEx(handle.get(), FileBasicInfo, &basic, sizeof(basic))) return Fail(error);
             if (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) {
@@ -130,7 +135,12 @@ public:
                 if (!SetFileInformationByHandle(handle.get(), FileBasicInfo, &writable, sizeof(writable))) return Fail(error);
             }
             FILE_DISPOSITION_INFO remove{TRUE};
-            if (!SetFileInformationByHandle(handle.get(), FileDispositionInfo, &remove, sizeof(remove))) return Fail(error);
+            if ((cancel && cancel->load()) ||
+                !SetFileInformationByHandle(handle.get(), FileDispositionInfo, &remove, sizeof(remove))) {
+                if (basic.FileAttributes & FILE_ATTRIBUTE_READONLY)
+                    SetFileInformationByHandle(handle.get(), FileBasicInfo, &basic, sizeof(basic));
+                return Fail(error);
+            }
         }
         handles.clear();
         for (const auto& entry : selected) if (!entry.is_dir) guard.ForgetLeaf((target_ / entry.path).wstring());
@@ -168,6 +178,16 @@ public:
             if (raw != INVALID_HANDLE_VALUE) { item.handle.reset(raw); it = reported_.erase(it); }
             else ++it;
         }
+    }
+
+    bool Produced(const ArchiveEntry& entry) {
+        Feed({}); // Retry opening a reported file after the extractor closes it.
+        const auto found = items_.find(entry.path);
+        BY_HANDLE_FILE_INFORMATION info{};
+        return found != items_.end() && found->second.handle &&
+            GetFileInformationByHandle(found->second.handle.get(), &info) && info.nNumberOfLinks == 1 &&
+            !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+            ((uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow) == entry.size;
     }
 
     bool Finish(bool success, std::wstring& error) {

@@ -128,14 +128,14 @@ void BeginSurface(Compositor& compositor, fluent::Painter& painter,
                               12.0f * scale, theme.stroke_card);
 }
 
-void EndSurface(Compositor& compositor) {
+bool EndSurface(Compositor& compositor) {
     const HRESULT hr = compositor.Dc()->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED ||
         hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR) {
         compositor.NotifyDeviceLost(hr);
-        return;
+        return false;
     }
-    compositor.Present();
+    return compositor.Present() && SUCCEEDED(hr);
 }
 
 D2D1_RECT_F DialogCloseRect(float width, float scale) {

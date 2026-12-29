@@ -1,5 +1,10 @@
 # Additional Fluent System Icons
 
+The Home shortcuts use the unmodified Microsoft Fluent System Icons
+[Library 24 color](https://github.com/microsoft/fluentui-system-icons/blob/4e8620a7c6ba5fba3f3f3f6908dd06b3a9332be6/assets/Library/SVG/ic_fluent_library_24_color.svg)
+and [Settings 24 color](https://github.com/microsoft/fluentui-system-icons/blob/4e8620a7c6ba5fba3f3f3f6908dd06b3a9332be6/assets/Settings/SVG/ic_fluent_settings_24_color.svg)
+SVGs. Copyright Microsoft Corporation. See `LICENSE` for the MIT license.
+
 `home_24_color.svg` is the unmodified Microsoft Fluent System Icons
 [Home 24 color SVG](https://github.com/microsoft/fluentui-system-icons/blob/main/assets/Home/SVG/ic_fluent_home_24_color.svg),
 retrieved 2026-10-01. Copyright Microsoft Corporation; MIT license included in `LICENSE`.

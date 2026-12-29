@@ -91,6 +91,10 @@ void Tests(const fs::path& root) {
         Check(manager.Status().phase == OpPhase::Failed &&
             manager.Status().failure_hr == HRESULT_FROM_WIN32(ERROR_INVALID_NAME),
             "extended drive-root parents reach filename validation without losing the root separator");
+        FolderActionSession::Run(manager, Action(FolderAction::GroupSelection, L"\\\\server\\",
+            {L"\\\\server\\share", L"\\\\server\\other"}, L".."));
+        Check(manager.Status().failure_hr == HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER),
+            "UNC share roots cannot be grouped as ordinary children of the server");
     }
     {
         const auto dir = root / L"group"; fs::create_directory(dir);
@@ -167,12 +171,33 @@ void Tests(const fs::path& root) {
             EmptyHistory(manager), "cancellation during preparation leaves the selected folder intact");
     }
     {
+        const auto dir = root / L"cancel-undo"; fs::create_directory(dir);
+        Write(dir / L"a", "a"); Write(dir / L"b", "b");
+        OpsManager manager;
+        FolderActionSession::Initialize(manager, [&] {
+            const auto status = manager.Status();
+            if (status.type == OpType::RemoveEmptyFolder && status.phase == OpPhase::Scanning)
+                manager.CancelCurrent();
+        });
+        FolderActionSession::Run(manager, Action(FolderAction::GroupSelection, dir / L"",
+            {(dir / L"a").wstring(), (dir / L"b").wstring()}));
+        Check(manager.Status().phase == OpPhase::Completed && fs::is_directory(dir / L"Grouped"),
+            "group accepts a parent with a trailing separator");
+        Check(manager.CanUndo() && !FolderActionSession::Undo(manager) && manager.Status().phase == OpPhase::Cancelled &&
+            Read(dir / L"a") == "a" && Read(dir / L"b") == "b" && fs::is_directory(dir / L"Grouped") &&
+            fs::is_empty(dir / L"Grouped") && manager.CanUndo(),
+            "cancelling the final undo step keeps the empty folder and its undo record");
+    }
+    {
         const auto dir = root / L"boundaries"; fs::create_directory(dir); Write(dir / L"file", "safe");
         OpsManager manager; FolderActionSession::Initialize(manager);
         FolderActionSession::Run(manager, Action(FolderAction::DissolveFolders, dir, {(dir / L"file").wstring()}));
         Check(manager.Status().phase == OpPhase::Failed && Read(dir / L"file") == "safe", "dissolve refuses ordinary files");
         FolderActionSession::Run(manager, Action(FolderAction::GroupSelection, dir, {(root / L"outside").wstring(), (dir / L"file").wstring()}));
         Check(manager.Status().phase == OpPhase::Failed && !fs::exists(dir / L"Grouped"), "group refuses sources outside the current parent");
+        FolderActionSession::Run(manager, Action(FolderAction::GroupSelection, dir, {(dir / L"..").wstring(), (dir / L"file").wstring()}, L".."));
+        Check(manager.Status().failure_hr == HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER) && EmptyHistory(manager),
+            "dot components are rejected before grouping begins");
         fs::create_directory(dir / L"target");
         if (CreateSymbolicLinkW((dir / L"link").c_str(), (dir / L"target").c_str(),
             SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {

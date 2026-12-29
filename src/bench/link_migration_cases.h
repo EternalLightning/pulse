@@ -215,6 +215,27 @@ inline void RunLinkMigrationCases(pulse::AppState& state, const std::filesystem:
             return HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
         return MoveFileW(from.c_str(), to.c_str()) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
     };
+    const auto redirected = root / L"redirected";
+    const auto route = root / L"destination-link";
+    const auto migrating = root / L"route-test";
+    files::create_directory(redirected);
+    files::create_directory(migrating);
+    std::ofstream(migrating / L"content") << "original";
+    check(ops::CreateFileSystemLink(ops::LinkType::Junction, route.native(), dest.native()) == ERROR_SUCCESS,
+        "create isolated migration destination junction");
+    bool attempted = false, removed = false;
+    const auto pinned = ops::MigrateWithLink(migrating.native(), route.native(),
+        [&](const std::wstring& from, const std::wstring& to, const FileIdentity& expected) {
+            attempted = true;
+            removed = RemoveDirectoryW(route.c_str()) != FALSE;
+            if (removed) ops::CreateFileSystemLink(ops::LinkType::Junction, route.native(), redirected.native());
+            return move(from, to, expected);
+        });
+    check(attempted && !removed && SUCCEEDED(pinned.hr) && files::is_empty(redirected) &&
+        matches(migrating / L"content", dest / migrating.filename() / L"content"),
+        "migration pins the selected junction through movement and link publication");
+    if (SUCCEEDED(pinned.hr)) RemoveDirectoryW(migrating.c_str());
+    RemoveDirectoryW(route.c_str());
     const auto staging = root / L"staging";
     files::create_directory(staging);
     const auto staged_source = staging / L"item.txt";

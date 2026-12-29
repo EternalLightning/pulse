@@ -525,6 +525,7 @@ void MainRenderer::Render(const WindowViewModel& vm, const D2D1_RECT_F& rect,
         IDWriteTextFormat* fmt = compositor_->SmallFormat();
         float tw = MeasureLayoutText(compositor_, compositor_->DwriteFactory(), fmt,
                                      vm.drag_badge);
+        tw = std::min(tw, std::max(0.0f, rect.right - 2 * margin_ - 20 * scale_));
         float bw = tw + 20 * scale_;
         float bh = 24 * scale_;
         float bx = std::min(vm.drag_badge_x + 14 * scale_, rect.right - bw - margin_);

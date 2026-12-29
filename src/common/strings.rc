@@ -1181,10 +1181,10 @@ BEGIN
     IDS_TOOLTIP_FOLLOW_ACCENT                                      "跟随 Windows 强调色"
     IDS_TOOLTIP_ADD_EXCLUSION                                      "添加索引排除文件夹"
     IDS_TOOLTIP_REMOVE_EXCLUSION                                   "移除索引排除项"
-    IDS_STATUS_HINT_IDLE                                           "空格 预览    Ctrl+F 筛选    Ctrl+K 搜索"
-    IDS_STATUS_HINT_SELECTED                                       "Enter 打开    空格 预览    F2 重命名"
-    IDS_STATUS_HINT_RECYCLE                                        "Delete 永久删除    还原选中项"
-    IDS_STATUS_HINT_SEARCH                                         "Ctrl+Shift+F 高级搜索"
+    IDS_STATUS_HINT_IDLE                                           "Ctrl+F 筛选    Ctrl+K 搜索"
+    IDS_STATUS_HINT_SELECTED                                       "Enter 打开"
+    IDS_STATUS_HINT_RECYCLE                                        "Enter 还原"
+    IDS_STATUS_HINT_SEARCH                                         "%s 高级搜索"
     IDS_STATUS_HINT_READONLY                                       "此位置为只读"
 
     // System context menu
@@ -2631,10 +2631,10 @@ BEGIN
     IDS_TOOLTIP_FOLLOW_ACCENT                                      "Follow Windows accent color"
     IDS_TOOLTIP_ADD_EXCLUSION                                      "Add an index exclusion"
     IDS_TOOLTIP_REMOVE_EXCLUSION                                   "Remove index exclusion"
-    IDS_STATUS_HINT_IDLE                                           "Space Preview    Ctrl+F Filter    Ctrl+K Search"
-    IDS_STATUS_HINT_SELECTED                                       "Enter Open    Space Preview    F2 Rename"
-    IDS_STATUS_HINT_RECYCLE                                        "Delete Permanently delete    Restore selected"
-    IDS_STATUS_HINT_SEARCH                                         "Ctrl+Shift+F advanced search"
+    IDS_STATUS_HINT_IDLE                                           "Ctrl+F Filter    Ctrl+K Search"
+    IDS_STATUS_HINT_SELECTED                                       "Enter Open"
+    IDS_STATUS_HINT_RECYCLE                                        "Enter Restore"
+    IDS_STATUS_HINT_SEARCH                                         "%s Advanced search"
     IDS_STATUS_HINT_READONLY                                       "This location is read-only"
 
     // System context menu

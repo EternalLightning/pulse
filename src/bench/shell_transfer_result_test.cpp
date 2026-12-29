@@ -122,6 +122,21 @@ int main() {
     check(denied.failure == COPYENGINE_E_ACCESS_DENIED_DEST && denied.failed_path == item.destination,
         "failed elevation retry reports the final destination error");
 
+    const ShellOperationItem transfer{executable, L"D:\\isolated-transfer-output", {}, {}};
+    for (const HRESULT error : {COPYENGINE_E_DISK_FULL, COPYENGINE_E_REMOVABLE_FULL,
+        HRESULT_FROM_WIN32(ERROR_DISK_FULL), COPYENGINE_E_NET_DISCONNECT_DEST}) {
+        ProgressSink interrupted(request, transfer, callbacks, 0);
+        interrupted.Post(source.get(), error, nullptr);
+        interrupted.FinishOperations(S_OK);
+        check(interrupted.failure == error && interrupted.failed_path == transfer.destination &&
+            interrupted.result.destination.empty() && FAILED(interrupted.result.hr),
+            "destination full or disconnected reports no committed move and identifies the target");
+        ProgressSink before_start(request, transfer, callbacks, 0);
+        before_start.FinishOperations(error);
+        check(before_start.failure == error && before_start.failed_path == transfer.destination,
+            "failure before the first item notification still identifies the destination");
+    }
+
     ProgressSink skipped(request, item, callbacks, 0);
     skipped.Post(source.get(), COPYENGINE_E_REQUIRES_ELEVATION, nullptr);
     skipped.Post(source.get(), COPYENGINE_S_USER_IGNORED, nullptr);

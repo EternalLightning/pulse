@@ -4,6 +4,8 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "app_drop_shortcuts.h"
+#include "../common/file_name.h"
+#include "../common/path_parent.h"
 #include "../common/path_utils.h"
 #include <shlobj.h>
 #include <wrl/client.h>
@@ -17,7 +19,7 @@ std::wstring PlainPath(const std::wstring& input) {
     std::replace(value.begin(), value.end(), L'/', L'\\');
     wchar_t full[32768]{};
     const DWORD count = GetFullPathNameW(value.c_str(), ARRAYSIZE(full), full, nullptr);
-    return count && count < ARRAYSIZE(full) ? std::wstring(full, count) : value;
+    return count && count < ARRAYSIZE(full) ? std::wstring(full, count) : std::wstring{};
 }
 
 std::wstring NativePath(const std::wstring& plain) {
@@ -25,11 +27,7 @@ std::wstring NativePath(const std::wstring& plain) {
 }
 
 std::wstring ShortcutName(const std::wstring& target, const std::wstring& format) {
-    std::wstring trimmed = target;
-    while (trimmed.size() > 3 && trimmed.back() == L'\\') trimmed.pop_back();
-    const auto last = trimmed.find_last_of(L'\\');
-    std::wstring name = last == std::wstring::npos ? trimmed : trimmed.substr(last + 1);
-    if (name.empty() && trimmed.size() >= 2 && trimmed[1] == L':') name = trimmed.substr(0, 1);
+    auto name = path::IsDriveRootPath(target) ? target.substr(0, 1) : path::FileNameOf(target);
     if (name.size() >= 4 && _wcsicmp(name.c_str() + name.size() - 4, L".lnk") == 0)
         name.resize(name.size() - 4);
     std::wstring result = format;
@@ -62,9 +60,11 @@ HRESULT SaveShortcut(IShellLinkW* link, const std::wstring& dir, const std::wstr
         const std::wstring suffix = number == 1 ? L".lnk" : L" (" + std::to_wstring(number) + L").lnk";
         size_t length = (std::min)(base.size(), size_t{255} - suffix.size());
         if (length && length < base.size() && base[length - 1] >= 0xD800 && base[length - 1] <= 0xDBFF) --length;
-        const std::wstring file = NativePath(dir + L"\\" + base.substr(0, length) + suffix);
+        const auto name = base.substr(0, length) + suffix;
+        if (!path::IsValidFileName(name)) return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+        const auto file = NativePath((std::filesystem::path(dir) / name).native());
         // Reserve atomically: an existing shortcut or a concurrent drop is never overwritten.
-        HANDLE reservation = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        HANDLE reservation = CreateFileW(file.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL, nullptr);
         if (reservation == INVALID_HANDLE_VALUE) {
             const DWORD error = GetLastError();
@@ -88,8 +88,13 @@ HRESULT SaveShortcut(IShellLinkW* link, const std::wstring& dir, const std::wstr
                 break;
             }
         }
+        if (SUCCEEDED(hr) && !FlushFileBuffers(reservation)) hr = HRESULT_FROM_WIN32(GetLastError());
+        if (FAILED(hr)) {
+            FILE_DISPOSITION_INFO remove{TRUE};
+            if (!SetFileInformationByHandle(reservation, FileDispositionInfo, &remove, sizeof(remove)))
+                hr = HRESULT_FROM_WIN32(GetLastError());
+        }
         CloseHandle(reservation);
-        if (FAILED(hr)) DeleteFileW(file.c_str());
         return hr;
     }
     return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
@@ -97,14 +102,14 @@ HRESULT SaveShortcut(IShellLinkW* link, const std::wstring& dir, const std::wstr
 } // namespace
 
 bool IsShortcutFileSystemPath(const std::wstring& input) {
+    if (input.find(L'\0') != input.npos) return false;
     const auto value = path::StripExtendedPathPrefix(input);
     if (value.starts_with(L"\\\\.\\") || value.starts_with(L"\\\\?\\")) return false;
-    if (value.size() >= 3 && ((value[0] >= L'A' && value[0] <= L'Z') ||
-        (value[0] >= L'a' && value[0] <= L'z')) && value[1] == L':' &&
-        (value[2] == L'\\' || value[2] == L'/')) return true;
+    if (value.size() >= 3 && path::IsDriveRootPath(std::wstring_view(value).substr(0, 3))) return true;
     if (!value.starts_with(L"\\\\")) return false;
     const auto server_end = value.find(L'\\', 2);
-    return server_end != std::wstring::npos && server_end > 2 && server_end + 1 < value.size();
+    return server_end != std::wstring::npos && server_end > 2 && server_end + 1 < value.size() &&
+        value[server_end + 1] != L'\\';
 }
 
 bool CanCreateDropShortcuts(const std::vector<std::wstring>& sources, const std::wstring& destination) {
@@ -127,6 +132,10 @@ ShortcutDropResult CreateDropShortcuts(const std::vector<std::wstring>& sources,
         return result;
     }
     const auto dir = PlainPath(destination);
+    if (dir.empty()) {
+        Fail(result, destination, HRESULT_FROM_WIN32(ERROR_INVALID_NAME));
+        return result;
+    }
     const DWORD dir_attrs = GetFileAttributesW(NativePath(dir).c_str());
     if (dir_attrs == INVALID_FILE_ATTRIBUTES || !(dir_attrs & FILE_ATTRIBUTE_DIRECTORY)) {
         const DWORD error = dir_attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_DIRECTORY;
@@ -135,6 +144,10 @@ ShortcutDropResult CreateDropShortcuts(const std::vector<std::wstring>& sources,
     }
     for (const auto& source : sources) {
         const auto target = PlainPath(source);
+        if (target.empty()) {
+            Fail(result, source, HRESULT_FROM_WIN32(ERROR_INVALID_NAME));
+            continue;
+        }
         const DWORD attrs = GetFileAttributesW(NativePath(target).c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES) {
             Fail(result, source, HRESULT_FROM_WIN32(GetLastError()));
@@ -143,13 +156,8 @@ ShortcutDropResult CreateDropShortcuts(const std::vector<std::wstring>& sources,
         Microsoft::WRL::ComPtr<IShellLinkW> link;
         HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link));
         if (SUCCEEDED(hr)) hr = link->SetPath(target.c_str());
-        if (SUCCEEDED(hr) && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-            const auto separator = target.find_last_of(L'\\');
-            if (separator != std::wstring::npos) {
-                const auto parent = target.substr(0, separator == 2 ? 3 : separator);
-                link->SetWorkingDirectory(parent.c_str());
-            }
-        }
+        if (SUCCEEDED(hr) && !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+            hr = link->SetWorkingDirectory(path::ParentDirectory(target).c_str());
         if (SUCCEEDED(hr)) hr = SaveShortcut(link.Get(), dir, ShortcutName(target, name_format));
         if (SUCCEEDED(hr)) ++result.created;
         else Fail(result, source, hr);

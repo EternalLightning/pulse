@@ -6,7 +6,7 @@
 #pragma once
 #include "app_model.h"
 #include "../fs/fs_enum.h"
-#include "../common/path_utils.h"
+#include "../common/file_name.h"
 
 namespace pulse {
 struct AppState;
@@ -25,12 +25,12 @@ inline bool FolderActionSelection(const app::Tab* tab, bool dissolve) {
         const auto& entry = tab->EntryAt(static_cast<size_t>(index));
         if (entry.change_record_only || !entry.recycle_path.empty() ||
             (dissolve && (!entry.is_dir || entry.is_reparse))) return false;
-        const auto full = entry.full_path.empty()
-            ? tab->current_path + (tab->current_path.ends_with(L"\\") ? L"" : L"\\") + entry.name
-            : entry.full_path;
-        if (fs::IsVirtualPath(full) || path::IsDriveRootPath(full) ||
-            !path::EqualInsensitive(path::StripExtendedPathPrefix(fs::ParentPath(full)),
-                path::StripExtendedPathPrefix(tab->current_path))) return false;
+        if (entry.full_path.empty()) {
+            if (!path::IsValidFileName(entry.name)) return false;
+        } else {
+            const auto full = path::StripExtendedPathPrefix(entry.full_path);
+            if (!path::IsValidFileName(path::RelativeDescendantPath(plain, full))) return false;
+        }
     }
     return true;
 }

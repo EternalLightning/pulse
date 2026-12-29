@@ -16,7 +16,9 @@
 #include <winioctl.h>
 #include <winternl.h>
 #include <algorithm>
+#include <chrono>
 #include <climits>
+#include <thread>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -92,6 +94,13 @@ public:
     }
 
     const std::vector<DestinationLinkImpact>& Impacts() const { return impacts_; }
+
+    bool ContainsDirectory(const FileIdentity& id) const {
+        return id.Valid() && std::any_of(snapshots_.begin(), snapshots_.end(), [&](const auto& item) {
+            const auto& snapshot = item.second;
+            return snapshot.directory && (snapshot.id == id || snapshot.resolved_id == id);
+        });
+    }
 
     bool CapturedReference(const std::wstring& path, FileObjectReference& reference) const {
         reference = {};
@@ -219,15 +228,6 @@ public:
         return handle;
     }
 
-    bool RefreshOwnedLeaf(const std::wstring& path, std::wstring& error) {
-        const auto parts = Components(path);
-        if (parts.empty()) return Fail(path, error);
-        Snapshot snapshot;
-        if (!Read(parts.back(), snapshot)) return Fail(path, error);
-        snapshots_[parts.back()] = std::move(snapshot);
-        return true;
-    }
-
     bool AdoptCreatedLeaf(const std::wstring& path, HANDLE handle, std::wstring& error) {
         const auto parts = Components(path);
         if (!handle || parts.empty()) return Fail(path, error);
@@ -248,7 +248,17 @@ public:
                                        &disposition, sizeof(disposition))) return Fail(path, error);
         ForgetLeaf(path);
         handle.reset();
-        return RefreshOwnedLeaf(path, error);
+        // Another open handle can delay removal. Never adopt a replacement
+        // at the same name or issue a second delete against that path.
+        for (int attempt = 0; ; ++attempt) {
+            if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                const auto code = GetLastError();
+                if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return true;
+                if (code != ERROR_ACCESS_DENIED && code != ERROR_SHARING_VIOLATION) return Fail(path, error);
+            }
+            if (attempt == 3) return Fail(path, error);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
     }
 
     static Handle CreateDirectoryLeaf(const std::wstring& path, bool reparse,
@@ -260,27 +270,27 @@ public:
         return Handle(handle);
     }
 
-    bool RenameLeaf(HANDLE handle, const std::wstring& destination) const {
-        const auto parts = Components(destination);
-        if (parts.size() < 2) { SetLastError(ERROR_INVALID_NAME); return false; }
-        auto parent_path = parts[parts.size() - 2];
+    HANDLE PinRenameDirectory(const std::wstring& directory) const {
+        const auto parts = Components(directory);
+        if (parts.empty()) { SetLastError(ERROR_INVALID_NAME); return nullptr; }
+        auto parent_path = parts.back();
         auto snapshot = snapshots_.find(parent_path);
         if (!leases_->handles.contains(parent_path) || snapshot == snapshots_.end()) {
-            SetLastError(ERROR_INVALID_HANDLE); return false;
+            SetLastError(ERROR_INVALID_HANDLE); return nullptr;
         }
         if (!snapshot->second.reparse.empty()) {
             // Keep the junction pinned and commit under its already admitted target.
             const auto resolved = Components(snapshot->second.resolved_path);
-            if (resolved.empty()) { SetLastError(ERROR_INVALID_NAME); return false; }
+            if (resolved.empty()) { SetLastError(ERROR_INVALID_NAME); return nullptr; }
             parent_path = resolved.back();
             snapshot = snapshots_.find(parent_path);
             if (!leases_->handles.contains(parent_path) || snapshot == snapshots_.end() ||
                 !snapshot->second.reparse.empty()) {
-                SetLastError(ERROR_INVALID_HANDLE); return false;
+                SetLastError(ERROR_INVALID_HANDLE); return nullptr;
             }
         }
         // Rename opens the target parent for adding a name. Permit that access
-        // only on this pinned object and commit relative to its handle. Ancestors
+        // only on this pinned object. Ancestors
         // retain their strict leases, and the next path admission repins this leaf.
         leases_->handles.erase(parent_path);
         const DWORD access = FILE_LIST_DIRECTORY | (created_directories_.contains(parent_path) ? FILE_WRITE_ATTRIBUTES : 0);
@@ -288,13 +298,21 @@ public:
             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         Snapshot current;
-        if (parent.get() == INVALID_HANDLE_VALUE) { parent.release(); return false; }
+        if (parent.get() == INVALID_HANDLE_VALUE) { parent.release(); return nullptr; }
         if (!parent || !Read(parent_path, current, parent.get()) || !Same(snapshot->second, current)) {
-            SetLastError(ERROR_FILE_INVALID); return false;
+            SetLastError(ERROR_FILE_INVALID); return nullptr;
         }
         const auto raw_parent = parent.get();
         leases_->handles[parent_path] = std::move(parent);
         leases_->commit_parents.insert(parent_path);
+        return raw_parent;
+    }
+
+    bool RenameLeaf(HANDLE handle, const std::wstring& destination) const {
+        const auto parts = Components(destination);
+        if (parts.size() < 2) { SetLastError(ERROR_INVALID_NAME); return false; }
+        const auto raw_parent = PinRenameDirectory(parts[parts.size() - 2]);
+        if (!raw_parent) return false;
         if (leases_->before_relative_rename) leases_->before_relative_rename(destination);
         return RenameHandle(handle, destination, raw_parent);
     }

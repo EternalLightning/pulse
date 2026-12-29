@@ -3,10 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
-// index_mft.h — Sequential NTFS $MFT reader (plan.md 阶段 2.5 C).
-// Names, parent FRN, directory flag, data size and last-write time from
-// STANDARD_INFORMATION + FILE_NAME + unnamed $DATA. Used instead of
-// FSCTL_ENUM_USN_DATA so size:/dm: work after an admin MFT build.
+// NTFS file layout pages and logical file records, including size and last-write time.
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -30,17 +27,20 @@ struct MftFile {
 enum class MftReadStatus { Complete, Failed, Cancelled, Capped };
 
 struct MftReadIo {
-    // Optional IO overrides permit read-failure fixtures without a live volume.
+    // Fixtures supply operations without opening a live volume.
     std::function<bool(NTFS_VOLUME_DATA_BUFFER&)> query;
-    std::function<bool(uint64_t, void*, DWORD)> read;
+    std::function<bool(uint64_t, NTFS_FILE_RECORD_OUTPUT_BUFFER&, DWORD, DWORD&)> record;
+    std::function<DWORD(const QUERY_FILE_LAYOUT_INPUT&, BYTE*, DWORD, DWORD&)> layout;
 };
 
 // Walk $MFT on an already-opened volume handle (FILE_READ_DATA).
-// `emit` returns false to stop. `progress` is invoked roughly every 50k records.
+// `emit` returns false to stop. `reset` discards a failed layout prefix before
+// restarting from logical records. Only Complete may publish the result.
 MftReadStatus EnumerateMft(HANDLE volume,
                   std::atomic<bool>* running,
                   const std::function<void(size_t)>& progress,
                   const std::function<bool(MftFile&&)>& emit,
+                  const std::function<void()>& reset,
                   const MftReadIo* io = nullptr);
 
 } // namespace pulse::index

@@ -45,8 +45,22 @@ void TestDuplicatePlan() {
     group.files.back().proof = group.files[group.keep_index].proof;
     const auto alias = app::BuildDuplicateBatch({&group, 1});
     Check(!alias || !ops::MatchesDuplicatePlan(*alias, plan), L"reject keeper identity under another path");
-    plan.targets.pop_back();
+
+    auto& other = batch->groups.emplace_back();
+    other.keeper = batch->groups.front().extras.front();
+    other.keeper.path = L"other-keeper";
+    auto& extra = other.extras.emplace_back(batch->groups.front().extras.back());
+    extra.path = L"other-extra";
+    extra.identity.value.VolumeSerialNumber = 1;
+    other.keeper.identity.value.VolumeSerialNumber = 1;
     Check(!ops::MatchesDuplicatePlan(*batch, plan), L"reject an incomplete recycle plan");
+    plan.targets.push_back({extra.path, {extra.path}, ops::DeleteDisposition::RecycleRequested, {}});
+    Check(ops::MatchesDuplicatePlan(*batch, plan), L"allow the same file IDs on distinct volumes");
+    other.keeper.identity.value.VolumeSerialNumber = 0;
+    Check(!ops::MatchesDuplicatePlan(*batch, plan), L"reject a target aliasing a later group's keeper");
+    other.keeper.identity.value.VolumeSerialNumber = 1;
+    extra.identity = batch->groups.front().extras.back().identity;
+    Check(!ops::MatchesDuplicatePlan(*batch, plan), L"reject two targets naming the same file object");
 }
 
 } // namespace

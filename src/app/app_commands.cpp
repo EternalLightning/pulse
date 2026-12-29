@@ -2605,6 +2605,7 @@ void HandleQuickPreviewCommand(AppState& s, ui::QuickPreviewAction action, bool 
         const std::wstring root = IsRecycleTab(tab) ? entry.recycle_path : shown.path;
         if (root.empty()) return;
         request.sources = {root};
+        request.delete_identities = {entry.identity};
         request.delete_targets.push_back({shown.path, {root}, IsRecycleTab(tab)});
         const auto vm = BuildVm(s);
         const uint64_t task = s.ops.Submit(std::move(request));

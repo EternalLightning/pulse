@@ -151,6 +151,7 @@ public:
 
             cancel_.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
             if (!cancel_) return ShowNative(owner);
+            has_file_types_ = !std::get<wire::Request>(request->body).filters.empty();
             bridge_result_ = true;
             const auto response = services_.run_bridge ? services_.run_bridge(*request, owner, cancel_.Get()) :
                 wire::RunPickerClient(services_.executable, *request, owner, cancel_.Get(), on_event);
@@ -222,9 +223,11 @@ public:
         if (!index) return E_POINTER;
         if (!OnThread()) return RPC_E_WRONG_THREAD;
         if (!bridge_result_) return native_->GetFileTypeIndex(index);
-        if (event_) { *index = event_->filter_index + 1; return S_OK; }
-        *index = result_index_;
-        return item_ ? S_OK : E_UNEXPECTED;
+        // The wire index is zero-based. COM reserves zero for dialogs without file types.
+        *index = 0;
+        if (!event_ && !item_) return E_UNEXPECTED;
+        if (has_file_types_) *index = (event_ ? event_->filter_index : result_index_) + 1;
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Advise(IFileDialogEvents* sink, DWORD* cookie) override {
         if (!OnThread()) return RPC_E_WRONG_THREAD;
@@ -735,7 +738,7 @@ private:
             filename_ = paths.front().substr(separator == std::wstring::npos ? 0 : separator + 1);
         }
         result_count_ = paths.size();
-        result_index_ = result.filter_index + 1;
+        result_index_ = result.filter_index;
         item_ = std::move(first);
         items_ = std::move(items);
         return S_OK;
@@ -789,6 +792,7 @@ private:
     ComPtr<IShellItemArray> items_;
     std::wstring filename_;
     size_t result_count_ = 0;
+    bool has_file_types_ = false;
     UINT result_index_ = 0;
 };
 } // namespace

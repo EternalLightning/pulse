@@ -449,12 +449,17 @@ void DeleteSelected(AppState& s, bool permanent) {
         s.ops.Submit(std::move(req));
         return;
     }
-    std::vector<std::wstring> paths = SelectedFullPaths(*tab);
-    if (paths.empty() || std::any_of(paths.begin(), paths.end(), path::IsDriveRootPath)) return;
     ops::OpRequest req;
     req.type = permanent ? ops::OpType::RealDelete : ops::OpType::RecycleDelete;
-    req.sources = std::move(paths);
-    s.ops.Submit(std::move(req));
+    req.sources = SelectedFullPaths(*tab, &req.delete_identities);
+    if (req.sources.empty() || std::any_of(req.sources.begin(), req.sources.end(), path::IsDriveRootPath)) return;
+    bool conflict = false;
+    s.ops.Submit(std::move(req), &conflict);
+    if (conflict) {
+        s.notification_toast.ShowError(s.hwnd, l10n::Get(l10n::StringId::OpDeleteFailed),
+            l10n::Pick(L"该项目已有另一种删除任务。请先在操作中心查看进度。",
+                       L"A different delete action is pending for this item. Check the operation center first."));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -606,6 +611,15 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
     };
     auto name_conflict = s.ops.TakeNameConflict();
     const ops::OpStatus status = s.ops.Status(s.operationPinnedByUser ? s.operationUiTaskId : 0);
+    // A fast failure can reach the window before its first active snapshot.
+    if ((status.active || status.phase == ops::OpPhase::Failed) && status.task_id != s.operationUiTaskId) {
+        s.operationUiTaskId = status.task_id;
+        s.operationAutoShown = false;
+        s.operationPinnedByUser = false;
+        s.operationStartedAt = now;
+        s.operationFinishedAt = {};
+    }
+
     s.operationWindow->Update(status);
 
     if (name_conflict && !s.exit_requested && IsWindowVisible(s.hwnd)) {
@@ -633,14 +647,6 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
         s.ops.IsElevationFailureCurrent(status.task_id))) {
         if (s.operationWindow->IsVisible()) s.operationWindow->Hide();
         return;
-    }
-
-    if (status.active && status.task_id != s.operationUiTaskId) {
-        s.operationUiTaskId = status.task_id;
-        s.operationAutoShown = false;
-        s.operationPinnedByUser = false;
-        s.operationStartedAt = now;
-        s.operationFinishedAt = {};
     }
 
     if (allow_conflict_dialog) {

@@ -24,6 +24,8 @@ bool TransferLayoutTab(AppState& source, size_t index, AppState& destination,
 bool TransferPane(AppState& source, size_t pane_index, AppState& destination,
                   size_t source_layout_index = static_cast<size_t>(-1),
                   bool replace_destination_starter = false);
+bool CanSplitLayoutTabs(const AppState& state, size_t source, size_t target);
+bool SplitLayoutTabs(AppState& state, size_t source, size_t target, bool stacked);
 bool TransferLayoutTabIntoPaneArea(AppState& source, size_t index, AppState& destination);
 bool TryTransferLayoutTabAtScreenPoint(AppState& source, size_t index, POINT screen_point);
 bool TryMergeWindowAtScreenPoint(AppState& source, POINT screen_point);

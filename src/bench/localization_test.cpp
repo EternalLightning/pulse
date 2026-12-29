@@ -300,7 +300,7 @@ int main(int argc, char** argv) {
                      Get(StringId::KindCustom) == L"\u6307\u5b9a\u6269\u5c55\u540d" &&
                      Get(StringId::OpEmptying) == L"\u6b63\u5728\u6e05\u7a7a\u56de\u6536\u7ad9" &&
                      Get(StringId::StatusHintIdle) ==
-                         L"空格 预览    Ctrl+F 筛选    Ctrl+K 搜索" &&
+                         L"Ctrl+F 筛选    Ctrl+K 搜索" &&
                      Get(StringId::SettingsShowPerformance) ==
                          L"\u5728\u72b6\u6001\u680f\u663e\u793a\u6027\u80fd");
     SetLanguage(L"en-US");
@@ -336,7 +336,7 @@ int main(int argc, char** argv) {
                      Get(StringId::OpEmptying) == L"Emptying Recycle Bin" &&
                      Get(StringId::OpPause) == L"Pause" &&
                      Get(StringId::StatusHintIdle) ==
-                         L"Space Preview    Ctrl+F Filter    Ctrl+K Search" &&
+                         L"Ctrl+F Filter    Ctrl+K Search" &&
                      Get(StringId::SettingsShowPerformance) ==
                          L"Show performance in the status bar");
     passed &= Report("stable language identifiers",

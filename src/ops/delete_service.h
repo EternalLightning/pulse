@@ -34,6 +34,8 @@ struct DeletePlan {
     size_t duplicate_groups = 0;
     uint64_t duplicate_bytes = 0;
     std::wstring duplicate_skipped;
+    bool review_queued_selection = false;
+    bool review_folder_contents = false;
 };
 
 struct DeleteConfirmation {

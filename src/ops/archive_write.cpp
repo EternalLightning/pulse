@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../common/path_parent.h"
 #include "archive_tool.h"
 #include "destination_guard.h"
 #include "../common/file_operation_error.h"
@@ -185,7 +186,7 @@ ArchiveWriteResult Publish(const fs::path& staged, const fs::path& destination, 
     if (Cancelled(cancel)) return WriteError(cancel);
     if (split) {
         std::vector<std::pair<fs::path, fs::path>> parts;
-        for (const auto& file : fs::directory_iterator(staged.parent_path())) {
+        for (const auto& file : fs::directory_iterator(pulse::path::ParentDirectory(staged))) {
             if (file.path().stem() == staged.filename()) {
                 const fs::path target = destination.wstring() + file.path().extension().wstring();
                 if (fs::exists(target)) return WriteError(cancel, WinError(ERROR_FILE_EXISTS, target));
@@ -221,7 +222,7 @@ ArchiveWriteResult Publish(const fs::path& staged, const fs::path& destination, 
                 (error != ERROR_ACCESS_DENIED || !fs::exists(target))))
             return WriteError(cancel, WinError(error, target));
         if (Cancelled(cancel)) return WriteError(cancel);
-        target = destination.parent_path() / NumberedName(destination.filename(), index);
+        target = pulse::path::ParentDirectory(destination) / NumberedName(destination.filename(), index);
     }
 }
 } // namespace
@@ -285,7 +286,7 @@ ArchiveWriteResult CreateArchive(const std::wstring& path, const std::vector<std
     try {
         if (Cancelled(cancel) || sources.empty() || !ValidOptions(options)) return WriteError(cancel);
         const auto destination = fs::absolute(path).lexically_normal();
-        const auto parent = destination.parent_path();
+        const auto parent = pulse::path::ParentDirectory(destination);
         const auto expected_extension = options.format == ArchiveFormat::Zip ? L".zip" : L".7z";
         if (!Equal(destination.extension().wstring(), expected_extension) ||
             !IsSafeArchiveMember(destination.filename().wstring())) return WriteError(cancel);
@@ -299,9 +300,9 @@ ArchiveWriteResult CreateArchive(const std::wstring& path, const std::vector<std
         Stage stage;
         if (!stage.Create(parent)) return WriteError(cancel, WinError(GetLastError(), parent));
         const bool common_parent = std::ranges::all_of(inputs, [&](const auto& input) {
-            return Equal(input.parent_path().wstring(), inputs.front().parent_path().wstring());
+            return Equal(pulse::path::ParentDirectory(input).wstring(), pulse::path::ParentDirectory(inputs.front()).wstring());
         });
-        const auto input_dir = common_parent ? inputs.front().parent_path() : stage.path / L"input";
+        const auto input_dir = common_parent ? pulse::path::ParentDirectory(inputs.front()) : stage.path / L"input";
         if (!common_parent) fs::create_directory(input_dir);
         std::vector<std::wstring> names;
         std::wstring error;
@@ -355,12 +356,11 @@ ArchiveWriteResult EditArchive(const std::wstring& path, const std::wstring& pre
         if (listing.password_state != ArchivePasswordState::NotRequired)
             return WriteError(cancel, Pick(L"此加密压缩包只能读取。", L"This encrypted archive is read-only."));
         Stage stage;
-        const auto parent = original.parent_path();
+        const auto parent = pulse::path::ParentDirectory(original);
         if (!stage.Create(parent)) return WriteError(cancel, WinError(GetLastError(), parent));
         const auto staged = stage.path / original.filename();
         const auto input_dir = stage.path / L"input";
         std::vector<std::wstring> members;
-        std::vector<std::wstring> remove_roots;
         std::set<std::wstring> delete_names;
         for (const auto& name : deletions) {
             if (!name.starts_with(prefix) || !IsSafeArchiveMember(name)) return WriteError(cancel);
@@ -389,8 +389,23 @@ ArchiveWriteResult EditArchive(const std::wstring& path, const std::wstring& pre
                 if (!addition.collision)
                     return WriteError(cancel, Pick(L"包内出现了新的同名项目。请刷新后重试。", L"A new name conflict appeared. Refresh the archive and try again."));
                 if (*addition.collision == ArchiveCollision::Skip) continue;
-                if (*addition.collision == ArchiveCollision::Replace) remove_roots.push_back(member);
-                else {
+                if (*addition.collision == ArchiveCollision::Replace) {
+                    // The prompt covers one immediate child, including an implicit
+                    // folder. Never extend that authority to a case variant.
+                    std::wstring_view root;
+                    for (const auto& entry : listing.entries) {
+                        if (!InTree(entry.path, member)) continue;
+                        const std::wstring_view child(entry.path.data(),
+                            member.size() + (entry.path.size() > member.size() ? 1 : 0));
+                        if (!child.starts_with(prefix) || (!root.empty() && root != child) ||
+                            !delete_names.insert(entry.path).second)
+                            return WriteError(cancel, Pick(
+                                L"无法唯一确定要替换的包内项目。请检查重名项和路径大小写，或将新项目改名后再添加。\n",
+                                L"Cannot identify a single archive item to replace. Check duplicate names and path casing, or rename the new item.\n") +
+                                member);
+                        root = child;
+                    }
+                } else {
                     for (unsigned suffix = 2; occupied(member) || queued(member); ++suffix)
                         member = prefix + NumberedName(source.filename(), suffix);
                 }
@@ -399,14 +414,10 @@ ArchiveWriteResult EditArchive(const std::wstring& path, const std::wstring& pre
                 return WriteError(cancel, Pick(L"所选项目包含同名文件或文件夹。", L"The selection contains duplicate names."));
             if (!IsSafeArchiveMember(member)) return WriteError(cancel);
             const auto target = input_dir / fs::path(member);
-            fs::create_directories(target.parent_path());
+            fs::create_directories(pulse::path::ParentDirectory(target));
             std::wstring error;
             if (!PrepareInput(source, target, cancel, error)) return WriteError(cancel, std::move(error));
             members.push_back(std::move(member));
-        }
-        for (const auto& entry : listing.entries) {
-            if (std::ranges::any_of(remove_roots, [&](const auto& root) { return InTree(entry.path, root); }))
-                delete_names.insert(entry.path);
         }
         if (members.empty() && delete_names.empty())
             return {{ArchiveOutcome::Success, 0, ArchivePasswordState::NotRequired, {}}, original.wstring()};

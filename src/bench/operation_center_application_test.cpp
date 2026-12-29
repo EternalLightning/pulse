@@ -5,6 +5,7 @@
 
 #include "../app/app_internal.h"
 #include "../ui/operation_center.h"
+#include "../ui/file_operation_dialog.h"
 #include "../ui/toolbar_layout.h"
 #include "../common/localization.h"
 #include "../common/windows_compat.h"
@@ -13,6 +14,51 @@
 #include <filesystem>
 #include <fstream>
 #include "../app/app_exit.h"
+
+namespace pulse::ops {
+struct TransferIntegrationProbe {
+    static void FailBeforeFirstUpdate(OpsManager& manager, uint64_t id) {
+        manager.SetStatus([&](OpStatus& status) {
+            status = {};
+            status.type = OpType::Copy;
+            status.task_id = id;
+            status.phase = OpPhase::Failed;
+            status.last_error = L"Fixture failure";
+        });
+    }
+};
+}
+
+int RunFastOperationFailureTest() {
+    using namespace pulse;
+    auto state = std::make_unique<AppState>();
+    auto& s = *state;
+    s.isolatedTest = true;
+    s.appPrefs.persist = s.searchHistory.persist = s.places.persist = false;
+    s.ops.SetJournalPaths({});
+    s.hwnd = CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"Operation failure fixture",
+        WS_OVERLAPPEDWINDOW, -20000, -20000, 800, 600, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!s.hwnd) return 2;
+    SetWindowLongPtrW(s.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&s));
+    ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
+    bool ok = true;
+    for (uint64_t id : {41u, 42u}) {
+        ops::TransferIntegrationProbe::FailBeforeFirstUpdate(s.ops, id);
+        UpdateOperationWindow(s, false);
+        if (!s.operationWindow || !s.operationWindow->IsVisible() || s.operationUiTaskId != id) {
+            ok = false;
+            break;
+        }
+        SendMessageW(s.operationWindow->Handle(), WM_CLOSE, 0, 0);
+        UpdateOperationWindow(s, false);
+        ok &= s.operationDismissedTaskId == id && !s.operationWindow->IsVisible();
+    }
+    s.operationWindow.reset();
+    DestroyWindow(s.hwnd);
+    s.hwnd = nullptr;
+    std::printf("[%s] Each fast failure shows once and stays dismissed on the next update\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
 
 int RunOperationCenterApplicationTest() {
     using namespace pulse;

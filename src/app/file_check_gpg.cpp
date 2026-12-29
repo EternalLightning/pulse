@@ -98,32 +98,44 @@ bool RunGpg(const std::filesystem::path& exe, const std::wstring& file, const st
     return false;
 }
 
-std::wstring VerificationResult(bool ok, const std::string& status, bool english) {
-    const auto has = [&](const char* tag) {
-        const std::string marker = std::string("[GNUPG:] ") + tag + " ";
-        return status.starts_with(marker) || status.find("\n" + marker) != std::string::npos;
-    };
-    if (has("BADSIG")) return english ? L"Signature mismatch." : L"签名与文件不匹配。";
-    if (has("NO_PUBKEY")) return english ? L"Missing public key." : L"缺少验签所需的公钥。";
-    if (has("EXPSIG") || has("EXPKEYSIG") || has("REVKEYSIG"))
-        return english ? L"Signature or key expired, or key revoked." : L"签名或密钥已过期，或密钥已吊销。";
-    if (!ok || !has("GOODSIG") || !has("VALIDSIG") || has("ERRSIG"))
-        return english ? L"Could not verify the detached signature." : L"无法验证分离签名。";
-    std::wstring result = english ? L"Valid signature. Confirm the signing key fingerprint independently."
-                                  : L"签名有效。请另行核对签名密钥指纹，确认签名者身份。";
-    constexpr std::string_view marker = "[GNUPG:] VALIDSIG ";
-    for (size_t pos = 0; (pos = status.find(marker, pos)) != std::string::npos;) {
-        pos += marker.size();
-        const auto end = status.find_first_not_of("0123456789ABCDEFabcdef", pos);
-        if (end != std::string::npos && end > pos) {
-            result += L"\r\n";
-            result.append(status.begin() + pos, status.begin() + end);
+} // namespace
+
+std::wstring FileCheckVerificationResult(bool ok, std::string_view status, bool english) {
+    bool good = false, missing = false, expired = false;
+    std::wstring fingerprints;
+    constexpr std::string_view marker = "[GNUPG:] ";
+    while (!status.empty()) {
+        const auto end = status.find('\n');
+        auto line = status.substr(0, end);
+        status.remove_prefix(end == status.npos ? status.size() : end + 1);
+        if (!line.starts_with(marker)) continue;
+        line.remove_prefix(marker.size());
+        const auto split = line.find(' ');
+        if (split == line.npos) continue;
+        const auto tag = line.substr(0, split);
+        if (tag == "BADSIG") return english ? L"Signature mismatch." : L"签名与文件不匹配。";
+        if (tag == "NO_PUBKEY") missing = true;
+        else if (tag == "EXPSIG" || tag == "EXPKEYSIG" || tag == "REVKEYSIG") expired = true;
+        else if (tag == "ERRSIG") ok = false;
+        else if (tag == "GOODSIG") good = true;
+        if (tag != "VALIDSIG") continue;
+        line.remove_prefix(split + 1);
+        const auto fingerprint = line.substr(0, line.find(' '));
+        if ((fingerprint.size() != 32 && fingerprint.size() != 40 && fingerprint.size() != 64) ||
+            fingerprint.find_first_not_of("0123456789ABCDEFabcdef") != line.npos)
+            ok = false;
+        else {
+            fingerprints += L"\r\n";
+            fingerprints.append(fingerprint.begin(), fingerprint.end());
         }
     }
-    return result;
+    if (missing) return english ? L"Missing public key." : L"缺少验签所需的公钥。";
+    if (expired) return english ? L"Signature or key expired, or key revoked." : L"签名或密钥已过期，或密钥已吊销。";
+    if (!ok || !good || fingerprints.empty())
+        return english ? L"Could not verify the detached signature." : L"无法验证分离签名。";
+    return (english ? L"Valid signature. Confirm the signing key fingerprint independently."
+                    : L"签名有效。请另行核对签名密钥指纹，确认签名者身份。") + fingerprints;
 }
-
-} // namespace
 
 std::wstring RunFileCheckGpg(const std::wstring& file, const std::wstring& signature,
     bool sign, bool english, const std::atomic_bool& cancel) {
@@ -140,7 +152,7 @@ std::wstring RunFileCheckGpg(const std::wstring& file, const std::wstring& signa
     std::string output;
     const bool ok = RunGpg(exe, file, signature, sign, cancel, output);
     if (cancel) return cancelled;
-    if (!sign) return VerificationResult(ok, output, english);
+    if (!sign) return FileCheckVerificationResult(ok, output, english);
     if (!ok || !output.starts_with("-----BEGIN PGP SIGNATURE-----"))
         return english ? L"Signing failed. Check the file and your default GnuPG secret key."
                        : L"签名失败，请检查文件和 GnuPG 默认私钥。";
@@ -151,7 +163,7 @@ std::wstring RunFileCheckGpg(const std::wstring& file, const std::wstring& signa
     if (target.value != INVALID_HANDLE_VALUE) {
         DWORD written = 0;
         if (WriteFile(target.value, output.data(), static_cast<DWORD>(output.size()), &written, nullptr)
-            && written == output.size() && !cancel)
+            && written == output.size() && FlushFileBuffers(target.value) && !cancel)
             return (english ? L"Signature saved to " : L"签名已保存至 ") + signature;
         FILE_DISPOSITION_INFO disposition{TRUE};
         SetFileInformationByHandle(target.value, FileDispositionInfo, &disposition, sizeof(disposition));

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "file_picker_dialog.h"
+#include <string_view>
 
 namespace pulse::ui {
 
@@ -35,6 +36,9 @@ struct SaveTargetResult {
     bool target_exists = false;
     bool read_only = false; // independent of overwrite confirmation and caller policy
 };
+
+// Split an absolute path before applying save defaults. A root has no filename.
+bool SetSaveTargetPath(std::wstring_view path, SaveTargetRequest& request);
 
 // No filesystem access. Supports ordinary drive/UNC paths and explicit extensions.
 // Complex wildcard patterns and trailing dot/space semantics require native fallback.

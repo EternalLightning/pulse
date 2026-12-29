@@ -3,6 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
+#include "../common/path_parent.h"
 #include "file_lock_owner.h"
 #include "../common/file_operation_error.h"
 #include <restartmanager.h>
@@ -33,9 +34,8 @@ std::wstring Leaf(const std::wstring& path) {
     const auto slash = path.find_last_of(L"\\/");
     return path.substr(slash == std::wstring::npos ? 0 : slash + 1);
 }
-std::wstring Parent(const std::wstring& path) {
-    const auto slash = path.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash);
+std::wstring Parent(const std::wstring& name) {
+    return path::ParentDirectory(name).wstring();
 }
 std::wstring Image(HANDLE process) {
     std::wstring value(32768, L'\0');

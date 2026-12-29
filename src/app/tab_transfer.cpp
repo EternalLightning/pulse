@@ -297,6 +297,42 @@ bool TransferPane(AppState& source, size_t pane_index, AppState& destination,
     return true;
 }
 
+bool CanSplitLayoutTabs(const AppState& state, size_t source, size_t target) {
+    const auto& items = state.window_tabs.items;
+    if (source == target || source >= items.size() || target >= items.size()) return false;
+    const auto single = [](const auto& tab) {
+        return tab && tab->panes.size() == 1 && tab->FocusedPane() &&
+            !IsSettingsTab(tab->FocusedPane()->ActiveTab());
+    };
+    // The source layout is consumed. Keep pinned tabs and live terminals intact.
+    return single(items[source]) && single(items[target]) && !items[source]->pinned &&
+        !items[source]->terminal;
+}
+
+bool SplitLayoutTabs(AppState& state, size_t source, size_t target, bool stacked) {
+    if (!CanSplitLayoutTabs(state, source, target)) return false;
+    auto& tabs = state.window_tabs;
+    auto& incoming = *tabs.items[source];
+    auto& layout = *tabs.items[target];
+    RememberLayoutFocus(state);
+    ReleaseTransferredLayoutInteraction(state, incoming);
+    const int old_group = incoming.tab_group;
+    layout.panes.push_back(std::move(incoming.panes.front()));
+    layout.layout = stacked ? app::LayoutPreset::TwoHorizontal : app::LayoutPreset::TwoVertical;
+    layout.focused_index = 1;
+    layout.target_index = -1;
+    app::RebuildLayoutRoot(layout);
+    tabs.items.erase(tabs.items.begin() + static_cast<ptrdiff_t>(source));
+    tabs.active = source < target ? target - 1 : target;
+    if (old_group && std::none_of(tabs.items.begin(), tabs.items.end(),
+            [=](const auto& tab) { return tab->tab_group == old_group; }))
+        std::erase_if(tabs.tab_groups, [=](const auto& group) { return group.id == old_group; });
+    BindCurrentLayout(state);
+    RevalidateVisibleFolders(state);
+    InvalidateRect(state.hwnd, nullptr, FALSE);
+    return true;
+}
+
 bool TransferLayoutTabIntoPaneArea(AppState& source, size_t index, AppState& destination) {
     if (&source == &destination || index >= source.window_tabs.items.size()) return false;
     app::LayoutTab* incoming = source.window_tabs.items[index].get();

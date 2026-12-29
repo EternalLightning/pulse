@@ -641,18 +641,19 @@ bool Compositor::CaptureFrame() {
     return true;
 }
 
-void Compositor::Present() {
+bool Compositor::Present() {
     animation_frames_paused_ = true;
-    if (device_lost_ || !swapChain_.get()) return;
+    if (device_lost_ || !swapChain_.get()) return false;
     if (hwnd_) UpdateTextRenderingParams(
         MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST));
     HRESULT hr = swapChain_->Present(1, 0);
     if (FAILED(hr)) {
         if (IsDeviceLost(hr)) NotifyDeviceLost(hr);
-        return;
+        return false;
     }
     // OCCLUDED is a success status, but does not pace the animation loop.
     const bool presented = hr == S_OK;
+    const bool occluded = hr == DXGI_STATUS_OCCLUDED;
     if (compositionDevice_.get()) {
         if (show_transition_pending_ && opacityEffect_.get()) {
             show_transition_pending_ = false;
@@ -676,6 +677,7 @@ void Compositor::Present() {
         if (FAILED(hr) && IsDeviceLost(hr)) NotifyDeviceLost(hr);
     }
     animation_frames_paused_ = !presented || FAILED(hr);
+    return (presented || occluded) && SUCCEEDED(hr);
 }
 
 void Compositor::NotifyDeviceLost(HRESULT) {

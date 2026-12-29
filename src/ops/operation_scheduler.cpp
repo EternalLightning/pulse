@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pulse project; see LICENSE and NOTICE for licensing and attribution.
 
+#include "../common/path_parent.h"
 #include "ops_manager.h"
 #include <objbase.h>
 #include "../common/file_name.h"
@@ -77,7 +78,7 @@ std::optional<Footprint> Inspect(const OpRequest& request, bool active) {
         if (request.type == OpType::Rename) {
             // A collision prompt can revise the leaf. Reserve the whole
             // parent, and never schedule a known replacement out of order.
-            const auto parent = std::filesystem::path(input).parent_path();
+            const auto parent = pulse::path::ParentDirectory(input);
             const auto target = parent / request.new_name;
             if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES ||
                 GetLastError() != ERROR_FILE_NOT_FOUND) return {};
@@ -88,7 +89,7 @@ std::optional<Footprint> Inspect(const OpRequest& request, bool active) {
         return result;
     }
     const bool copying = request.type == OpType::Copy;
-    const auto dir = copying ? request.dest_dir : std::filesystem::path(request.sources.front()).parent_path().wstring();
+    const auto dir = copying ? request.dest_dir : pulse::path::ParentDirectory(request.sources.front()).wstring();
     BY_HANDLE_FILE_INFORMATION info{};
     auto destination = Resolve(dir, result, info);
     if (destination.empty() || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return {};
@@ -236,7 +237,7 @@ void OpsManager::SchedulerThread() {
         ++schedule_revision_;
         if (item.req.type != OpType::Copy) {
             lock.unlock();
-            PersistJournal();
+            if (!RecordOperationStart(item)) continue;
             CreateDuringCopy(std::move(item));
         } else {
             if (active_item_ && active_item_->req.type == OpType::Copy) {
@@ -258,7 +259,7 @@ void OpsManager::SchedulerThread() {
                 copy.ui_hwnd_.store(ui_hwnd_.load());
             }
             lock.unlock();
-            PersistJournal();
+            if (!RecordOperationStart(item)) continue;
             if (!copy.shell_owner_) copy.StartShellClient();
             copy.ExecuteFileOperation(item);
             CompleteParallelCopy(copy);

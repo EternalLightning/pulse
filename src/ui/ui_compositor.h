@@ -71,7 +71,8 @@ public:
     const std::wstring& InitializationError() const { return initialization_error_; }
     void Shutdown();
     void Resize(int width, int height);
-    void Present();
+    // An occluded frame can complete successfully without pacing another animation frame.
+    bool Present();
     HANDLE FrameLatencyWaitableObject() const { return device_lost_ ? nullptr : frame_latency_waitable_; }
     bool WaitableFramePacingEnabled() const { return FrameLatencyWaitableObject() != nullptr; }
     void DisableFrameLatencyWait();

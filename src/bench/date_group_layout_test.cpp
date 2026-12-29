@@ -28,6 +28,22 @@ FILETIME LocalDate(WORD year, WORD month, WORD day) {
 
 int main() {
     using namespace pulse;
+    for (float scale : {1.0f, 1.5f, 2.0f, 2.5f, 3.0f}) {
+        for (float width : {100.0f, 800.0f}) {
+            const auto bounds = D2D1::RectF(0, 0, width * scale, 600 * scale);
+            const ui::ViewLayout large(ui::ViewMode::LargeIcons, bounds, 2, 0, 0, scale);
+            const ui::ViewLayout extra(ui::ViewMode::ExtraLargeIcons, bounds, 2, 0, 0, scale);
+            const auto normal = large.IconRect(0);
+            const auto icon = extra.IconRect(0);
+            const float delta = (icon.right - icon.left) - (normal.right - normal.left);
+            if (delta < 0 || (width > 100 && delta == 0) || icon.left < 0 ||
+                icon.right > bounds.right || icon.bottom > extra.NameRect(0).top) {
+                std::printf("[FAIL] Extra large icon bounds at %.0f%% and %.0f DIP\n", scale * 100, width);
+                return 1;
+            }
+        }
+    }
+    std::printf("[PASS] Extra large icons retain their size ordering and fit narrow panes\n");
     bool gutters = true;
     for (const float scale : {1.0f, 1.5f, 2.0f}) {
         const auto bounds = D2D1::RectF(0, 0, 500 * scale, 205 * scale);

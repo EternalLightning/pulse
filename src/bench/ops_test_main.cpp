@@ -9,6 +9,7 @@
 // -> IFileOperation. All file operations are confined to
 // bench_data/opstest (created/cleaned by this test). Prints one PASS/FAIL
 // line per check; exit code 0 iff all checks pass.
+#include "../common/path_parent.h"
 #include "../ops/ops_manager.h"
 #include "../common/localization.h"
 #include "../ops/delete_operation.h"
@@ -685,8 +686,14 @@ ops::OpStatus RunLinkOp(ops::OpRequest req, bool accept, bool all,
                 g_ops.ResolveConflict(token, accept ? ops::ConflictChoice::Continue
                     : ops::ConflictChoice::Cancel, all);
             } else {
-                ++conflict_count;
-                g_ops.ResolveConflict(token, ops::ConflictChoice::Replace, false);
+                if (pending->rows.empty()) {
+                    ++conflict_count;
+                    g_ops.ResolveConflict(token, ops::ConflictChoice::Replace, false);
+                } else {
+                    std::vector<ops::ConflictResolution> choices;
+                    for (const auto& row : pending->rows) choices.push_back({row.row_id, ops::ConflictChoice::Replace});
+                    if (g_ops.ResolveConflicts(token, choices)) conflict_count += choices.size();
+                }
             }
         }
         Sleep(1);
@@ -776,8 +783,9 @@ int RunReviewRegressions(const std::wstring& filter) {
         const auto link = leaf_root + L"\\junction";
         Check(MakeJunction(link, actual), L"create isolated reparse child fixture");
         status = RunOp(SimpleOp(ops::OpType::Copy, {leaf_root.c_str()}, dst.c_str()));
+        const auto nested_attributes = GetFileAttributesW((dst + L"\\with-link\\junction").c_str());
         Check(status.phase == ops::OpPhase::Completed && status.total_items == 2 &&
-            (GetFileAttributesW((dst + L"\\with-link\\junction").c_str()) & FILE_ATTRIBUTE_REPARSE_POINT),
+            nested_attributes != INVALID_FILE_ATTRIBUTES && (nested_attributes & FILE_ATTRIBUTE_REPARSE_POINT),
             L"transfer treats nested junction as leaf without adding target file to plan");
         RemoveDirectoryW((dst + L"\\with-link\\junction").c_str()); RemoveDirectoryW(link.c_str());
         g_ops.UndoFromJson(L"[]");
@@ -895,8 +903,9 @@ int RunReviewRegressions(const std::wstring& filter) {
         MakeFile(reparse_actual + L"\\must-not-enumerate.txt", old_data, sizeof(old_data));
         Check(MakeJunction(reparse_source, reparse_actual), L"create source junction fixture");
         status = RunLinkOp(SimpleOp(ops::OpType::Copy, {reparse_source.c_str()}, dst.c_str()), true, false);
-        Check(status.last_error.empty() && (GetFileAttributesW((dst + L"\\source-junction").c_str()) &
-              FILE_ATTRIBUTE_REPARSE_POINT), L"source junction copy creates owned reparse placeholder");
+        const auto source_attributes = GetFileAttributesW((dst + L"\\source-junction").c_str());
+        Check(status.phase == ops::OpPhase::Completed && source_attributes != INVALID_FILE_ATTRIBUTES &&
+              (source_attributes & FILE_ATTRIBUTE_REPARSE_POINT), L"source junction copy creates owned reparse placeholder");
         RemoveDirectoryW((dst + L"\\source-junction").c_str());
         RemoveDirectoryW(reparse_source.c_str());
 
@@ -1161,6 +1170,15 @@ int RunNetworkIdentityRegressions() {
     return g_fail ? 1 : 0;
 }
 
+FileIdentity ListedIdentity(const std::wstring& file) {
+    const std::filesystem::path path(file);
+    std::vector<fs::DirEntry> rows;
+    if (fs::EnumerateDirectory(path.parent_path().wstring(), rows)) {
+        for (const auto& row : rows) if (row.name == path.filename().native()) return row.identity;
+    }
+    return {};
+}
+
 int RunSchedulerFixture(bool fail_cleanup, bool routing_only) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const auto suffix = L"pulse-schedule-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -1257,6 +1275,18 @@ int RunSchedulerFixture(bool fail_cleanup, bool routing_only) {
             g_ops.ResolveDeleteConfirmation(confirmation->token, false);
         Check(wait([&] { return FinishedTask(id).has_value(); }) && !FinishedTask(waiting) &&
             Exists(first) && Exists(file), L"rejecting deletion leaves both files intact");
+        const auto unverified = g_ops.Submit(SimpleOp(OpType::RecycleDelete, {other.c_str()}));
+        Check(wait([&] {
+            const auto review = g_ops.PendingDeleteConfirmation();
+            return review && review->plan.task_id == unverified && review->plan.review_queued_selection &&
+                review->plan.targets.size() == 1 && review->plan.targets.front().path == other &&
+                review->plan.targets.front().disposition == ops::DeleteDisposition::RecycleRequested;
+        }), L"queued selection without a reliable ID requires review without authorizing permanent delete");
+        if (const auto review = g_ops.PendingDeleteConfirmation())
+            g_ops.ResolveDeleteConfirmation(review->token, false);
+        Check(wait([&] { return FinishedTask(unverified).has_value(); }) &&
+            FinishedTask(unverified)->phase == ops::OpPhase::Cancelled && Exists(other),
+            L"declining review preserves the unverified item");
         g_ops.BeginShutdown();
         g_ops.Stop();
         Check(!g_ops.HasPendingFileOperations(), L"shutdown releases both workers and queued deletion");
@@ -1394,17 +1424,37 @@ int RunSchedulerFixture(bool fail_cleanup, bool routing_only) {
     Check(wait([] { return g_ops.PendingDeleteConfirmation().has_value(); }) &&
         g_ops.Status(folder_id).phase == ops::OpPhase::Paused && g_ops.Submit(permanent) == confirm_id,
         L"independent delete reaches confirmation once during paused folder copy");
+    bool conflict = false;
+    auto recycle_request = SimpleOp(ops::OpType::RecycleDelete, {outside.c_str()});
+    recycle_request.delete_identities = {ListedIdentity(outside)};
+    Check(!g_ops.Submit(recycle_request, &conflict) && conflict,
+        L"recycle cannot reuse an active permanent deletion or follow it silently");
     if (const auto confirmation = g_ops.PendingDeleteConfirmation())
         g_ops.ResolveDeleteConfirmation(confirmation->token, false);
     Check(wait([&] { return FinishedTask(confirm_id).has_value(); }) && Exists(outside),
         L"declining independent delete preserves the file");
     g_ops.SetUiWindow(nullptr);
     if (owner) DestroyWindow(owner);
-    const auto recycle = g_ops.Submit(SimpleOp(ops::OpType::RecycleDelete, {outside.c_str()}));
+    const auto recycle = g_ops.Submit(recycle_request);
     const bool recycled = recycle != confirm_id && wait([&] { return FinishedTask(recycle).has_value(); }) &&
         !Exists(outside) && FinishedTask(recycle)->phase == ops::OpPhase::Completed;
     Check(recycled && g_ops.Status(folder_id).phase == ops::OpPhase::Paused,
         L"sibling file recycled during paused folder copy");
+    const auto swapped = folder + L"\\swapped.bin", saved = root + L"\\old.bin";
+    Check(MakeFile(swapped, "old", 3), L"create queued deletion fixture");
+    auto pending = SimpleOp(ops::OpType::RecycleDelete, {swapped.c_str()});
+    pending.delete_identities = {ListedIdentity(swapped)};
+    FileIdentity original;
+    Check(ReadPathFileIdentity(swapped, original) && original.Valid() && pending.delete_identities[0] == original,
+        L"directory listing supplies the volume and file ID before deletion");
+    const auto queued = g_ops.Submit(pending);
+    conflict = false;
+    Check(queued && g_ops.Submit(pending) == queued &&
+        !g_ops.Submit(SimpleOp(ops::OpType::RealDelete, {swapped.c_str()}), &conflict) && conflict,
+        L"queued recycle coalesces only the same intent and rejects permanent delete");
+    Check(MoveFileW(swapped.c_str(), saved.c_str()) && MakeFile(swapped, "new", 3),
+        L"replace a queued source with a same-size namesake");
+    const auto replacement_hash = FileHash(swapped);
     const auto remove = SimpleOp(ops::OpType::RealDelete, {inside.c_str()});
     const auto deferred = g_ops.Submit(remove);
     Check(deferred && g_ops.Submit(remove) == deferred, L"repeated delete returns the queued task");
@@ -1412,6 +1462,11 @@ int RunSchedulerFixture(bool fail_cleanup, bool routing_only) {
     Check(!FinishedTask(deferred) && Exists(inside), L"source subtree deletion stays queued");
     Check(g_ops.CancelTask(folder_id) && wait([] { return !g_ops.HasPendingFileOperations(); }),
         L"cancelling folder copy releases pending delete");
+    const auto denied = FinishedTask(queued);
+    Check(denied && denied->phase == ops::OpPhase::Failed &&
+        denied->failure_hr == HRESULT_FROM_WIN32(ERROR_FILE_INVALID) && denied->failed_path == swapped &&
+        FileHash(swapped) == replacement_hash && Exists(saved) && FileHash(saved) != replacement_hash,
+        L"queued delete detects replacement, preserves both files and records no new undo");
     if (recycled) {
         Check(wait([] { return g_ops.CanUndo(); }) && g_ops.Undo() &&
             wait([&] { return Exists(outside) && !g_ops.HasPendingFileOperations(); }) && FileSize(outside) == 128,
@@ -1805,6 +1860,83 @@ int RunDeferredBatchRegressions(std::wstring_view mode) {
     return g_fail ? 1 : 0;
 }
 
+int CheckTransferParents() {
+    Check(pulse::path::ParentDirectory(LR"(\\?\E:\report.txt)") == LR"(\\?\E:\)",
+        L"move undo keeps the separator on an extended drive root");
+    Check(pulse::path::ParentDirectory(LR"(E:\report.txt)") == LR"(E:\)",
+        L"plain drive root stays absolute");
+    Check(pulse::path::ParentDirectory(LR"(\\?\E:\Downloads\report.txt)") == LR"(\\?\E:\Downloads)",
+        L"extended subdirectory stays unchanged");
+    Check(pulse::path::ParentDirectory(LR"(\\?\UNC\server\share\report.txt)") == LR"(\\?\UNC\server\share)",
+        L"extended UNC share stays unchanged");
+    for (const auto* root : {LR"(E:\)", LR"(\\?\E:\)", LR"(\\server\share)", LR"(\\?\UNC\server\share)"}) {
+        Check(pulse::path::ParentDirectory(root) == root, root);
+    }
+    const std::wstring volume = LR"(\\?\Volume{12345678-1234-1234-1234-123456789abc}\)";
+    Check(pulse::path::ParentDirectory(volume + L"file.txt").native() == volume &&
+        pulse::path::ParentDirectory(volume).native() == volume, L"volume GUID root keeps its separator");
+    const std::wstring deep = LR"(\\?\E:\)" + std::wstring(180, L'a') + L"\\" + std::wstring(120, L'b');
+    Check(pulse::path::ParentDirectory(deep + L"\\report.txt") == deep, L"long parent preserves prefix and components");
+    Check(pulse::path::ParentDirectory(LR"(\\?\E:\Downloads\)") == LR"(\\?\E:\)",
+        L"trailing separators do not turn a directory into its own parent");
+    Check(pulse::path::ParentDirectory(LR"(\\?\C:\..\report.txt)") == LR"(\\?\C:\..)",
+        L"extended literal components are not resolved");
+    return g_fail ? 1 : 0;
+}
+
+// Map only a new fixture directory, so the inverse targets a drive root
+// without ever putting test files in a real volume root.
+int RunRootMoveUndo() {
+    namespace disk = std::filesystem;
+    const auto dir = SandboxRoot() + L"-root-move-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64());
+    disk::create_directories(disk::path(dir).parent_path());
+    if (!disk::create_directory(dir)) return 2;
+    const auto mask = GetLogicalDrives();
+    std::wstring drive = L"Y:";
+    while (drive[0] >= L'G' && (mask & (1u << (drive[0] - L'A')))) --drive[0];
+    if (!mask || drive[0] < L'G' || !DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, drive.c_str(), dir.c_str())) {
+        disk::remove(dir);
+        return 2;
+    }
+    struct Fixture {
+        std::wstring drive, dir;
+        ~Fixture() {
+            g_ops.Stop();
+            DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
+                drive.c_str(), dir.c_str());
+            std::error_code ignored;
+            disk::remove_all(dir, ignored);
+        }
+    } fixture{drive, dir};
+    const auto root = L"\\\\?\\" + drive + L"\\";
+    const auto file = root + L"original.txt", downloads = root + L"Downloads";
+    const auto moved = downloads + L"\\original.txt";
+    if (!disk::create_directory(dir + L"\\Downloads") || !MakeFile(dir + L"\\original.txt", "test", 4) ||
+        !disk::equivalent(file, dir + L"\\original.txt")) return 2;
+    g_ops.Start([] {});
+    const auto result = RunOp(SimpleOp(ops::OpType::Move, {file.c_str()}, downloads.c_str()));
+    Check(result.phase == ops::OpPhase::Completed && Exists(moved) && !Exists(file) && g_ops.CanUndo(),
+        L"move from extended drive root to Downloads");
+    if (g_fail) return 1;
+    const auto previous = g_ops.Status().completed_ops;
+    const bool finished = g_ops.Undo() && WaitOpDone(previous);
+    const auto status = g_ops.Status();
+    if (!status.last_error.empty()) fwprintf(stderr, L"%ls\n", status.last_error.c_str());
+    Check(finished && status.phase == ops::OpPhase::Completed && Exists(file) && disk::file_size(file) == 4 &&
+        !Exists(moved) && !g_ops.CanUndo(), L"undo restores file to extended drive root");
+    if (!g_fail) {
+        const auto renamed = root + L"renamed.txt";
+        const auto rename = RunOp(SimpleOp(ops::OpType::Rename, {file.c_str()}, nullptr, L"renamed.txt"));
+        Check(rename.phase == ops::OpPhase::Completed && Exists(renamed) && !Exists(file),
+            L"rename at extended drive root");
+        const auto before = g_ops.Status().completed_ops;
+        Check(!g_fail && g_ops.Undo() && WaitOpDone(before) && Exists(file) && !Exists(renamed) && !g_ops.CanUndo(),
+            L"undo rename at extended drive root");
+    }
+    return g_fail ? 1 : 0;
+}
+
 int RunOpsTests(int argc, wchar_t** argv) {
     if (argc > 1 && std::wstring_view(argv[1]).starts_with(L"--file-operation-")) {
         std::fprintf(stderr, "file-operation matrix/performance modes moved to pulse_file_operation_matrix_test\n");
@@ -1943,6 +2075,8 @@ int RunOpsTests(int argc, wchar_t** argv) {
                 std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
         }
         if (filter == L"shell-completion") return ops::RunShellCompletionRegressions();
+        if (filter == L"transfer-parents") return CheckTransferParents();
+        if (filter == L"root-move-undo") return RunRootMoveUndo();
         if (filter == L"mutation-undo") {
             setvbuf(stdout, nullptr, _IONBF, 0);
             return ops::RunMutationUndoRegressions(SandboxRoot() + L"-mutation-undo-" +

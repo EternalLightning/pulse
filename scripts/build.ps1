@@ -14,8 +14,9 @@ param(
     [switch]$Clean,
     [switch]$EnableSelfTests,
     [switch]$ArchitectureFixtures,
-    [ValidateRange(1,64)][int]$Parallel = 4,
-    [string[]]$CMakeArgs = @()
+    [ValidateRange(1,64)][int]$Parallel = 8,
+    [string[]]$CMakeArgs = @(),
+    [switch]$NoAffinity
 )
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = (Join-Path $PSHOME 'Modules') + [IO.Path]::PathSeparator + $env:PSModulePath
@@ -40,6 +41,7 @@ $hasher = [Security.Cryptography.SHA256]::Create()
 try { $key = ([BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($build.ToUpperInvariant())))).Replace('-', '') }
 finally { $hasher.Dispose() }
 $gate = $null
+$restoreAffinity = $null
 try {
     try { $gate = [IO.File]::Open((Join-Path $locks "$key.lock"), 'OpenOrCreate', 'ReadWrite', 'None') }
     catch {
@@ -88,6 +90,27 @@ try {
             throw 'This cache uses another toolchain. Reconfigure with -Configure, or use -Clean for a damaged cache.'
         }
     }
+    if (!$NoAffinity) {
+        try {
+            $cores = @( & (Join-Path $PSScriptRoot 'get_cpu_topology.ps1') )
+            $classes = @($cores.EfficiencyClass | Sort-Object -Unique)
+            if ($classes.Count -gt 1) {
+                $mask = 0L
+                foreach ($core in $cores) {
+                    if ($core.EfficiencyClass -eq $classes[-1]) { $mask = $mask -bor $core.Mask }
+                }
+                $hostProcess = [Diagnostics.Process]::GetCurrentProcess()
+                $original = $hostProcess.ProcessorAffinity
+                $mask = $mask -band $original.ToInt64()
+                if (!$mask) { throw 'No performance cores in the current affinity mask.' }
+                $restoreAffinity = $original
+                $hostProcess.ProcessorAffinity = [IntPtr]$mask
+                Write-Host ('Build P-core affinity: 0x{0:X} (parallel {1})' -f $mask, $Parallel)
+            }
+        } catch {
+            Write-Warning "P-core affinity unavailable: $_"
+        }
+    }
     if ($needsConfigure) {
         $config = @('-S', $source, '-B', $build, '-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$($tools.ninja)")
         $definitions = @($settings.GetEnumerator() | ForEach-Object { "-D$($_.Key)=$($_.Value)" })
@@ -114,4 +137,7 @@ try {
     }
     & $tools.cmake --build $build --parallel $Parallel --target @Targets
     if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-} finally { if ($gate) { $gate.Dispose() } }
+} finally {
+    if ($gate) { $gate.Dispose() }
+    if ($null -ne $restoreAffinity) { $hostProcess.ProcessorAffinity = $restoreAffinity }
+}

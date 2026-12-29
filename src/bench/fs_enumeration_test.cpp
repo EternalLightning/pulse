@@ -115,6 +115,15 @@ int main(int argc, char** argv) {
               "virtual and explicit device paths retain their namespaces");
         check(NormalizePath(cwd.substr(0, 3)) == L"\\\\?\\" + cwd.substr(0, 3),
               "drive root retains its trailing separator");
+        const std::wstring phone = L"pulse:device:0123456789ab";
+        const auto storage = phone + L"\\Internal shared storage";
+        check(ParentPath(storage + L"\\DCIM\\a.jpg") == storage + L"\\DCIM" &&
+              ParentPath(storage + L"\\DCIM\\") == storage,
+              "phone files and folders return the containing device directory");
+        check(ParentPath(storage) == phone && ParentPath(phone) == phone && ParentPath(phone + L"\\") == phone,
+              "phone storage returns its device and traversal stops at the device root");
+        check(ParentPath(L"pulse:search/a/b") == L"pulse:search/a/b",
+              "non-device virtual locations retain their identity");
         return failures ? 1 : 0;
     }
     const auto root = std::filesystem::current_path() / L"bench_data" /

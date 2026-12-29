@@ -393,6 +393,7 @@ OpsManager::QueueItem OpsManager::RemainingDeleteRetry(const QueueItem& admitted
     retry.req.sources.clear(); retry.req.delete_targets.clear();
     retry.retry_source_references.clear();
     retry.req.undo_produced_identities.clear();
+    retry.req.undo_versions.clear();
     retry.close_first.clear();
     for (const auto& target : accepted.targets) {
         DeleteRequestTarget remaining{target.path, {}, false};
@@ -413,6 +414,8 @@ OpsManager::QueueItem OpsManager::RemainingDeleteRetry(const QueueItem& admitted
                     retry.retry_source_references.push_back(admitted.retry_source_references[index]);
                 if (index < admitted.req.undo_produced_identities.size())
                     retry.req.undo_produced_identities.push_back(admitted.req.undo_produced_identities[index]);
+                if (index < admitted.req.undo_versions.size())
+                    retry.req.undo_versions.push_back(admitted.req.undo_versions[index]);
             }
         }
         if (!remaining.physical_paths.empty()) retry.req.delete_targets.push_back(std::move(remaining));
@@ -468,8 +471,9 @@ void OpsManager::RunDelete(const QueueItem& item,
     std::wstring error;
     std::wstring identity_failed_path;
     const bool produced_undo = item.req.is_undo && item.req.delete_origin == DeleteOrigin::Undo;
-    if (produced_undo &&
-        !ValidateProducedUndo(item.req.sources, item.req.undo_produced_identities, error, identity_failed_path)) {
+    bool review_contents = false;
+    if (produced_undo && !ValidateProducedUndo(item.req.sources, item.req.undo_produced_identities,
+        item.req.undo_versions, review_contents, error, identity_failed_path)) {
         {
             std::lock_guard lock(mutex_);
             if (item.req.undo_revision == undo_revision_ && !undo_.empty()) {
@@ -536,10 +540,21 @@ void OpsManager::RunDelete(const QueueItem& item,
     // would authorize a replacement created while the dialog is open.
     QueueItem admitted = item;
     admitted.req.sources.clear();
+    // Retries use the exact handles retained below, including any extra recycle metadata.
+    admitted.req.delete_identities.clear();
+    admitted.queued_delete = false;
     admitted.retry_source_references.clear();
     const bool has_retry_references = !item.retry_source_references.empty();
+    const auto& selected = item.req.delete_identities;
+    if (!selected.empty() && selected.size() != item.req.sources.size()) {
+        finish(l10n::Get(l10n::StringId::OperationFailedMessage), {}, false, false, {}, {}, false, {}, E_INVALIDARG);
+        return;
+    }
     std::optional<SourcePathIndex> original_paths;
-    if (produced_undo || has_retry_references) original_paths.emplace(IndexSourcePaths(item.req.sources));
+    if (produced_undo || has_retry_references || !selected.empty())
+        original_paths.emplace(IndexSourcePaths(item.req.sources));
+    plan.review_queued_selection = item.queued_delete && selected.empty();
+    plan.review_folder_contents = review_contents;
     size_t checked_targets = 0;
     ULONGLONG next_scan_update = 0;
     for (const auto& target : plan.targets) {
@@ -564,6 +579,16 @@ void OpsManager::RunDelete(const QueueItem& item,
             if (original_paths) {
                 const auto source = original_paths->find(root);
                 const size_t index = source != original_paths->end() ? source->second : item.req.sources.size();
+                if (index < selected.size() && selected[index].Valid()) {
+                    if (!reference.Get() || reference.identity != selected[index]) {
+                        finish(l10n::Pick(L"所选项目已更改或无法核实，已停止删除。请刷新后重新选择。",
+                            L"Deletion stopped. The selection changed or could not be verified. Refresh and select again."),
+                            {}, false, false, {}, {}, false, {}, HRESULT_FROM_WIN32(ERROR_FILE_INVALID), root);
+                        return;
+                    }
+                } else if (item.queued_delete) {
+                    plan.review_queued_selection = true;
+                }
                 if (produced_undo && (index >= item.req.undo_produced_identities.size() ||
                     reference.identity != item.req.undo_produced_identities[index])) reference = {};
                 if (has_retry_references) {
@@ -619,6 +644,16 @@ void OpsManager::RunDelete(const QueueItem& item,
         return;
     }
     std::vector<std::wstring> permanent_roots, recycle_roots;
+    if (produced_undo) {
+        bool now_nonempty = false;
+        if (!ValidateProducedUndo(item.req.sources, item.req.undo_produced_identities,
+                item.req.undo_versions, now_nonempty, error, identity_failed_path) ||
+            (now_nonempty && !accepted->review_folder_contents)) {
+            if (error.empty()) error = l10n::Get(l10n::StringId::OperationUndoRecordChanged);
+            finish(std::move(error), {}, false, false, {}, {}, false, {}, E_ACCESSDENIED, identity_failed_path);
+            return;
+        }
+    }
     if (batch && !duplicate_guard.Current(*batch)) {
         finish(l10n::Pick(L"保留文件或回收清单已变化，请重新检查。",
             L"The keeper or the selection changed. Review the duplicates again."));

@@ -2,6 +2,7 @@
 // Adapted from jimmgreen/pulse at b32436831a066e18448b2810bef4bf989024fc68.
 // Modified for this Pulse distribution. See LICENSE and NOTICE.
 
+#include "../common/path_parent.h"
 #include "picker_shell_results.h"
 
 #include "../common/path_utils.h"
@@ -58,7 +59,7 @@ bool AbsolutePath(const std::wstring& path) {
 }
 
 HRESULT NewSaveItem(const std::wstring& path, IShellItem** output) {
-    const auto parent_path = std::filesystem::path(path).parent_path().wstring();
+    const auto parent_path = pulse::path::ParentDirectory(path).wstring();
     auto leaf = std::filesystem::path(path).filename().wstring();
     if (leaf.empty() || leaf.size() >= MAX_PATH) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
     ComPtr<IShellItem> parent;
@@ -96,7 +97,7 @@ HRESULT NewSaveItem(const std::wstring& path, IShellItem** output) {
 
 HRESULT MissingFilesystemItem(const std::wstring& path, IShellItem** output) {
     ui::SaveTargetRequest request;
-    request.directory = std::filesystem::path(path).parent_path().wstring();
+    request.directory = pulse::path::ParentDirectory(path).wstring();
     request.filename = std::filesystem::path(path).filename().wstring();
     const auto resolved = ui::ResolveSaveTarget(request);
     if (resolved.state != ui::SaveTargetState::Resolved || resolved.path != path || path.starts_with(L"\\\\")) return E_INVALIDARG;
@@ -144,7 +145,7 @@ HRESULT Item(Operation operation, const std::wstring& input, IShellItem** output
             }
         }
         ui::SaveTargetRequest request;
-        request.directory = std::filesystem::path(path).parent_path().wstring();
+        request.directory = pulse::path::ParentDirectory(path).wstring();
         request.filename = std::filesystem::path(path).filename().wstring();
         const auto validated = ui::ValidateSaveTarget(request);
         if (validated.state == ui::SaveTargetState::Ready) return NewSaveItem(validated.path, output);

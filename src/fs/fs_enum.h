@@ -6,6 +6,7 @@
 // fs_enum.h — Directory enumeration: NtQueryDirectoryFile primary,
 // FindFirstFileExW+LARGE_FETCH fallback. No Shell COM, no reparse following.
 #pragma once
+#include "../common/file_identity.h"
 #include <windows.h>
 #include <cstdint>
 #include <functional>
@@ -78,6 +79,8 @@ struct DirEntry {
     uint64_t link_target_size = 0;
     FILETIME link_target_mtime{};
     bool link_target_is_dir = false;
+    // Identity of the listed entry itself, never its shortcut or reparse target.
+    FileIdentity identity;
 };
 
 // pulse:tag: / pulse:search: / pulse:workspace: — not filesystem paths.

@@ -27,6 +27,7 @@
 LRESULT CALLBACK WndProcImpl(HWND, UINT, WPARAM, LPARAM);
 int RunTabIndicatorUiTest();
 int RunStatusBarUiTest();
+int RunFastOperationFailureTest();
 int RunOperationCenterApplicationTest();
 int RunOperationCenterMultiwindowTest();
 int RunArchivePresentationUiTest();
@@ -358,6 +359,11 @@ int main(int argc, char** argv) {
     compat::EnableDpiAwareness();
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
     const std::string_view option = argc == 2 ? argv[1] : "";
+    if (option == "--fast-failure") {
+        const int result = RunFastOperationFailureTest();
+        OleUninitialize();
+        return result;
+    }
     if (option == "--list-selection" || option == "--preview-space") {
         const auto root = std::filesystem::absolute(L"bench_data/file-selection-ui/list-selection");
         std::filesystem::create_directories(root / L"profile");

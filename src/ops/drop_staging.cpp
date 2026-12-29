@@ -3,6 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
+#include "../common/path_parent.h"
 #include "drop_staging.h"
 #include "destination_guard.h"
 #include "../common/path_utils.h"
@@ -54,10 +55,8 @@ std::wstring Leaf(const std::wstring& path) {
     return slash == std::wstring::npos ? plain : plain.substr(slash + 1);
 }
 
-std::wstring Parent(const std::wstring& path) {
-    const std::wstring plain = Plain(path);
-    const size_t slash = plain.find_last_of(L'\\');
-    return slash == std::wstring::npos ? std::wstring() : plain.substr(0, slash);
+std::wstring Parent(const std::wstring& name) {
+    return path::ParentDirectory(Plain(name)).wstring();
 }
 
 template <typename Fn>
