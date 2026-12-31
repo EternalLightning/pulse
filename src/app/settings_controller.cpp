@@ -63,6 +63,7 @@ const wchar_t* SettingsController::PageName(int page) noexcept {
 
 void SettingsController::SelectPage(int page) noexcept {
     CancelGlobalSearchHotkeyCapture();
+    shortcut_capture_ = 0;
     EndMenuDrag();
     if (system_context_) system_context_->EndPreviewDrag();
     page_ = std::clamp(page, 0, kPageCount - 1);
@@ -321,6 +322,7 @@ void SettingsController::BindUi(AppPrefs& prefs, ContextMenuPrefs& context,
 
 void SettingsController::ResetUi() noexcept {
     CancelGlobalSearchHotkeyCapture();
+    shortcut_capture_ = 0;
     EndMenuDrag();
     prefs_ = nullptr;
     context_ = nullptr;

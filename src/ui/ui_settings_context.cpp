@@ -56,7 +56,7 @@ void MainRenderer::DrawSettingsPulseMenu(const WindowViewModel& vm,const D2D1_RE
         for(int i=0;i<static_cast<int>(model::BuiltinMenuSurface::Count);++i) any|=PulseMenuOrderCustom(vm,static_cast<model::BuiltinMenuSurface>(i));
         const bool hot=any && IsHovered(vm,HitTestResult::SettingsToggle,67);
         if(hot) fill(l.pulse_restore,4*s,theme.fill_hover);
-        painter_.DrawText(l10n::Get(I::RestoreDefaults),l.pulse_restore,
+        painter_.DrawText(l10n::Pick(L"恢复默认…", L"Restore defaults…"),l.pulse_restore,
                           compositor_->SmallFormat(),high_contrast && hot ? theme.text_selected : any ? theme.accent_ink : theme.text_disabled,fluent::HorizontalAlignment::Center);
     }
     // Presets.

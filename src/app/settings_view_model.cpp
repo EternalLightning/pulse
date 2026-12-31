@@ -15,6 +15,7 @@
 #include "shortcut_settings_ui.h"
 #include "system_ctx_model.h"
 #include "../common/localization.h"
+#include "settings_content_encoding.h"
 
 #include <algorithm>
 
@@ -24,6 +25,9 @@ using I = l10n::StringId;
 
 void FillContentIndex(AppState& s, ui::WindowViewModel& vm) {
     const auto config = s.contentSearch.GetConfig();
+    const int encoding = app::ContentEncodingSelection(config);
+    vm.settings_content_encoding = encoding >= 0 && encoding < static_cast<int>(app::kContentEncodingLabels.size())
+        ? l10n::Get(app::kContentEncodingLabels[encoding]) : l10n::Pick(L"多种编码", L"Mixed encodings");
     const auto status = s.contentSearch.GetStatus();
     vm.settings_content_paused = status.paused;
     vm.settings_content_instant = s.contentSearch.InstantMode();
@@ -242,7 +246,11 @@ void FillSettingsView(AppState& s, const app::Tab& tab, ui::WindowViewModel& vm)
         break;
     }
     case 8: FillStartupSettings(s, vm); break;
-    case 10: app::PopulateShortcutSettings(vm, prefs, s.settings.shortcut_filter()); break;
+    case 10:
+        app::PopulateShortcutSettings(vm, prefs, s.settings.shortcut_filter());
+        vm.settings_shortcut_filter_focused = s.shortcut_filter_edit && GetFocus() == s.shortcut_filter_edit;
+        for (auto& row : vm.settings_shortcuts) row.recording = row.command == s.settings.shortcut_capture();
+        break;
     case 11: app::PopulateHomeQuickAccessSettings(vm, prefs); break;
     case 13: PopulateFileCheck(s, vm); break;
     case 12: PopulateLinkCreationView(s, vm); break;

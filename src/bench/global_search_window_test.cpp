@@ -306,6 +306,41 @@ int wmain(int argc, wchar_t** argv) {
         if (state.hwnd && state.edit) {
             ShowWindow(state.hwnd, SW_SHOW);
             state.Layout();
+            using Action = pulse::GlobalSearchWindow::ResultAction;
+            std::wstring copied;
+            int unexpected = 0;
+            window.SetResultCallback([&](const std::wstring& path, Action action) {
+                if (action == Action::CopyPath) copied = path;
+                else ++unexpected;
+            });
+            state.rows = {{L"a.txt", L"C:\\a.txt", {}, false}, {L"b.txt", L"C:\\b.txt", {}, false}};
+            POINT hit{state.Px(64), state.Px(pulse::kResultsTop + pulse::kRow + 12)};
+            ClientToScreen(state.hwnd, &hit);
+            for (int i = 0; i < 2; ++i) PostMessageW(state.hwnd, WM_KEYDOWN, VK_DOWN, 0);
+            PostMessageW(state.hwnd, WM_KEYDOWN, VK_RETURN, 0);
+            SendMessageW(state.hwnd, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(state.hwnd), MAKELPARAM(hit.x, hit.y));
+            check(copied == L"C:\\b.txt" && state.selected == 1 && window.Visible(),
+                "context menu copies the hit path and keeps search visible");
+            const auto tab = state.ControlBounds(Focus::Content);
+            const auto point = MAKELPARAM(state.Px((tab.left + tab.right) / 2), state.Px((tab.top + tab.bottom) / 2));
+            SendMessageW(state.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, point);
+            SendMessageW(state.hwnd, WM_LBUTTONUP, 0, MAKELPARAM(8, 250));
+            check(!state.content_mode && state.focus == Focus::Content, "dragging off a tab cancels activation");
+            state.Key(VK_RETURN);
+            check(state.content_mode && !unexpected && window.Visible(), "Enter changes mode without opening a file");
+            state.FocusControl(Focus::Name);
+            state.Key(VK_RETURN);
+            state.current_folder = L"C:\\Example";
+            for (auto scope : {Focus::Current, Focus::Everywhere}) {
+                const auto bounds = state.ControlBounds(scope);
+                const auto pos = MAKELPARAM(state.Px((bounds.left + bounds.right) / 2), state.Px((bounds.top + bounds.bottom) / 2));
+                SendMessageW(state.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, pos);
+                check(state.current_only != (scope == Focus::Current), "scope waits for release");
+                SendMessageW(state.hwnd, WM_LBUTTONUP, 0, pos);
+                check(state.current_only == (scope == Focus::Current), "matching release switches scope");
+            }
+            state.current_folder.clear();
+            window.SetResultCallback({});
             const auto filetime = [](WORD day) {
                 const SYSTEMTIME time{2026, 11, 0, day, 12, 0, 0, 0};
                 SYSTEMTIME utc{};
@@ -479,8 +514,8 @@ int wmain(int argc, wchar_t** argv) {
         if (state.hwnd) {
             int opened = 0;
             std::wstring opened_path;
-            window.SetOpenCallback([&](const std::wstring& path, bool location) {
-                if (!location) { ++opened; opened_path = path; }
+            window.SetResultCallback([&](const std::wstring& path, pulse::GlobalSearchWindow::ResultAction action) {
+                if (action == pulse::GlobalSearchWindow::ResultAction::Open) { ++opened; opened_path = path; }
             });
             for (float scale : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
                 state.scale = scale;
@@ -693,8 +728,8 @@ int wmain(int argc, wchar_t** argv) {
             state.ApplyAppearance();
             state.FocusControl(Focus::Results);
             bool opened = false;
-            window.SetOpenCallback([&](const std::wstring& path, bool location) {
-                opened = path == L"C:\\fixture\\result.xlsx" && !location;
+            window.SetResultCallback([&](const std::wstring& path, pulse::GlobalSearchWindow::ResultAction action) {
+                opened = path == L"C:\\fixture\\result.xlsx" && action == pulse::GlobalSearchWindow::ResultAction::Open;
             });
             SendMessageW(state.hwnd, WM_KEYDOWN, VK_RETURN, 0);
             check(opened && !window.Visible(), "Enter opens focused result and hides search");
@@ -837,7 +872,7 @@ int wmain(int argc, wchar_t** argv) {
                 !KillTimer(state.hwnd, pulse::kScrollTimer), "replacing results clamps the offset and cancels momentum");
 
             bool opened = false;
-            state.open_callback = [&](const std::wstring&, bool) { opened = true; };
+            state.result_callback = [&](const std::wstring&, pulse::GlobalSearchWindow::ResultAction) { opened = true; };
             state.query = L"new";
             SetWindowTextW(state.edit, L"different");
             if (state.query != L"different") state.Changed();

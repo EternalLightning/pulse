@@ -86,6 +86,7 @@ struct FluentMenuItem {
     int trailing_command = 0;     // Optional hover-revealed close action at the right edge.
     std::wstring tooltip;
     std::wstring icon_path{};
+    int context_command = 0;
 };
 
 // Windowless menu layout + hit-testing (theme.row_menu = 36 DIP rows).
@@ -261,7 +262,7 @@ private:
     bool TickSliderReveal(uint64_t now);
     bool TickScroll(uint64_t now);
     void StopScroll();
-    void OnMouse(POINT client_pt, bool button_up);
+    void OnMouse(POINT client_pt, bool button_up, bool context = false);
     void BeginSliderDrag(POINT client_pt);
     void UpdateHover(int row, int swatch = -1);
     float BodyHeightPx() const;

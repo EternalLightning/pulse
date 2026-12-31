@@ -159,7 +159,7 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
         for (int i = 0; i < 2; ++i) add(l.disclosure[i], H::SettingsDisclosure, i);
         add(l.content_pause, H::SettingsContentAction, 1, -1,
             !vm.settings_content_instant && !vm.settings_content_folders.empty());
-        add(l.content_options, H::SettingsContentAction, 2);
+        add(l.content_encoding_choice, H::SettingsDropdown, kSettingsEncodingDropdown);
         add(l.content_rebuild, H::SettingsContentAction, 3, -1,
             !vm.settings_content_instant && !vm.settings_content_folders.empty());
         const size_t first_maintenance = controls.size();

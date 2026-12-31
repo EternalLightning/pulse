@@ -172,7 +172,9 @@ public:
     float menu_drag_pos() const noexcept { return menu_drag_pos_; }
     float menu_drag_grab() const noexcept { return menu_drag_grab_; }
     void SetMenuOrder(const BuiltinMenuOrder& order);
-    void BeginGlobalSearchHotkeyCapture() noexcept { global_search_capturing_ = true; }
+    void BeginShortcutCapture(int command) noexcept { global_search_capturing_ = false; shortcut_capture_ = command; }
+    int shortcut_capture() const noexcept { return shortcut_capture_; }
+    void BeginGlobalSearchHotkeyCapture() noexcept { shortcut_capture_ = 0; global_search_capturing_ = true; }
     void CancelGlobalSearchHotkeyCapture() noexcept { global_search_capturing_ = false; }
     bool CaptureGlobalSearchHotkey(uint32_t key, uint32_t modifiers);
     bool global_search_hotkey_capturing() const noexcept { return global_search_capturing_; }
@@ -213,6 +215,7 @@ private:
     std::wstring global_search_error_;
     int page_ = 0;
     std::wstring shortcut_filter_;
+    int shortcut_capture_ = 0;
     int context_tab_ = 0;
     int menu_drag_item_ = -1;
     bool menu_drag_live_ = false;

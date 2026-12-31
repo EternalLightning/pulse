@@ -5,6 +5,7 @@
 
 #include "../common/windows_compat.h"
 #include "system_ctx_settings.h"
+#include "../ui/file_operation_dialog.h"
 #include "system_ctx_apply.h"
 #include "app_state.h"
 #include "app_commands.h"
@@ -83,15 +84,13 @@ void ShowSystemContextRowMenu(AppState& s, int row) {
 }
 
 void RestoreSystemContextChanges(AppState& s) {
-    std::vector<ui::FluentMenuItem> items;
-    ui::FluentMenuItem restore;
-    restore.command = 1;
-    restore.text = l10n::Get(l10n::StringId::SysCtxRestoreSessionChanges).c_str();
-    items.push_back(std::move(restore));
-    ui::FluentMenuItem cancel;
-    cancel.text = l10n::Get(l10n::StringId::Cancel).c_str();
-    items.push_back(std::move(cancel));
-    if (PopupSystemContextMenu(s, std::move(items)) == 1) s.settings.SystemCtx().RestoreAll();
+    ui::ConfirmDialogSpec spec;
+    spec.title = l10n::Pick(L"还原系统右键菜单", L"Restore system context menu");
+    spec.message = l10n::Get(l10n::StringId::SysCtxRestoreSessionChanges);
+    spec.confirm_text = l10n::Pick(L"全部还原", L"Restore all");
+    spec.cancel_text = l10n::Get(l10n::StringId::Cancel);
+    spec.cancel_is_default = true;
+    if (ui::ShowConfirmDialog(s.hwnd, spec, s.darkMode, s.accentColor)) s.settings.SystemCtx().RestoreAll();
 }
 
 } // namespace

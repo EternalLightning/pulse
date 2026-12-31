@@ -166,6 +166,10 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
         dc->SetTextRenderingParams(previous.get());
     }
 
+    if (lay.shortcut_global_error.bottom > lay.shortcut_global_error.top)
+        painter_.DrawWrappedCaption(vm.settings_global_search_error,
+            D2D1::Point2F(lay.shortcut_global_error.left, lay.shortcut_global_error.top),
+            lay.shortcut_global_error.right - lay.shortcut_global_error.left, theme.text_secondary);
     if (IsSettingsCategory(vm.settings_page)) {
         DrawSettingsCore(vm, rect, theme);
     } else if (vm.settings_page == 11) {
@@ -312,21 +316,24 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
             painter_.StrokeRoundedRect(bounds, 8 * scale_, theme.stroke_card);
         };
         auto button = [&](D2D1_RECT_F bounds, const std::wstring& label, int action,
-                          int command = -1, bool enabled = true, const wchar_t* glyph = L"") {
+                          int command = -1, bool enabled = true, const wchar_t* glyph = L"", bool mouse = false) {
             fluent::ButtonSpec spec;
             spec.bounds = bounds; spec.text = label; spec.glyph = glyph;
+            spec.drop_down = action == ShortcutEdit && mouse;
             spec.state.enabled = enabled;
             spec.state.hovered = enabled && IsHovered(vm, HitTestResult::SettingsShortcut, action, command);
             DrawSettingsButton(vm, spec);
         };
-        button(lay.shortcut_search, l10n::Pick(L"搜索快捷键…", L"Find shortcuts…"), ShortcutFilter);
-        button(lay.shortcut_clear, l10n::Pick(L"清除搜索", L"Clear search"), ShortcutClearFilter,
-            -1, !vm.settings_shortcut_filter.empty());
-        button(lay.shortcut_reset_all, l10n::Pick(L"恢复全部快捷键", L"Reset all shortcuts"), ShortcutResetAll);
-        if (!vm.settings_shortcut_filter.empty()) painter_.DrawText(vm.settings_shortcut_filter,
-            D2D1::RectF(lay.shortcut_search.left, std::max({lay.shortcut_search.bottom,lay.shortcut_clear.bottom,lay.shortcut_reset_all.bottom}) + 8 * scale_,
-                lay.content.right - pad, std::max({lay.shortcut_search.bottom,lay.shortcut_clear.bottom,lay.shortcut_reset_all.bottom}) + 32 * scale_),
-            compositor_->SmallFormat(), theme.text_secondary);
+        fluent::TextFieldSpec search{};
+        search.bounds = lay.shortcut_search;
+        search.text = vm.settings_shortcut_filter;
+        search.placeholder = l10n::Pick(L"搜索快捷键", L"Find shortcuts");
+        search.state.focused = vm.settings_shortcut_filter_focused;
+        search.state.hovered = IsHovered(vm, HitTestResult::SettingsShortcut, ShortcutFilter);
+        search.suppress_text = search.state.focused && !SettingsContentTransitionPending();
+        painter_.DrawTextField(search);
+        button(lay.shortcut_clear, L"", ShortcutClearFilter, -1, !vm.settings_shortcut_filter.empty(), L"\xE711");
+        button(lay.shortcut_reset_all, l10n::Pick(L"恢复全部快捷键…", L"Reset all shortcuts…"), ShortcutResetAll);
         card(lay.global_search_row);
         const bool global_stacked = lay.global_search_hotkey_button.left < lay.global_search_row.left + 100 * scale_;
         const auto global_title = D2D1::RectF(lay.global_search_row.left + 16 * scale_,
@@ -339,9 +346,6 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
         global.text = vm.settings_global_search_capturing ? l10n::Get(l10n::StringId::GlobalSearchRecording) : vm.settings_global_search_hotkey;
         global.state.hovered = IsHovered(vm, HitTestResult::SettingsGlobalSearchHotkey);
         DrawSettingsButton(vm, global);
-        if (!vm.settings_global_search_error.empty()) painter_.DrawWrappedCaption(vm.settings_global_search_error,
-            D2D1::Point2F(lay.shortcut_global_error.left, lay.shortcut_global_error.top),
-            lay.shortcut_global_error.right - lay.shortcut_global_error.left, theme.text_secondary);
         for (size_t i = 0; i < lay.shortcut_rows.size() && i < vm.settings_shortcuts.size(); ++i) {
             const auto& row = vm.settings_shortcuts[i];
             const auto& geometry = lay.shortcut_rows[i];
@@ -352,8 +356,8 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
             const auto row_title = FitEndEllipsis(row.title, std::max(0.0f, geometry.title.right - geometry.title.left),
                 [&](const std::wstring& value) { return CellTextWidth(value); });
             painter_.DrawText(row_title, geometry.title, compositor_->TextFormat(), theme.text);
-            button(geometry.binding, row.binding.empty() ? std::wstring(l10n::Pick(L"未设置", L"Unassigned")) : row.binding,
-                ShortcutEdit, row.command);
+            button(geometry.binding, row.recording ? l10n::Get(l10n::StringId::GlobalSearchRecording) : row.binding.empty() ? std::wstring(l10n::Pick(L"未设置", L"Unassigned")) : row.binding,
+                ShortcutEdit, row.command, true, L"", row.mouse);
             button(geometry.remove, L"", ShortcutRemove, row.command, !row.binding.empty(), L"\xE74D");
             button(geometry.reset, L"", ShortcutReset, row.command, row.customized, L"\xE72C");
         }
@@ -1000,7 +1004,8 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
 }
 
 D2D1_RECT_F MainRenderer::SettingsDropdownBounds(const WindowViewModel& vm, int index, float window_w, float window_h) const {
-    const auto l=MakeSettingsLayout(vm,D2D1::RectF(0,0,window_w,window_h),scale_,title_bar_height_,status_height_,&painter_, EffectiveSidebarWidth(window_w));
+    const auto l=MakeSettingsLayout(vm,D2D1::RectF(0,0,window_w,window_h),scale_,title_bar_height_,status_height_,&painter_, EffectiveSidebarWidth(window_w),false,MaintenanceProgress(vm));
+    if (index == kSettingsEncodingDropdown) return l.content_encoding_choice;
     if (index == 3) return l.terminal_shell_choice;
     if (index == 4) return l.terminal_font_choice;
     if (index == 5) return l.terminal_size_choice;

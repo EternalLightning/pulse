@@ -173,6 +173,8 @@ void QuickPreviewWindow::UpdateTextScrollTimer() {
 }
 
 void QuickPreviewWindow::ResetView() {
+    if (chrome_pressed_ != ChromeButton::None && GetCapture() == hwnd_) ReleaseCapture();
+    chrome_pressed_ = ChromeButton::None;
     ResetPlayback();
     text_scroll_ = 0.0f;
     pan_x_ = 0.0f;
@@ -455,10 +457,25 @@ void QuickPreviewWindow::ActivateChromeButton(ChromeButton button) {
     }
 }
 
-void QuickPreviewWindow::PostAction(QuickPreviewAction action) {
-    if (!owner_ || !command_message_ || action == QuickPreviewAction::None) return;
-    const LPARAM modifiers = (GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 0;
-    PostMessageW(owner_, command_message_, static_cast<WPARAM>(action), modifiers);
+bool QuickPreviewWindow::CanInvoke(QuickPreviewAction action) const {
+    using A = QuickPreviewAction;
+    if (item_.read_only && (action == A::Cut || action == A::Rename || action == A::Delete)) return false;
+    const bool text = native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex;
+    return !(text && HasTextSelection() && (action == A::Cut || action == A::Delete));
+}
+
+bool QuickPreviewWindow::HandleFileKey(unsigned key, bool ctrl, bool shift, bool alt, bool repeat) {
+    if (find_open_ || !command_message_ || !shortcut_lookup_) return false;
+    const bool permanent = key == VK_DELETE && shift && !ctrl && !alt;
+    const auto action = permanent ? QuickPreviewAction::Delete : shortcut_lookup_(key, ctrl, shift, alt);
+    if (action == QuickPreviewAction::None) return false;
+    if (!repeat) PostAction(action, permanent);
+    return true;
+}
+
+void QuickPreviewWindow::PostAction(QuickPreviewAction action, bool permanent) {
+    if (!owner_ || !command_message_ || action == QuickPreviewAction::None || !CanInvoke(action)) return;
+    PostMessageW(owner_, command_message_, static_cast<WPARAM>(action), permanent ? 1 : 0);
 }
 
 float QuickPreviewWindow::FitScale(float view_w, float view_h) const noexcept {
@@ -869,6 +886,11 @@ void QuickPreviewWindow::ShowContextMenu(POINT screen) {
         item.text = pulse::l10n::Get(label);
         item.glyph = glyph;
         item.shortcut = shortcut;
+        if (command >= kFileCmdBase) {
+            const auto action = static_cast<QuickPreviewAction>(command - kFileCmdBase);
+            if (shortcut_label_ && action != QuickPreviewAction::Open) item.shortcut = shortcut_label_(action);
+            enabled = enabled && CanInvoke(action);
+        }
         item.enabled = enabled;
         item.separator_after = separator_after;
         items.push_back(std::move(item));
@@ -1057,7 +1079,8 @@ void QuickPreviewWindow::DrawChromeButtons(ID2D1DeviceContext* dc,
     if (!dc || !text_brush) return;
     ComPtr<ID2D1SolidColorBrush> hover_brush;
     D2D1_COLOR_F hover_color = text_brush->GetColor();
-    hover_color.a = dark_ ? 0.10f : 0.08f;
+    hover_color.a = chrome_pressed_ != ChromeButton::None && chrome_pressed_ == chrome_hover_
+        ? 0.16f : (dark_ ? 0.10f : 0.08f);
     dc->CreateSolidColorBrush(hover_color, &hover_brush);
     struct Spec {
         ChromeButton button;
@@ -1441,7 +1464,9 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
         if (PlaybackMouseDown(point)) return 0;
         if (const ChromeButton button = HitChromeButton(point); button != ChromeButton::None) {
             if (GetFocus() != hwnd_) SetFocus(hwnd_);  // provider may hold focus
-            ActivateChromeButton(button);
+            chrome_pressed_ = button;
+            SetCapture(hwnd_);
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
         if (find_open_ && FindBarHeight() > 0.0f) {
@@ -1477,7 +1502,9 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
         ClientPoint(lparam, point);
         if (PlaybackMouseDown(point)) return 0;
         if (const ChromeButton button = HitChromeButton(point); button != ChromeButton::None) {
-            ActivateChromeButton(button);  // rapid clicks keep stepping through files
+            chrome_pressed_ = button;
+            SetCapture(hwnd_);
+            InvalidateRect(hwnd_, nullptr, FALSE);  // rapid clicks keep stepping through files
             return 0;
         }
         const D2D1_RECT_F content = ContentRect();
@@ -1537,8 +1564,23 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
         return 0;
+    case WM_CANCELMODE:
+        if (GetCapture() == hwnd_) ReleaseCapture();
+        break;
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
+        if (chrome_pressed_ != ChromeButton::None) {
+            const auto pressed = chrome_pressed_;
+            chrome_pressed_ = ChromeButton::None;
+            if (GetCapture() == hwnd_) ReleaseCapture();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            POINT point{};
+            if (message == WM_LBUTTONUP) {
+                ClientPoint(lparam, point);
+                if (HitChromeButton(point) == pressed) ActivateChromeButton(pressed);
+            }
+            return 0;
+        }
         if (playback_pressed_ != -1) {
             playback_pressed_ = -1;
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1745,31 +1787,21 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
             Close();
             return 0;
         }
-        const bool text_kind = native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex;
-        if (!find_open_ && command_message_) {
-            // File verbs on the previewed entry (same keys as the main list).
-            QuickPreviewAction action = QuickPreviewAction::None;
-            if (ctrl && shift && wparam == 'C') action = QuickPreviewAction::CopyPath;
-            else if (ctrl && wparam == 'C' && !text_kind) action = QuickPreviewAction::Copy;
-            else if (ctrl && wparam == 'X') action = QuickPreviewAction::Cut;
-            else if (wparam == VK_DELETE) action = QuickPreviewAction::Delete;
-            else if (wparam == VK_F2) action = QuickPreviewAction::Rename;
-            if (action != QuickPreviewAction::None) {
-                PostAction(action);
-                return 0;
-            }
-        }
-        if (ctrl && wparam == 'F' &&
+        const bool text = native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex;
+        const bool text_key = text && ctrl && !shift && (wparam == 'A' || wparam == 'C' || wparam == 'F');
+        if (!text_key && HandleFileKey(static_cast<unsigned>(wparam), ctrl, shift, false, (lparam & (1LL << 30)) != 0))
+            return 0;
+        if (ctrl && !shift && wparam == 'F' &&
             (native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex)) {
             OpenFind();
             return 0;
         }
-        if (ctrl && wparam == 'C' &&
+        if (ctrl && !shift && wparam == 'C' &&
             (native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex)) {
             CopyTextSelection(false);
             return 0;
         }
-        if (ctrl && wparam == 'A' &&
+        if (ctrl && !shift && wparam == 'A' &&
             (native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex)) {
             SelectAllText();
             return 0;
@@ -1801,10 +1833,8 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
         return 0;
     }
     case WM_SYSKEYDOWN:
-        if (wparam == VK_RETURN && (lparam & (1 << 29)) && !find_open_) {
-            PostAction(QuickPreviewAction::Properties);  // Alt+Enter → properties
-            return 0;
-        }
+        if (HandleFileKey(static_cast<unsigned>(wparam), GetKeyState(VK_CONTROL) < 0,
+                GetKeyState(VK_SHIFT) < 0, (lparam & (1LL << 29)) != 0, (lparam & (1LL << 30)) != 0)) return 0;
         break;
     case WM_ACTIVATE: {
         const bool active = LOWORD(wparam) != WA_INACTIVE;

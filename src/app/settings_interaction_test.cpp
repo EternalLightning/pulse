@@ -53,7 +53,7 @@ int RunSettingsInteractionTest(AppState& s,const wchar_t* output) {
     H dropdown;dropdown.region=H::SettingsDropdown;dropdown.index=1;
     select(dropdown,2);check(s.appPrefs.language==L"en-US","language dropdown keyboard selection applies immediately");
     dropdown.index=0;select(dropdown,0);check(s.appPrefs.window_effect==ui::WindowEffectId(ui::WindowEffect::None),"window effect dropdown applies selected material");
-    action.index=2;select(action,1);
+    dropdown.index=ui::kSettingsEncodingDropdown;select(dropdown,1);
     check(wait([&]{auto c=s.contentSearch.GetConfig();return c.roots.size()==2 &&
         std::all_of(c.roots.begin(),c.roots.end(),[](const auto& root){return root.encoding==text::Encoding::Utf8;});}),
         "text encoding applies to every shared root without changing scope");

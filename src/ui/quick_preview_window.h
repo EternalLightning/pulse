@@ -29,8 +29,8 @@ struct QuickPreviewItem {
 };
 
 // File verbs the preview asks its owner to run on the previewed entry. Posted
-// as wParam of the command message given to Initialize; lParam bit 0 mirrors
-// the Shift key so Delete can mean "permanent delete" like the main list.
+// as wParam of the command message given to Initialize; lParam bit 0 requests
+// permanent deletion only for Shift+Delete.
 enum class QuickPreviewAction : int {
     None = 0,
     Open,
@@ -57,6 +57,12 @@ public:
     void Update(const QuickPreviewItem& item);
     void SetAppearance(bool dark, WindowEffect effect, D2D1_COLOR_F accent);
     void SetStarred(bool starred);
+    using ShortcutLookup = QuickPreviewAction (*)(unsigned key, bool ctrl, bool shift, bool alt);
+    using ShortcutLabel = std::wstring (*)(QuickPreviewAction action);
+    void SetShortcuts(ShortcutLookup lookup, ShortcutLabel label) {
+        shortcut_lookup_ = lookup;
+        shortcut_label_ = label;
+    }
     void Close();
     bool visible() const noexcept;
     HWND hwnd() const noexcept { return hwnd_; }
@@ -139,7 +145,11 @@ private:
     void PaintFindEditLuma(HWND hwnd, HDC hdc);
     LRESULT ForwardFindEditKeepLuma(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
     void ShowContextMenu(POINT screen);
-    void PostAction(QuickPreviewAction action);
+    bool CanInvoke(QuickPreviewAction action) const;
+    bool HandleFileKey(unsigned key, bool ctrl, bool shift, bool alt, bool repeat);
+    void PostAction(QuickPreviewAction action, bool permanent = false);
+    ShortcutLookup shortcut_lookup_ = nullptr;
+    ShortcutLabel shortcut_label_ = nullptr;
     D2D1_RECT_F ChromeButtonRect(ChromeButton button) const;
     ChromeButton HitChromeButton(POINT client) const;
     void ActivateChromeButton(ChromeButton button);
@@ -195,6 +205,7 @@ private:
     float pan_start_y_ = 0.0f;
     bool close_hover_ = false;
     ChromeButton chrome_hover_ = ChromeButton::None;
+    ChromeButton chrome_pressed_ = ChromeButton::None;
     bool mouse_tracking_ = false;
     uint32_t frame_index_ = 0;
     uint32_t requested_frame_ = 0;

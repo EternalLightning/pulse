@@ -135,13 +135,15 @@ float LayoutSettingsShortcuts(SettingsLayout& l, const WindowViewModel& vm, floa
     const float left = l.content.left + 20 * scale, right = l.content.right - 20 * scale;
     const float width = std::max(1.0f, right - left);
     y += 20 * scale;
-    const std::wstring_view actions[] = {l10n::Pick(L"搜索快捷键…", L"Find shortcuts…"),
-        l10n::Pick(L"清除搜索", L"Clear search"), l10n::Pick(L"恢复全部快捷键", L"Reset all shortcuts")};
-    D2D1_RECT_F buttons[3]{};
-    y = LayoutSettingsActions(left, right, y, scale, actions, 3, buttons, painter, false);
-    l.shortcut_search = buttons[0]; l.shortcut_clear = buttons[1]; l.shortcut_reset_all = buttons[2];
-    if (!vm.settings_shortcut_filter.empty()) y += 30 * scale;
-    y += 12 * scale;
+    const auto reset = l10n::Pick(L"恢复全部快捷键…", L"Reset all shortcuts…");
+    const float reset_w = painter ? painter->MeasureButtonWidth(reset) : 180 * scale;
+    const bool stack_actions = width < reset_w + 220 * scale;
+    const float field_right = stack_actions ? right : right - reset_w - 12 * scale;
+    l.shortcut_search = D2D1::RectF(left, y, field_right - 36 * scale, y + 32 * scale);
+    l.shortcut_clear = D2D1::RectF(field_right - 32 * scale, y, field_right, y + 32 * scale);
+    if (stack_actions) y += 40 * scale;
+    l.shortcut_reset_all = D2D1::RectF(std::max(left, right - reset_w), y, right, y + 32 * scale);
+    y += 44 * scale;
     // Reuse global-search capture and its existing action IDs on this page.
     l.global_search_row = D2D1::RectF(left, y, right, y + 64 * scale);
     const auto& hotkey_text = vm.settings_global_search_capturing ? l10n::Get(l10n::StringId::GlobalSearchRecording)
@@ -440,6 +442,12 @@ float LayoutSettingsDuplicates(SettingsLayout& l, const WindowViewModel& vm, flo
     return y;
 }
 
+D2D1_RECT_F SettingsChoiceBounds(D2D1_RECT_F r, float width, float scale, bool narrow) {
+    const auto control = D2D1::RectF(narrow ? r.left+16*scale : r.right-(width+16)*scale,
+        r.bottom-44*scale, r.right-16*scale, r.bottom-12*scale);
+    return narrow ? control : CenterSettingsControl(control, r);
+}
+
 float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float scale,
                             float y, const fluent::Painter* painter) {
     const float left = l.content.left + 20*scale, right = l.content.right - 20*scale;
@@ -470,9 +478,7 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
         group_has_row=false;
     };
     auto choice = [&](D2D1_RECT_F r, float width) {
-        const auto control = D2D1::RectF(narrow ? r.left+16*scale : r.right-(width+16)*scale,
-            r.bottom-44*scale, r.right-16*scale, r.bottom-12*scale);
-        return narrow ? control : CenterSettingsControl(control, r);
+        return SettingsChoiceBounds(r, width, scale, narrow);
     };
     auto segments = [&](D2D1_RECT_F r, D2D1_RECT_F* output, int count, float width) {
         auto c=choice(r,width); const float w=(c.right-c.left)/count;
@@ -627,7 +633,9 @@ float LayoutSettingsContent(SettingsLayout& l, const WindowViewModel& vm, float 
         const float bw=painter ? painter->MeasureButtonWidth(l10n::Get(vm.settings_content_paused ? l10n::StringId::ContentIndexResume : l10n::StringId::ContentIndexPause)) : 150*scale;
         l.content_pause=D2D1::RectF(left+16*scale,r.top+10*scale,left+16*scale+bw,r.bottom-10*scale);
     }
-    l.content_options=row(64);
+    const bool narrow = right - left < 560*scale;
+    l.content_options = row(narrow ? 108.0f : kSettingsRowMinDip);
+    l.content_encoding_choice = SettingsChoiceBounds(l.content_options, 192, scale, narrow);
     if(!vm.settings_content_instant && !vm.settings_content_folders.empty()) l.content_rebuild=row(64);
     l.group[1]=D2D1::RectF(left,l.section[1].bottom,right,y);
     y+=24*scale;

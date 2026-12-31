@@ -144,6 +144,20 @@ void ActivatePreview(AppState& state, const H& hit) {
 
 bool ActivateSettingsControl(AppState& state, const ui::HitTestResult& hit, bool keyboard) {
     if (!IsSetting(hit.region)) return false;
+    if ((hit.region == H::SettingsToggle && hit.index == 67) ||
+        (hit.region == H::SettingsShortcut && hit.index == ui::ShortcutResetAll)) {
+        const bool shortcuts = hit.region == H::SettingsShortcut;
+        ui::ConfirmDialogSpec spec;
+        spec.title = shortcuts ? l10n::Pick(L"恢复全部快捷键", L"Reset all shortcuts")
+                               : l10n::Pick(L"恢复右键菜单默认设置", L"Reset context menus");
+        spec.message = shortcuts
+            ? l10n::Pick(L"将清除所有自定义快捷键和鼠标操作，恢复默认绑定。", L"Reset all custom shortcuts and mouse gestures to their defaults?")
+            : l10n::Pick(L"将恢复三个区域的默认排序，并重新显示已隐藏的命令。", L"Restore the default order and show hidden commands in all three sections?");
+        spec.confirm_text = l10n::Get(l10n::StringId::RestoreDefaults);
+        spec.cancel_text = l10n::Get(l10n::StringId::Cancel);
+        spec.cancel_is_default = true;
+        if (!ui::ShowConfirmDialog(state.hwnd, spec, state.darkMode, state.accentColor)) return true;
+    }
     if (keyboard && PreviewDrag(hit)) {
         ActivatePreview(state, hit);
         return true;
@@ -338,6 +352,8 @@ void CancelSettingsPointer(AppState& state) {
 }
 
 bool BeginSettingsPointer(AppState& state, const H& hit) {
+    state.settings.BeginShortcutCapture(0);
+    state.settings.CancelGlobalSearchHotkeyCapture();
     const bool settings = Synchronize(state);
     if (state.settings_input.keyboard) InvalidateRect(state.hwnd, nullptr, FALSE);
     state.settings_input.keyboard = false;
@@ -430,6 +446,8 @@ bool HandleSettingsKey(AppState& state, WPARAM key, LPARAM flags) {
         input.keyboard = true;
         SetFocus(state.hwnd);
         ScrollToFocus(state);
+        if (input.focus.region == H::SettingsShortcut && input.focus.index == ui::ShortcutFilter)
+            HandleSettingsControl(state, input.focus);
         FocusLinkCreationPath(state, input.focus);
         FocusFileCheckPath(state, input.focus);
         return true;

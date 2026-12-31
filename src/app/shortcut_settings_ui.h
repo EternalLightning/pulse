@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <windows.h>
 #include "../ui/shortcut_settings_model.h"
 #include "command_shortcut.h"
 #include <span>
@@ -16,5 +17,8 @@ void PopulateShortcutSettings(ui::WindowViewModel& vm, const AppPrefs& prefs, st
 }
 namespace pulse {
 struct AppState;
+void LayoutShortcutFilter(AppState& state);
+bool SyncShortcutFilter(AppState& state, HWND edit);
+bool CaptureShortcutKey(AppState& state, unsigned key, unsigned modifiers);
 void HandleShortcutSettingsAction(AppState& state, int action, int command);
 }

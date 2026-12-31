@@ -413,8 +413,7 @@ private:
             for (int i = 0; i < count; ++i) {
                 FluentMenuItem item;
                 item.command = i + 1;
-                item.radio_group = true;
-                item.checked = item.radio = i == selected;
+                item.checked = i == selected;
                 auto choice = spec_;
                 choice.kind = static_cast<index::SearchKind>(i);
                 choice.custom_exts.clear();
@@ -429,18 +428,13 @@ private:
             }
             const auto rect = id == 4 ? NameHowRect() : id == 5 ? KindRect() : id == 6 ? LocationRect()
                 : id == 8 ? DateRect() : id == 9 ? SizeRect() : ModeRect();
-            POINT anchor{static_cast<LONG>(rect.left), static_cast<LONG>(rect.bottom + 4 * scale_)};
-            ClientToScreen(hwnd_, &anchor);
-            anchor.x -= FluentMenu::kShadowMargin;
-            anchor.y -= FluentMenu::kShadowMargin;
             FluentMenu menu;
             if (!menu.Create(hwnd_, &compositor_, scale_)) return;
             menu.SetTheme(dark_, accent_);
             RECT toggle{static_cast<LONG>(rect.left), static_cast<LONG>(rect.top),
                 static_cast<LONG>(rect.right), static_cast<LONG>(rect.bottom)};
             MapWindowPoints(hwnd_, nullptr, reinterpret_cast<POINT*>(&toggle), 2);
-            menu.SetToggleRect(toggle);
-            const int command = menu.TrackToolbarPopup(anchor, std::move(items));
+            const int command = menu.TrackDropdown(toggle, std::move(items));
             if (!command) return;
             const int value = command - 1;
             if (id == 4) spec_.name_how = static_cast<model::NameMatchHow>(value);

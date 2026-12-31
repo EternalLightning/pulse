@@ -216,6 +216,9 @@ void CALLBACK Drive(HWND, UINT, UINT_PTR, DWORD) {
         SendMessageW(dialog, WM_CLOSE, 0, 0);
     } else {
         Tab(); Check(GetFocus() == dialog, "advanced-search Tab reaches name-mode dropdown");
+        PostMessageW(dialog, WM_KEYDOWN, VK_DOWN, 0);
+        PostMessageW(dialog, WM_KEYDOWN, VK_RETURN, 0);
+        SendMessageW(dialog, WM_KEYDOWN, VK_RETURN, 0);
         ShiftTab(); Check(GetFocus() == first, "advanced-search Shift+Tab returns to name edit");
         for (int i = 0; i < 11; ++i) Tab();
         SendMessageW(dialog, WM_KEYDOWN, VK_SPACE, 0);
@@ -776,11 +779,14 @@ void CALLBACK DrivePicker(HWND, UINT, UINT_PTR timer, DWORD) {
     SendMessageW(picker, WM_KEYDOWN, VK_TAB, 0);
     Check(GetFocus() == picker, "Tab reaches the color mode control");
     Check(Snapshot(picker, L"color-mode-focus"), "color mode focus screenshot saved");
+    PostMessageW(picker, WM_KEYDOWN, VK_DOWN, 0);
+    PostMessageW(picker, WM_KEYDOWN, VK_RETURN, 0);
     SendMessageW(picker, WM_KEYDOWN, VK_RETURN, 0);
     Check(IsWindow(picker) && SendMessageW(picker, WM_APP + 0x2BC, 0, 0) == 1,
         "Enter on the mode control switches to HSV without accepting the popup");
     Check(Snapshot(picker, L"color-hsv-focus"), "HSV mode screenshot saved");
     CheckPickerTextAlignment(output / L"color-hsv-focus-96.png", false, 1.0f);
+    PostMessageW(picker, WM_KEYDOWN, VK_RETURN, 0);
     SendMessageW(picker, WM_KEYDOWN, VK_SPACE, 0);
     Check(SendMessageW(picker, WM_APP + 0x2BC, 0, 0) == 0,
         "Space on the mode control switches back to RGB");
@@ -894,7 +900,9 @@ void PickerStyle(HWND owner) {
         ui::HexColor(0x0078D4), 1, true), "picker forced high-contrast hover screenshot saved");
     drive_timer = SetTimer(nullptr, 0, 350, DrivePicker);
     uint32_t color = 0x3574BA;
-    const bool accepted = ui::ColorPickerPopup::Pick(owner, &compositor, nullptr, 1, {100, 80},
+    ui::FluentMenu mode_menu;
+    Check(mode_menu.Create(owner, &compositor, 1), "create live color mode dropdown");
+    const bool accepted = ui::ColorPickerPopup::Pick(owner, &compositor, &mode_menu, 1, {100, 80},
         color, false, color);
     CheckPickerExitSamples();
     KillTimer(nullptr, drive_timer);
@@ -921,8 +929,9 @@ void PickerStyle(HWND owner) {
 
 int wmain(int argc, wchar_t** argv) {
     using namespace pulse;
-    bool preview_style_only = false;
+    bool preview_style_only = false, advanced_only = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::wstring_view(argv[i]) == L"--advanced-only") advanced_only = true;
         if (std::wstring_view(argv[i]) == L"--preview-style-only") preview_style_only = true;
         if (std::wstring_view(argv[i]) == L"--dialog-buttons-only") dialog_buttons_only = true;
         if (std::wstring_view(argv[i]) == L"--dialog-titles-only") dialog_titles_only = dialog_buttons_only = true;
@@ -979,11 +988,16 @@ int wmain(int argc, wchar_t** argv) {
                 batch = false; active_class = L"PulseAdvancedSearchWindow";
                 drive_timer = SetTimer(nullptr, 0, 220, Drive);
                 model::AdvancedSearchSpec spec; spec.current_folder = output.wstring();
-                spec.location = model::LocationScope::CurrentFolder; spec.content = L"alpha";
+                spec.location = model::LocationScope::CurrentFolder; spec.content = L"alpha"; spec.name = L"example";
                 const auto search = ui::ShowAdvancedSearchDialog(owner, spec, dark, ui::HexColor(0x3574BA));
                 if (dialog_titles_only) Check(!search.accepted, "title fixture closes advanced search without submitting a query");
-                else Check(search.accepted && search.query.find(L"ww:") != std::wstring::npos &&
-                    search.query.find(L"case:") != std::wstring::npos, "keyboard checkboxes affect the compiled advanced query");
+                else {
+                    Check(search.accepted && search.query.find(L"example*") != std::wstring::npos,
+                        "name dropdown applies Starts With to the submitted query");
+                    Check(search.accepted && search.query.find(L"ww:") != std::wstring::npos &&
+                        search.query.find(L"case:") != std::wstring::npos, "keyboard checkboxes affect the compiled advanced query");
+                }
+                if (advanced_only) continue;
             }
             batch = true; active_class = L"PulseBatchRenameWindow"; drive_timer = SetTimer(nullptr, 0, 220, Drive);
             const auto renamed = ui::ShowBatchRenameDialog(owner, {left.wstring()}, dark,
@@ -1017,7 +1031,7 @@ int wmain(int argc, wchar_t** argv) {
             Check(decision.choice == ops::ConflictChoice::Cancel, "conflict fixture cancels without changing files");
         }
     }
-    if (dialog_buttons_only) {
+    if (dialog_buttons_only || advanced_only) {
         DestroyWindow(owner); OleUninitialize();
         std::printf("failures=%d\n", failures);
         return failures ? 1 : 0;

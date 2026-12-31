@@ -63,6 +63,7 @@ struct NavigationLayout;
 enum class PaneHeaderIcon;
 
 inline constexpr unsigned kSettingsContextExpandedMask = 0x3f00u;
+inline constexpr int kSettingsEncodingDropdown = 6;
 inline constexpr unsigned kSettingsDefaultExpandedMask = kSettingsContextExpandedMask | 0x3u;
 inline constexpr int kSettingsMenuFixedHit = 99990;
 inline constexpr int kSettingsMenuRowHit = 100000;
@@ -708,6 +709,7 @@ struct WindowViewModel {
     std::wstring settings_global_search_hotkey;
     std::wstring settings_global_search_error;
     std::wstring settings_content_summary;
+    std::wstring settings_content_encoding;
     bool address_search_has_text = false;
     std::wstring address_search_text;
     std::wstring address_search_placeholder;
@@ -733,6 +735,7 @@ struct WindowViewModel {
     FileCheckView settings_file_check;
     std::vector<ShortcutSettingsRow> settings_shortcuts;
     std::wstring settings_shortcut_filter;
+    bool settings_shortcut_filter_focused = false;
     uint32_t settings_home_access_hidden = 0;
     std::vector<HomeQuickAccessSettingsRow> settings_home_access_folders;
     float settings_scroll = 0.0f;

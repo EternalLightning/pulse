@@ -5,6 +5,7 @@
 
 #include "global_search_controller.h"
 #include "app_internal.h"
+#include "shortcut_settings_ui.h"
 #include "../common/localization.h"
 
 namespace pulse {
@@ -26,9 +27,10 @@ void ApplyGlobalSearchSettings(AppState& s) {
 }
 
 bool HandleGlobalSearchHotkeyCapture(AppState& s, unsigned key) {
-    if (!s.settings.global_search_hotkey_capturing()) return false;
+    if (!s.settings.global_search_hotkey_capturing() && !s.settings.shortcut_capture()) return false;
     if (!IsSettingsTab(ActiveTab(s))) {
         s.settings.CancelGlobalSearchHotkeyCapture();
+        s.settings.BeginShortcutCapture(0);
         return false;
     }
     UINT modifiers = 0;
@@ -36,6 +38,7 @@ bool HandleGlobalSearchHotkeyCapture(AppState& s, unsigned key) {
     if (GetKeyState(VK_MENU) & 0x8000) modifiers |= MOD_ALT;
     if (GetKeyState(VK_SHIFT) & 0x8000) modifiers |= MOD_SHIFT;
     if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) modifiers |= MOD_WIN;
+    if (CaptureShortcutKey(s, key, modifiers)) return true;
     const bool consumed = s.settings.CaptureGlobalSearchHotkey(key, modifiers);
     if (consumed) InvalidateRect(s.hwnd, nullptr, FALSE);
     return consumed;

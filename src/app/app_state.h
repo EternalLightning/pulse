@@ -328,6 +328,7 @@ struct AppState : AppCoreOwner {
     app::SearchHistoryWriter& searchHistoryWriter;
     app::SettingsController settings;
     app::SettingsInputState settings_input;
+    HWND shortcut_filter_edit = nullptr;
     app::TabController tabs;
     app::TrayController tray_controller;
     GlobalSearchHotkey globalSearchHotkey;

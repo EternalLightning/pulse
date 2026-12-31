@@ -1632,7 +1632,7 @@ struct SettingsLayout {
     D2D1_RECT_F nav_group_label[5]{};
     D2D1_RECT_F theme_row{}, theme_tile[3]{}, effect_choice{}, language_choice{};
     D2D1_RECT_F performance_row{}, text_compare_row{}, disclosure[2]{}, maintenance_clip{};
-    D2D1_RECT_F content_pause{}, content_options{}, content_rebuild{}, content_empty{};
+    D2D1_RECT_F content_pause{}, content_options{}, content_encoding_choice{}, content_rebuild{}, content_empty{};
     D2D1_RECT_F body{};
     D2D1_RECT_F nav{};
     D2D1_RECT_F content{};
@@ -1876,6 +1876,12 @@ SettingsLayout MakeSettingsLayout(const WindowViewModel& vm, const D2D1_RECT_F& 
             l10n::Get(l10n::StringId::GlobalSearchDesc),scale,painter);
         l.global_search_row = D2D1::RectF(card_left, y, card_right, y + global_search_height);
         y += global_search_height;
+        if (!vm.settings_global_search_error.empty()) {
+            y += 6 * scale;
+            l.shortcut_global_error = D2D1::RectF(card_left, y, card_right,
+                y + SettingsCaptionHeight(vm.settings_global_search_error, card_right - card_left, scale, painter));
+            y = l.shortcut_global_error.bottom + 8 * scale;
+        }
         const float pinyin_height=SettingsToggleHeight(card_right-card_left,
             l10n::Get(l10n::StringId::SearchPinyinDesc),scale,painter);
         l.search_pinyin_row = D2D1::RectF(card_left, y, card_right, y + pinyin_height);

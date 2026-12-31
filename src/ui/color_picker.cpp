@@ -996,14 +996,11 @@ void OpenModeCombo(State& s) {
     items[1].command = 2;
     items[1].text = L"HSV";
     items[1].checked = s.hsv_mode;
-    POINT pt{ s.base_x + s.present_dx + static_cast<int>(std::lround(s.r_combo.left)),
-              s.base_y + static_cast<int>(std::lround(s.r_combo.bottom)) +
-                  static_cast<int>(std::lround(4.0f * s.scale)) };
-    s.menu->SetToggleRect({pt.x,
+    const RECT anchor{s.base_x + s.present_dx + static_cast<LONG>(std::lround(s.r_combo.left)),
         s.base_y + static_cast<LONG>(std::lround(s.r_combo.top)),
         s.base_x + s.present_dx + static_cast<LONG>(std::lround(s.r_combo.right)),
-        s.base_y + static_cast<LONG>(std::lround(s.r_combo.bottom))});
-    const int cmd = s.menu->TrackToolbarPopup(pt, std::move(items));
+        s.base_y + static_cast<LONG>(std::lround(s.r_combo.bottom))};
+    const int cmd = s.menu->TrackDropdown(anchor, std::move(items));
     const bool want_hsv = cmd == 2 ? true : cmd == 1 ? false : s.hsv_mode;
     if (want_hsv != s.hsv_mode) {
         s.hsv_mode = want_hsv;

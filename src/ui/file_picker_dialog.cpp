@@ -2777,6 +2777,7 @@ private:
         case WM_KEYDOWN:
             if (Shortcut(wparam)) return 0;
             if (wparam == VK_TAB) MoveFocus(GetKeyState(VK_SHIFT) < 0);
+            else if (wparam == VK_ESCAPE && focus_ == Files && query_open_ && !waiting_ && !file_operation_) ToggleQuery();
             else if (wparam == VK_ESCAPE) CancelPicker();
             else if (focus_ == Files) {
                 keyboard_file_focus_ = true;

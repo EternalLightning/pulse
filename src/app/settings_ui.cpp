@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "app_internal.h"
+#include "settings_content_encoding.h"
 #include "link_creation_tool.h"
 #include "file_check_tool.h"
 #include "app_file_picker.h"
@@ -30,11 +31,6 @@ using H=ui::HitTestResult;
 ui::FluentMenuItem Item(int command,I title,bool checked=false) {
     ui::FluentMenuItem item;item.command=command;item.text=l10n::Get(title);item.checked=checked;
     return item;
-}
-int Popup(AppState& s,std::vector<ui::FluentMenuItem> items) {
-    if(!EnsureMenu(s)) return 0;
-    s.menu->SetTheme(s.darkMode,s.accentColor);
-    return s.menu->TrackPopup(SettingsPopupPoint(s),std::move(items));
 }
 int Dropdown(AppState& s, int index, std::vector<ui::FluentMenuItem> items) {
     if(!EnsureMenu(s)) return 0;
@@ -133,18 +129,17 @@ void FindSetting(AppState& s) {
         s.settings.SetScroll(offset,maximum);
     }
 }
-void ContentOptions(AppState& s) {
-    auto config = s.contentSearch.GetConfig();
-    if (config.roots.empty()) return;
-    const I encodings[]={I::ContentIndexAutoEncoding,I::ContentIndexUtf8Encoding,I::ContentIndexSystemEncoding,I::ContentIndexGbEncoding};
+void ChooseContentEncoding(AppState& s) {
+    const int selected = app::ContentEncodingSelection(s.contentSearch.GetConfig());
     std::vector<ui::FluentMenuItem> items;
-    for(int i=0;i<4;++i) items.push_back(Item(i+1,encodings[i],std::all_of(config.roots.begin(), config.roots.end(),
-        [&](const auto& root) { return static_cast<int>(root.encoding) == i; })));
-    const int command=Popup(s,std::move(items));
-    if(command<1 || command>4) return;
-    config=s.contentSearch.GetConfig();
-    config.default_encoding=static_cast<text::Encoding>(command-1);
-    for (auto& root : config.roots) root.encoding=static_cast<text::Encoding>(command-1);
+    for (int i = 0; i < static_cast<int>(app::kContentEncodingLabels.size()); ++i)
+        items.push_back(Item(i + 1, app::kContentEncodingLabels[i], i == selected));
+    const int command = Dropdown(s, ui::kSettingsEncodingDropdown, std::move(items));
+    if (command < 1 || command > static_cast<int>(app::kContentEncodingLabels.size())) return;
+    if (!s.contentSearch.ConfigurationReady()) return;
+    auto config = s.contentSearch.GetConfig();
+    config.default_encoding = static_cast<text::Encoding>(command - 1);
+    for (auto& root : config.roots) root.encoding = config.default_encoding;
     s.contentSearch.Configure(config);
 }
 
@@ -230,6 +225,10 @@ bool HandleSettingsControl(AppState& s,const H& hit) {
     case H::SettingsGlobalSearchHotkey: SetFocus(s.hwnd);s.settings.BeginGlobalSearchHotkeyCapture();break;
     case H::SettingsTheme: SetThemeMode(s,hit.index);break;
     case H::SettingsDropdown: {
+        if (hit.index == ui::kSettingsEncodingDropdown) {
+            ChooseContentEncoding(s);
+            break;
+        }
         std::vector<ui::FluentMenuItem> items;
         if (hit.index == 4) {
             auto preferences = s.appPrefs.terminal_display;
@@ -323,7 +322,6 @@ bool HandleSettingsControl(AppState& s,const H& hit) {
     }
     case H::SettingsContentAction:
         if(hit.index==1 && !s.contentSearch.InstantMode()) s.contentSearch.Pause(!s.contentSearch.GetStatus().paused);
-        else if(hit.index==2) ContentOptions(s);
         else if(hit.index==3 && !s.contentSearch.InstantMode() && !s.contentSearch.GetConfig().roots.empty()) s.contentSearch.Rebuild();
         break;
     case H::SettingsAboutAction:

@@ -67,7 +67,7 @@ const std::wstring& Text(StringId id) { return l10n::Get(id); }
 }
 
 struct GlobalSearchWindow::Impl {
-    std::function<void(const std::wstring&, bool)> open_callback;
+    ResultCallback result_callback;
     HWND hwnd = nullptr, edit = nullptr;
     ULONGLONG release_graphics_at = 0;
     bool graphics_idle = false;
@@ -460,10 +460,46 @@ struct GlobalSearchWindow::Impl {
         if (!rows.empty() || !busy || !error.empty()) ClearPreviousResults();
         ReorderResults(anchor);
     }
+    void InvokeResult(std::wstring path, ResultAction action) {
+        if (!result_callback || path.empty()) return;
+        if (action != ResultAction::CopyPath) Hide();
+        result_callback(path, action);
+    }
     void Open(bool location) {
-        if (!open_callback || rows.empty() || selected < 0 || selected >= static_cast<int>(rows.size())) return;
-        auto path = rows[static_cast<size_t>(selected)].path;
-        Hide(); open_callback(path, location);
+        if (selected < 0 || selected >= static_cast<int>(rows.size())) return;
+        InvokeResult(rows[static_cast<size_t>(selected)].path, location ? ResultAction::Location : ResultAction::Open);
+    }
+    void ResultMenu(POINT screen) {
+        int row = selected;
+        if (screen.x == -1 && screen.y == -1) {
+            if (focus != Focus::Results || row < 0 || row >= static_cast<int>(rows.size())) return;
+            const auto bounds = ResultLayout().ItemRect(row);
+            screen = {Px(32), Px(std::clamp(bounds.top + kRow * 0.5f, kResultsTop, kResultsTop + ViewHeight()))};
+            ClientToScreen(hwnd, &screen);
+        } else {
+            auto client = screen;
+            ScreenToClient(hwnd, &client);
+            row = ResultRowAt(client.x / scale, client.y / scale);
+        }
+        if (row < 0 || row >= static_cast<int>(rows.size()) || !result_callback || !PrepareMenu()) return;
+        // Results can be replaced or reordered while the menu pumps messages.
+        const auto path = rows[static_cast<size_t>(row)].path;
+        selected = row;
+        FocusControl(Focus::Results);
+        std::vector<ui::FluentMenuItem> items;
+        auto add = [&](ResultAction action, StringId id, const wchar_t* keys = L"") {
+            auto& item = items.emplace_back();
+            item.command = static_cast<int>(action);
+            item.text = Text(id);
+            item.shortcut = keys;
+        };
+        add(ResultAction::Open, StringId::Open, L"Enter");
+        add(ResultAction::Location, StringId::OpenLocation, L"Ctrl+Enter");
+        items.back().separator_after = true;
+        add(ResultAction::CopyPath, StringId::CopyPath);
+        add(ResultAction::Properties, StringId::Properties);
+        const int command = order_menu->TrackPopup(screen, std::move(items));
+        if (command && IsWindowVisible(hwnd)) InvokeResult(path, static_cast<ResultAction>(command));
     }
     void HideScopeTooltip() {
         if (hwnd) KillTimer(hwnd, kScopeTooltipTimer);
@@ -523,9 +559,9 @@ struct GlobalSearchWindow::Impl {
         default: return {};
         }
     }
-    Focus OrderControlAt(float x, float y) const {
-        for (Focus control : {Focus::Sort, Focus::Group})
-            if (Contains(ControlBounds(control), x, y)) return control;
+    Focus ControlAt(float x, float y) const {
+        for (Focus control : {Focus::Sort, Focus::Group, Focus::Name, Focus::Content, Focus::Everywhere, Focus::Current})
+            if ((control != Focus::Current || !current_folder.empty()) && Contains(ControlBounds(control), x, y)) return control;
         return Focus::Edit;
     }
     std::vector<ui::FluentMenuItem> OrderItems(Focus control) const {
@@ -564,15 +600,19 @@ struct GlobalSearchWindow::Impl {
         else descending = command == static_cast<int>(Sort::Type) + 3;
         ReorderResults(anchor, now);
     }
-    void OpenOrderMenu(Focus control) {
-        if (order_popup != Focus::Edit || !EnsureTarget()) return;
+    bool PrepareMenu() {
+        if (order_popup != Focus::Edit || (order_menu && order_menu->IsOpen()) || !EnsureTarget()) return false;
         if (!order_menu) order_menu.emplace();
-        if (!order_menu->Create(hwnd, &compositor, scale)) return;
+        if (!order_menu->Create(hwnd, &compositor, scale)) return false;
+        order_menu->SetTheme(dark, accent_color);
+        order_menu->SetTopmost(true);
+        return true;
+    }
+    void OpenOrderMenu(Focus control) {
+        if (!PrepareMenu()) return;
         const auto bounds = ControlBounds(control);
         POINT points[] = {{Px(bounds.left), Px(bounds.top)}, {Px(bounds.right), Px(bounds.bottom)}};
         MapWindowPoints(hwnd, nullptr, points, 2);
-        order_menu->SetTheme(dark, accent_color);
-        order_menu->SetTopmost(true);
         order_popup = control;
         Invalidate();
         const int command = order_menu->TrackDropdown({points[0].x, points[0].y, points[1].x, points[1].y}, OrderItems(control));
@@ -601,9 +641,9 @@ struct GlobalSearchWindow::Impl {
             if (key == VK_SPACE || key == VK_RETURN || key == VK_DOWN) { ActivateFocusedControl(); return true; }
             return false;
         }
-        if (key == VK_RETURN) { Open((GetKeyState(VK_CONTROL) & 0x8000) != 0); return true; }
+        if (key == VK_RETURN && (focus == Focus::Edit || focus == Focus::Results)) { Open((GetKeyState(VK_CONTROL) & 0x8000) != 0); return true; }
         if (focus != Focus::Edit && focus != Focus::Results) {
-            if (key == VK_SPACE) { ActivateFocusedControl(); return true; }
+            if (key == VK_SPACE || key == VK_RETURN) { ActivateFocusedControl(); return true; }
             if (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN) {
                 if (focus == Focus::Name || focus == Focus::Content)
                     FocusControl(focus == Focus::Name ? Focus::Content : Focus::Name);
@@ -868,6 +908,10 @@ struct GlobalSearchWindow::Impl {
             const auto draw_tab = [&](Focus tab, StringId label, bool active, bool enabled = true) {
                 auto bounds = ControlBounds(tab);
                 bounds.left += 4; bounds.right -= 4;
+                if (enabled && order_hover == tab) {
+                    brush->SetColor(order_press == tab ? theme.fill_pressed : theme.fill_hover);
+                    target->FillRoundedRectangle(D2D1::RoundedRect(bounds, 4, 4), brush.Get());
+                }
                 const bool mode_tab = tab == Focus::Name || tab == Focus::Content;
                 const bool center = !mode_tab || width < 470;
                 const float font_size = mode_tab ? 16.0f : 15.0f;
@@ -1053,7 +1097,7 @@ struct GlobalSearchWindow::Impl {
             }
             const float x = static_cast<float>(GET_X_LPARAM(lp)) / scale;
             const float y = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
-            const auto hovered = OrderControlAt(x, y);
+            const auto hovered = ControlAt(x, y);
             if (order_hover != hovered) { order_hover = hovered; Invalidate(); }
             UpdateScopeHover(x, y);
             return 0;
@@ -1066,20 +1110,13 @@ struct GlobalSearchWindow::Impl {
         case WM_LBUTTONDOWN: {
             const float x = static_cast<float>(GET_X_LPARAM(lp)) / scale, y = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
             HideScopeTooltip();
-            const auto order_control = OrderControlAt(x, y);
-            if (order_control != Focus::Edit) {
-                order_hover = order_press = order_control;
-                FocusControl(order_control);
+            const auto control = ControlAt(x, y);
+            if (control != Focus::Edit) {
+                order_hover = order_press = control;
+                FocusControl(control);
                 SetCapture(hwnd);
             } else if (y < kHeader && x > width - 70) Hide();
-            else if (y >= kHeader && y < 129) {
-                for (Focus tab : {Focus::Name, Focus::Content, Focus::Everywhere, Focus::Current}) {
-                    if ((tab == Focus::Current && current_folder.empty()) || !Contains(ControlBounds(tab), x, y)) continue;
-                    FocusControl(tab);
-                    ActivateFocusedControl();
-                    break;
-                }
-            } else if (const int row = ResultRowAt(x, y); row >= 0) {
+            else if (const int row = ResultRowAt(x, y); row >= 0) {
                 FocusControl(Focus::Results);
                 selected = row; ClampSelection(false); Invalidate();
             }
@@ -1093,10 +1130,17 @@ struct GlobalSearchWindow::Impl {
             if (GetCapture() == hwnd) ReleaseCapture();
             const float x = static_cast<float>(GET_X_LPARAM(lp)) / scale;
             const float y = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
-            if (OrderControlAt(x, y) == control) OpenOrderMenu(control);
+            if (ControlAt(x, y) == control && focus == control) ActivateFocusedControl();
             Invalidate();
             return 0;
         }
+        case WM_CONTEXTMENU:
+            if (reinterpret_cast<HWND>(wp) != hwnd) break;
+            ResultMenu({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+            return 0;
+        case WM_CANCELMODE:
+            if (GetCapture() == hwnd) ReleaseCapture();
+            [[fallthrough]];
         case WM_CAPTURECHANGED:
             if (order_press != Focus::Edit) { order_press = Focus::Edit; Invalidate(); }
             return 0;
@@ -1274,9 +1318,9 @@ void GlobalSearchWindow::SetAppearance(bool dark, ui::WindowEffect effect, const
     impl_->dark = dark; impl_->effect = effect; impl_->background_image = background_image; impl_->accent_color = accent;
     impl_->ApplyAppearance();
 }
-void GlobalSearchWindow::SetOpenCallback(std::function<void(const std::wstring&, bool)> callback) {
+void GlobalSearchWindow::SetResultCallback(ResultCallback callback) {
     if (!impl_) impl_ = std::make_unique<Impl>();
-    impl_->open_callback = std::move(callback);
+    impl_->result_callback = std::move(callback);
 }
 void GlobalSearchWindow::Hide() { if (impl_) impl_->Hide(); }
 void GlobalSearchWindow::Shutdown() { impl_.reset(); }

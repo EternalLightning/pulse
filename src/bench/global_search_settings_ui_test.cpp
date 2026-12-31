@@ -8,6 +8,10 @@
 #include <filesystem>
 #include <iostream>
 #include "interaction_feedback_cases.h"
+#include "content_search_fixture.h"
+#include "shortcut_settings_checks.h"
+#include "settings_menu_interaction_checks.h"
+#include <thread>
 
 int main(int argc, char** argv) {
     const bool maintenance_only = argc == 2 && std::string_view(argv[1]) == "--maintenance";
@@ -19,6 +23,16 @@ int main(int argc, char** argv) {
         std::cout << (ok ? "[PASS] " : "[FAIL] ") << label << std::endl;
         if (!ok) ++failures;
     };
+    bench::ContentSearchFixture fixture;
+    const bool menus_only = argc == 2 && std::string_view(argv[1]) == "--menu-interactions";
+    if (menus_only && !fixture.Initialize(L"../bench_data", L"settings-menu")) return 2;
+    if (maintenance_only && !fixture.Initialize(L"../bench_data", L"encoding-dropdown")) return 2;
+    if (argc == 2 && std::string_view(argv[1]) == "--shortcuts-only") {
+        if (!fixture.Initialize(L"../bench_data", L"shortcuts")) return 2;
+        bench::RunShortcutSettingsChecks(fixture.Root(), check);
+        CoUninitialize();
+        return failures ? 1 : 0;
+    }
     auto owned = std::make_unique<AppState>();
     auto& s = *owned;
     s.isolatedTest = true;
@@ -35,6 +49,17 @@ int main(int argc, char** argv) {
     s.renderer.SetCompositor(&s.compositor);
     s.window_tabs.EnsureDefault();
     s.pane = s.window_tabs.Active()->FocusedPane();
+    if (menus_only) {
+        ui::FluentMenuTestPeer::Run(s, fixture.Root(), check);
+        s.watches.Stop();
+        s.menu.reset();
+        s.renderer.SetCompositor(nullptr);
+        s.compositor.Shutdown();
+        DestroyWindow(s.hwnd);
+        s.hwnd = nullptr;
+        CoUninitialize();
+        return failures ? 1 : 0;
+    }
     ActiveTab(s)->current_path = app::MakeSettingsPath(app::SettingsController::PageName(10));
     s.settings.SelectPage(10);
     s.settings.BindUi(s.appPrefs, s.ctxMenuPrefs, s.index, s.networkIndex, {});
@@ -43,7 +68,8 @@ int main(int argc, char** argv) {
     ui::fluent::Painter painter(&s.compositor);
     for (const auto* language : {L"zh-CN", L"en-US"}) {
         l10n::SetLanguage(language);
-        for (float scale : {1.0f, 1.5f}) for (int width : {720, 1100}) for (bool dark : {false, true}) {
+        for (float scale : {1.0f, 1.5f}) for (int width : {640, 720, 1100}) for (bool dark : {false, true}) {
+            if (!maintenance_only && width == 640) continue;
             s.scale = scale;
             s.darkMode = dark;
             s.compositor.RecreateTextFormats(scale);
@@ -104,6 +130,7 @@ int main(int argc, char** argv) {
                 auto compact = index_vm;
                 compact.settings_content_folders.resize(1);
                 compact.settings_content_instant = true;
+                compact.settings_content_encoding = l10n::Get(l10n::StringId::ContentIndexSystemEncoding);
                 auto layout_at = [&](float progress) {
                     return ui::MakeSettingsLayout(compact, rect, scale, s.renderer.TitleBarHeight(),
                         28*scale, &painter, -1, false, progress);
@@ -113,6 +140,10 @@ int main(int argc, char** argv) {
                     closed.index_info.bottom == 0 && half.maintenance_clip.bottom < half.section[1].top &&
                     half.section[1].top > closed.section[1].top && half.section[1].top < opened.section[1].top,
                     "encoding follows heading and tracks clipped maintenance height");
+                if (state == 2) check(index_layout.shortcut_global_error.top >= toggle.bottom &&
+                    index_layout.shortcut_global_error.bottom <= index_layout.search_pinyin_row.top &&
+                    index_layout.shortcut_global_error.bottom > index_layout.shortcut_global_error.top,
+                    "hotkey conflict is visible next to the search toggle");
                 if (state == 2) check(fits(vm.settings_global_search_error,
                     layout.shortcut_global_error.right-layout.shortcut_global_error.left,
                     layout.shortcut_global_error.bottom-layout.shortcut_global_error.top),
@@ -132,6 +163,17 @@ int main(int argc, char** argv) {
                     s.compositor.Dc()->BeginDraw();
                     s.renderer.Render(index_vm, rect, theme);
                     check(SUCCEEDED(s.compositor.Dc()->EndDraw()), "compact search settings render completes");
+                    const auto& choice = closed.content_encoding_choice;
+                    const auto anchor = s.renderer.SettingsDropdownBounds(index_vm, ui::kSettingsEncodingDropdown,
+                        rect.right, rect.bottom);
+                    const auto target = s.renderer.HitTest(index_vm, rect, (choice.left+choice.right)/2,
+                        (choice.top+choice.bottom)/2);
+                    check(target.region == ui::HitTestResult::SettingsDropdown && target.index == ui::kSettingsEncodingDropdown &&
+                        anchor.left == choice.left && anchor.bottom == choice.bottom &&
+                        (width != 640 || choice.top >= closed.content_options.top + 56*scale) &&
+                        s.renderer.HitTest(index_vm, rect, closed.content_options.left+24*scale,
+                            closed.content_options.top+16*scale).region != ui::HitTestResult::SettingsDropdown,
+                        "encoding dropdown hit area and popup anchor match the button");
                     const auto content_file = output/(L"content-"+file.filename().wstring());
                     check(s.compositor.SaveSnapshot(content_file.c_str()), "compact search screenshot saved");
                     if (maintenance_only && width == 1100 && scale == 1 && !dark) {
@@ -142,12 +184,12 @@ int main(int argc, char** argv) {
                             ui::InteractionFeedbackUiTest::DrawMaintenanceFrame(s.renderer, index_vm, rect, theme, now, motion);
                             if (FAILED(s.compositor.Dc()->EndDraw())) return -1.0f;
                             for (const auto& h : s.renderer.SettingsControls(index_vm, rect)) {
-                                if (h.region == H::SettingsContentAction && h.index == 2) {
+                                if (h.region == H::SettingsDropdown && h.index == ui::kSettingsEncodingDropdown) {
                                     const auto& r = h.control_bounds;
                                     const auto hit_row = s.renderer.HitTest(index_vm, rect,
                                         (r.left+r.right)/2, (r.top+r.bottom)/2);
                                     if (r.bottom < closed.content.bottom &&
-                                        (hit_row.region != h.region || hit_row.index != 2)) return -1.0f;
+                                        (hit_row.region != h.region || hit_row.index != h.index)) return -1.0f;
                                     return r.top;
                                 }
                             }
@@ -171,6 +213,47 @@ int main(int argc, char** argv) {
                 if (maintenance_only) break;
             }
         }
+    }
+    if (maintenance_only) {
+        if (!s.contentSearch.SetDatabasePathForTesting(fixture.DatabasePath())) return 2;
+        s.contentSearch.Start(nullptr, 0, index::ContentAgentMode::Instant);
+        auto wait = [](auto ready) {
+            for (int i = 0; i < 300 && !ready(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return ready();
+        };
+        if (!wait([&] { return s.contentSearch.ConfigurationReady(); }) || !EnsureMenu(s)) return 2;
+        ActiveTab(s)->current_path = app::MakeSettingsPath(app::SettingsController::PageName(1));
+        s.settings.SelectPage(1);
+        s.settingsExpanded &= ~2u;
+        ui::HitTestResult dropdown;
+        dropdown.region = ui::HitTestResult::SettingsDropdown;
+        dropdown.index = ui::kSettingsEncodingDropdown;
+        auto choose = [&](int down, int key) {
+            s.menu->SetHoverFirstOnOpen(true);
+            for (int i = 0; i < down; ++i) PostThreadMessageW(GetCurrentThreadId(), WM_KEYDOWN, VK_DOWN, 0);
+            PostThreadMessageW(GetCurrentThreadId(), WM_KEYDOWN, key, 0);
+            HandleSettingsControl(s, dropdown);
+        };
+        choose(1, VK_RETURN);
+        check(wait([&] { return s.contentSearch.GetConfig().default_encoding == text::Encoding::Utf8; }) &&
+            BuildVm(s, false).settings_content_encoding == L"UTF-8", "keyboard selection sets default with no roots");
+        auto config = s.contentSearch.GetConfig();
+        config.roots = {{fixture.Root().wstring(), text::Encoding::Auto},
+                        {(fixture.Root()/L"profile").wstring(), text::Encoding::Utf8}};
+        s.contentSearch.Configure(config);
+        check(wait([&] { return s.contentSearch.GetConfig().roots.size() == 2; }) &&
+            BuildVm(s, false).settings_content_encoding == L"Mixed encodings", "different root encodings show mixed state");
+        const auto before_cancel = s.contentSearch.GetConfig();
+        choose(0, VK_ESCAPE);
+        check(s.contentSearch.GetConfig() == before_cancel, "Escape preserves the current encoding selection");
+        choose(3, VK_RETURN);
+        check(wait([&] {
+            auto current = s.contentSearch.GetConfig();
+            return current.default_encoding == text::Encoding::Gb18030 && current.roots.size() == 2 &&
+                current.roots[0].encoding == current.default_encoding && current.roots[1].encoding == current.default_encoding;
+        }) && BuildVm(s, false).settings_content_encoding == L"GB18030", "dropdown updates both roots and visible value");
+        s.contentSearch.Stop();
     }
     s.settings.ResetUi();
     s.renderer.SetCompositor(nullptr);

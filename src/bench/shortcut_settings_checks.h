@@ -9,46 +9,41 @@
 #include <functional>
 
 namespace pulse::bench::shortcut_settings_detail {
-inline HWND dialog_owner = nullptr;
-inline std::wstring dialog_text;
-inline bool dialog_driven = false, rejection_observed = false;
-inline unsigned timer_ticks = 0;
-
-inline BOOL CALLBACK FindInput(HWND window, LPARAM parameter) {
-    wchar_t name[80]{};
-    GetClassNameW(window, name, ARRAYSIZE(name));
-    if (GetWindow(window, GW_OWNER) == dialog_owner && std::wstring_view(name) == L"PulseInputDialog") {
-        *reinterpret_cast<HWND*>(parameter) = window;
-        return FALSE;
-    }
-    return TRUE;
-}
-
-inline void CALLBACK DriveInput(HWND, UINT, UINT_PTR timer, DWORD) {
-    HWND dialog = nullptr;
-    EnumThreadWindows(GetCurrentThreadId(), FindInput, reinterpret_cast<LPARAM>(&dialog));
-    if (!dialog || !GetDlgItem(dialog, 100)) {
-        if (++timer_ticks > 100 && dialog) SendMessageW(dialog, WM_CLOSE, 0, 0);
-        return;
-    }
-    KillTimer(nullptr, timer);
-    dialog_driven = true;
-    SetWindowTextW(GetDlgItem(dialog, 100), dialog_text.c_str());
-    SendMessageW(dialog, WM_COMMAND, IDOK, 0);
-    rejection_observed = IsWindow(dialog) != FALSE;
-    if (IsWindow(dialog)) SendMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
-}
-
-inline bool DialogAction(AppState& state, int action, int command, std::wstring text, bool reject = false) {
-    dialog_owner = state.hwnd; dialog_text = std::move(text);
-    dialog_driven = rejection_observed = false; timer_ticks = 0;
-    const auto timer = SetTimer(nullptr, 0, 50, DriveInput);
-    if (!timer) return false;
+inline bool Record(AppState& state, int command, unsigned key, unsigned modifiers, bool reject = false) {
     ui::HitTestResult hit;
-    hit.region = ui::HitTestResult::SettingsShortcut; hit.index = action; hit.sub_index = command;
+    hit.region = ui::HitTestResult::SettingsShortcut;
+    hit.index = ui::ShortcutEdit;
+    hit.sub_index = command;
     ActivateSettingsControl(state, hit);
+    if (state.settings.shortcut_capture() != command || !CaptureShortcutKey(state, key, modifiers)) return false;
+    const bool rejected = state.settings.shortcut_capture() == command;
+    if (rejected) CaptureShortcutKey(state, VK_ESCAPE, 0);
+    return rejected == reject && !state.settings.shortcut_capture();
+}
+
+inline bool dismissed = false;
+inline void CALLBACK CancelConfirmation(HWND, UINT, UINT_PTR timer, DWORD) {
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM) -> BOOL {
+        wchar_t name[64]{};
+        GetClassNameW(hwnd, name, ARRAYSIZE(name));
+        if (std::wstring_view(name) != L"PulseConfirmWindow") return TRUE;
+        dismissed = true;
+        PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        return FALSE;
+    }, 0);
+    if (dismissed) KillTimer(nullptr, timer);
+}
+
+inline bool CancelReset(AppState& s, ui::HitTestResult::Region region, int action) {
+    dismissed = false;
+    const auto timer = SetTimer(nullptr, 0, 30, CancelConfirmation);
+    if (!timer) return false;
+    ui::HitTestResult h;
+    h.region = region;
+    h.index = action;
+    ActivateSettingsControl(s, h);
     KillTimer(nullptr, timer);
-    return dialog_driven && (reject ? rejection_observed : !rejection_observed);
+    return dismissed;
 }
 
 inline bool Nonoverlapping(D2D1_RECT_F a, D2D1_RECT_F b) {
@@ -132,7 +127,7 @@ inline void RunShortcutSettingsChecks(const std::filesystem::path& root,
     HandleShortcutSettingsAction(s, ui::ShortcutEdit, app::CmdMiddleCloseTab);
     check(app::EffectiveCommandShortcut(app::CmdMiddleCloseTab) == app::CommandShortcut{app::kMiddleClick, true},
           "selecting Ctrl+middle click from the gesture menu updates the live binding");
-    check(DialogAction(s, ui::ShortcutEdit, app::CmdRenameNext, L"Tab") &&
+    check(Record(s, app::CmdRenameNext, VK_TAB, 0) &&
           app::LookupRenameShortcut(VK_TAB, false, false, false) == app::CmdRenameNext,
           "keyboard editor accepts Tab for sequential rename");
     app::CommandShortcut f8{VK_F8};
@@ -151,26 +146,34 @@ inline void RunShortcutSettingsChecks(const std::filesystem::path& root,
     s.appPrefs.global_search_enabled = true;
     s.appPrefs.global_search_modifiers = MOD_CONTROL | MOD_SHIFT;
     s.appPrefs.global_search_key = 'Y';
-    check(DialogAction(s, ui::ShortcutEdit, app::CmdCopy, L"Ctrl+T", true) &&
+    check(Record(s, app::CmdCopy, 'T', MOD_CONTROL, true) &&
         app::EffectiveCommandShortcut(app::CmdCopy).key == 'C',
         "shortcut input rejects a combination assigned to new tab and cancel preserves the binding");
-    check(DialogAction(s, ui::ShortcutEdit, app::CmdCopy, L"Ctrl+V", true) &&
+    check(Record(s, app::CmdCopy, 'V', MOD_CONTROL, true) &&
         app::EffectiveCommandShortcut(app::CmdCopy).key == 'C',
         "shortcut input rejects another command's effective binding");
-    check(DialogAction(s, ui::ShortcutEdit, app::CmdCopy, L"Ctrl+Shift+Y", true) &&
+    check(Record(s, app::CmdCopy, 'Y', MOD_CONTROL | MOD_SHIFT, true) &&
         app::EffectiveCommandShortcut(app::CmdCopy).key == 'C',
         "shortcut input protects the configured global search combination");
-    check(DialogAction(s, ui::ShortcutEdit, app::CmdCopy, L"F8") &&
+    check(Record(s, app::CmdCopy, VK_F8, 0) &&
         app::LookupCommandShortcut(VK_F8, false, false, false) == app::CmdCopy,
         "ordinary settings edit accepts a valid shortcut and applies dispatch immediately");
     const auto copy_rows = app::BuildShortcutSettingsRows(s.appPrefs.command_shortcuts, L"f8");
     check(copy_rows.size() == 1 && copy_rows[0].command == app::CmdCopy && copy_rows[0].customized,
         "shortcut search matches effective bindings without case sensitivity");
-    check(DialogAction(s, ui::ShortcutFilter, -1, L"f8") && s.settings.shortcut_filter() == L"f8" &&
+    HandleShortcutSettingsAction(s, ui::ShortcutFilter, -1);
+    check(s.shortcut_filter_edit && SetWindowTextW(s.shortcut_filter_edit, L"f8") &&
+        SyncShortcutFilter(s, s.shortcut_filter_edit) && s.settings.shortcut_filter() == L"f8" &&
         BuildVm(s, false).settings_shortcuts.size() == 1,
         "search input filters the actual settings page model");
     HandleShortcutSettingsAction(s, ui::ShortcutClearFilter, -1);
     check(s.settings.shortcut_filter().empty(), "clear search restores the full command list");
+    check(CancelReset(s, H::SettingsShortcut, ui::ShortcutResetAll) &&
+        app::EffectiveCommandShortcut(app::CmdCopy).key == VK_F8, "cancel preserves shortcut overrides");
+    s.ctxMenuPrefs.builtin_hidden = 1;
+    check(CancelReset(s, H::SettingsToggle, 67) && s.ctxMenuPrefs.builtin_hidden == 1,
+          "cancel preserves hidden context commands");
+    check(CancelReset(s, H::SettingsSysCtx, ui::kSysCtxRestoreAll), "system restore uses a cancellable dialog");
     s.appPrefs.global_search_modifiers = MOD_CONTROL; s.appPrefs.global_search_key = 'C';
     HandleShortcutSettingsAction(s, ui::ShortcutResetAll, -1);
     check(app::EffectiveCommandShortcut(app::CmdCopy).key == VK_F8 &&
@@ -262,6 +265,8 @@ inline void RunShortcutSettingsChecks(const std::filesystem::path& root,
     }
     app::ConfigureCommandShortcuts({});
     s.settings.ResetUi(); s.watches.Stop();
+    if (s.shortcut_filter_edit) DestroyWindow(s.shortcut_filter_edit);
+    s.menu.reset();
     s.renderer.SetCompositor(nullptr); s.compositor.Shutdown();
     DestroyWindow(s.hwnd); s.hwnd = nullptr;
 }

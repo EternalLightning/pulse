@@ -109,22 +109,22 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
             DrawSettingsSegment(vm, item);
         }
     };
+    const auto dropdown = [&](D2D1_RECT_F r, D2D1_RECT_F c, I title, const std::wstring& desc, const std::wstring& value, int id) {
+        const auto* icon = id == kSettingsEncodingDropdown ? L"\xE8A5" : id == 3 ? command_icons::kEmbeddedTerminalGlyph :
+            id >= 4 ? L"\xE8D2" : id == 0 ? L"\xE790" : L"\xE8C1";
+        label(r, l10n::Get(title), desc, icon,
+              c.left < r.left + 100 * scale_ ? r.right - 16 * scale_ : c.left - 12 * scale_);
+        fluent::ButtonSpec control{};
+        control.bounds = c;
+        control.text = value;
+        control.drop_down = true;
+        control.state.hovered = IsHovered(vm, H::SettingsDropdown, id);
+        DrawSettingsButton(vm, control);
+    };
     if (IsSettingsCategory(vm.settings_page)) {
         for (int i = 0; i < lay.section_count; ++i) section(i, lay.section_title[i]);
         for (const auto &row : lay.category_rows) draw_card(row);
         const I languages[] = {I::LanguageSystem, I::LanguageZhCN, I::LanguageEnUS};
-        const auto dropdown = [&](D2D1_RECT_F r, D2D1_RECT_F c, I title, const std::wstring& desc, const std::wstring& value, int id) {
-            const auto* icon = id == 3 ? command_icons::kEmbeddedTerminalGlyph :
-                id >= 4 ? L"\xE8D2" : id == 0 ? L"\xE790" : L"\xE8C1";
-            label(r, l10n::Get(title), desc, icon,
-                  c.left < r.left + 100 * scale_ ? r.right - 16 * scale_ : c.left - 12 * scale_);
-            fluent::ButtonSpec control{};
-            control.bounds = c;
-            control.text = value;
-            control.drop_down = true;
-            control.state.hovered = IsHovered(vm, H::SettingsDropdown, id);
-            DrawSettingsButton(vm, control);
-        };
         if (vm.settings_page == 0) {
             const bool small_theme = lay.theme_tile[0].left < lay.theme_row.left + 100 * scale_;
             label(lay.theme_row, l10n::Get(I::SettingsTheme), L"",
@@ -471,8 +471,8 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
             label(lay.content_empty,l10n::Get(I::ContentIndexEmpty),l10n::Get(I::SettingsContentEmptyHelp),L"\xE8B7",lay.content_empty.right-16*scale_);
         }
         if(!vm.settings_content_instant && !vm.settings_content_folders.empty()) button(lay.content_pause,l10n::Get(vm.settings_content_paused ? I::ContentIndexResume : I::ContentIndexPause),H::SettingsContentAction,1);
-        label(lay.content_options,l10n::Get(I::SettingsContentOptions),l10n::Get(I::SettingsContentOptionsDesc),L"\xE8A5");
-        DrawIconText(lay.content_options.right-38*scale_,lay.content_options.top+22*scale_,18*scale_,18*scale_,L"\xE76C",L"",theme.text_secondary,0.75f);
+        dropdown(lay.content_options, lay.content_encoding_choice, I::SettingsContentOptions,
+                 l10n::Get(I::SettingsContentOptionsDesc), vm.settings_content_encoding, kSettingsEncodingDropdown);
         if(!vm.settings_content_instant && !vm.settings_content_folders.empty()) {
         label(lay.content_rebuild,l10n::Get(I::ContentIndexRebuild),l10n::Get(I::SettingsContentRebuildHelp),L"\xE72C");
         DrawIconText(lay.content_rebuild.right-38*scale_,lay.content_rebuild.top+22*scale_,18*scale_,18*scale_,L"\xE76C",L"",theme.text_secondary,0.75f);

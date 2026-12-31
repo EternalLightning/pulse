@@ -27,7 +27,9 @@ public:
     void BindFilenameClients(index::IndexClient& filenames, index::NetworkAgentClient& network, uint32_t& next_request);
     void BindDisplayAliases(app::WorkerPool& worker, model::DisplayAliasSnapshot aliases);
     // Invoked on the UI thread; callback targets must outlive this window.
-    void SetOpenCallback(std::function<void(const std::wstring&, bool)> callback);
+    enum class ResultAction { Open = 1, Location, CopyPath, Properties };
+    using ResultCallback = std::function<void(const std::wstring&, ResultAction)>;
+    void SetResultCallback(ResultCallback callback);
     void SetAppearance(bool dark, ui::WindowEffect effect, const std::wstring& background_image, D2D1_COLOR_F accent);
     void Hide();
     void Shutdown();

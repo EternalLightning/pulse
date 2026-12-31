@@ -256,8 +256,16 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             if(ContainsPt(lay.text_compare_row,x,y)) {r.region=HitTestResult::SettingsToggle;r.index=33;return r;}
             for(int list_row=0;list_row<3;++list_row)
                 if(ContainsPt(lay.list_style_row[list_row],x,y)) {r.region=HitTestResult::SettingsToggle;r.index=17+list_row;return r;}
-            const D2D1_RECT_F actions[]={lay.content_pause,lay.content_options,lay.content_rebuild};
-            for(int i=0;i<3;++i) if(ContainsPt(actions[i],x,y)) {r.region=HitTestResult::SettingsContentAction;r.index=i+1;return r;}
+            if (ContainsPt(lay.content_encoding_choice, x, y)) {
+                r.region = HitTestResult::SettingsDropdown;
+                r.index = kSettingsEncodingDropdown;
+                return r;
+            }
+            if (ContainsPt(lay.content_pause, x, y) || ContainsPt(lay.content_rebuild, x, y)) {
+                r.region = HitTestResult::SettingsContentAction;
+                r.index = ContainsPt(lay.content_pause, x, y) ? 1 : 3;
+                return r;
+            }
 
             if (IsSettingsCategory(vm.settings_page)) {
                 if(ContainsPt(lay.explorer_takeover_row,x,y)) {r.region=HitTestResult::SettingsToggle;r.index=24;return r;}

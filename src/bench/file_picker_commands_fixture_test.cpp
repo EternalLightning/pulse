@@ -669,15 +669,18 @@ bool PickerQueryReveal(const std::filesystem::path& root) {
                 reversed = sampled && IsWindowVisible(query) && top() <= middle + 1 &&
                     WaitFor([&] { return top() == end && ui::EditSurfaceOpacity(query) == 255; }, 1000);
             } else reversed = opened;
-            toggle();
-            closed = WaitFor([&] { return !IsWindowVisible(query); }, 1000) && ui::EditSurfaceOpacity(query) == 0;
+            SendMessageW(query, WM_KEYDOWN, VK_RETURN, 0);
+            SendMessageW(picker, WM_KEYDOWN, VK_ESCAPE, 0);
+            closed = WaitFor([&] { return !IsWindowVisible(query); }, 1000) &&
+                IsWindowVisible(picker) && ui::EditSurfaceOpacity(query) == 0;
+            if (closed) SendMessageW(picker, WM_KEYDOWN, VK_ESCAPE, 0);
             finish = true;
         });
     };
     ui::FilePickerResult result;
     const bool accepted = ui::ShowFilePicker(nullptr, spec, false, {0.0f, 0.47f, 0.83f, 1.0f}, result);
     if (driver.joinable()) driver.join();
-    std::printf("[%s] picker query edit opens, reverses in flight, and stops at its hidden state\n",
+    std::printf("[%s] picker query opens, reverses, and exits before picker on Enter then Escape\n",
         opened && reversed && closed && !accepted ? "PASS" : "FAIL");
     return opened && reversed && closed && !accepted;
 }

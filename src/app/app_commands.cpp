@@ -18,6 +18,7 @@
 #include "app_internal.h"
 #include "app_terminal.h"
 #include "command_customization_ui.h"
+#include "command_catalog.h"
 #include "toolbar_menus.h"
 #include "path_aliases_ui.h"
 #include "../fs/shell_namespace.h"
@@ -2538,6 +2539,21 @@ bool SelectedQuickPreviewItem(AppState& s, ui::QuickPreviewItem& item) {
 
 void EnsureQuickPreviewWindow(AppState& s) {
     if (s.quickPreview.hwnd() || s.exit_requested || s.ui_schedule.stopped || !s.hwnd) return;
+    using Action = ui::QuickPreviewAction;
+    static constexpr struct { int command; Action action; } bindings[] = {
+        {app::CmdCut, Action::Cut}, {app::CmdCopy, Action::Copy}, {app::CmdCopyPath, Action::CopyPath},
+        {app::CmdRename, Action::Rename}, {app::CmdDelete, Action::Delete}, {app::CmdProperties, Action::Properties}
+    };
+    s.quickPreview.SetShortcuts([](unsigned key, bool ctrl, bool shift, bool alt) {
+        const int command = app::LookupCommandShortcut(key, ctrl, shift, alt);
+        for (const auto& binding : bindings)
+            if (binding.command == command) return binding.action;
+        return Action::None;
+    }, [](Action action) {
+        for (const auto& binding : bindings)
+            if (binding.action == action) return app::CommandShortcutText(app::EffectiveCommandShortcut(binding.command));
+        return std::wstring{};
+    });
     s.quickPreview.Initialize(s.hwnd, WM_QUICK_PREVIEW_NAVIGATE,
         WM_QUICK_PREVIEW_OPEN, WM_QUICK_PREVIEW_COMMAND, s.renderer.SharedThumbnailCache());
 }

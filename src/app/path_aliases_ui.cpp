@@ -155,6 +155,7 @@ void ShowPathAliases(AppState& s) {
     for (size_t i = 0; i < snapshot.aliases.Items().size(); ++i) {
         const auto& alias = snapshot.aliases.Items()[i];
         ui::FluentMenuItem item; item.command = static_cast<int>(i) + 2;
+        item.context_command = -item.command;
         item.text = L"@" + alias.name; item.shortcut = alias.target;
         items.push_back(std::move(item));
     }
@@ -165,18 +166,22 @@ void ShowPathAliases(AppState& s) {
         Edit(s, {}, model::PathAliases::ValidTarget(target) ? target : std::wstring{});
         return;
     }
-    const auto index = static_cast<size_t>(choice - 2);
-    if (choice < 2 || index >= snapshot.aliases.Items().size()) return;
+    if (choice == 0) return;
+    const auto index = static_cast<size_t>((choice < 0 ? -choice : choice) - 2);
+    if (index >= snapshot.aliases.Items().size()) return;
     const auto alias = snapshot.aliases.Items()[index];
+    if (choice > 0) {
+        NavigateTo(s, alias.target);
+        return;
+    }
+    GetCursorPos(&point);
     std::vector<ui::FluentMenuItem> actions;
-    for (const auto& entry : {std::pair{1, l10n::Pick(L"打开", L"Open")},
-                              std::pair{2, l10n::Pick(L"编辑…", L"Edit…")},
+    for (const auto& entry : {std::pair{2, l10n::Pick(L"编辑…", L"Edit…")},
                               std::pair{3, l10n::Pick(L"移除", L"Remove")}}) {
         ui::FluentMenuItem item; item.command = entry.first; item.text = entry.second; actions.push_back(std::move(item));
     }
     const int action = s.menu->TrackPopup(point, std::move(actions));
-    if (action == 1) NavigateTo(s, alias.target);
-    else if (action == 2) Edit(s, alias.name, alias.target);
+    if (action == 2) Edit(s, alias.name, alias.target);
     else if (action == 3) {
         auto aliases = snapshot.aliases; aliases.Remove(alias.name);
         if (!Store().Commit(std::move(aliases), snapshot.revision))

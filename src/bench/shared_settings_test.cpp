@@ -147,9 +147,9 @@ int main(int argc, char** argv) {
                 auto action_hit = [&](const auto& r) {
                     return s.renderer.HitTest(action_vm, rect, (r.left+r.right)/2, (r.top+r.bottom)/2);
                 };
-                const auto options_hit = action_hit(action_layout.content_options);
+                const auto options_hit = action_hit(action_layout.content_encoding_choice);
                 const auto rebuild_hit = action_hit(action_layout.content_rebuild);
-                const bool actions_hit = options_hit.region == ui::HitTestResult::SettingsContentAction && options_hit.index == 2 &&
+                const bool actions_hit = options_hit.region == ui::HitTestResult::SettingsDropdown && options_hit.index == ui::kSettingsEncodingDropdown &&
                     rebuild_hit.region == ui::HitTestResult::SettingsContentAction && rebuild_hit.index == 3;
                 check(actions_hit, "encoding and rebuild have separate working hit targets");
                 if (!actions_visible || !actions_hit) {
@@ -208,7 +208,8 @@ int main(int argc, char** argv) {
     EnsureMenu(s); s.menu->SetHoverFirstOnOpen(true);
     PostThreadMessageW(GetCurrentThreadId(), WM_KEYDOWN, VK_DOWN, 0);
     PostThreadMessageW(GetCurrentThreadId(), WM_KEYDOWN, VK_RETURN, 0);
-    action.index = 2; HandleSettingsControl(s, action);
+    auto encoding = action; encoding.region = ui::HitTestResult::SettingsDropdown;
+    encoding.index = ui::kSettingsEncodingDropdown; HandleSettingsControl(s, encoding);
     check(wait([&] { auto current = s.contentSearch.GetConfig(); return current.roots.size() == 1 &&
         current.roots.front().encoding == text::Encoding::Utf8 && current.shared_scope; }),
         "encoding menu changes parsing without changing shared scope");

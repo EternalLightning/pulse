@@ -57,6 +57,60 @@ struct QuickPreviewPlaybackProbe {
         item.modified = (uint64_t{data.ftLastWriteTime.dwHighDateTime} << 32) | data.ftLastWriteTime.dwLowDateTime;
         return item;
     }
+    static int RunPreviewInput() {
+        using A = QuickPreviewAction;
+        using Button = QuickPreviewWindow::ChromeButton;
+        HWND owner = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"Input fixture", WS_POPUP,
+            -20000, -20000, 640, 480, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        constexpr UINT nav = WM_APP + 1, action = WM_APP + 3;
+        {
+            QuickPreviewWindow q;
+            if (!owner || !q.Initialize(owner, nav, WM_APP + 2, action)) return 1;
+            q.SetShortcuts([](unsigned key, bool ctrl, bool shift, bool) {
+                if (key == 'X' && ctrl) return A::Cut;
+                if (key == VK_F8 && shift) return A::Delete;
+                return A::None;
+            }, nullptr);
+            MSG msg{};
+            const auto posted = [&](UINT id) { return PeekMessageW(&msg, owner, id, id, PM_REMOVE); };
+            for (auto kind : {QuickPreviewWindow::NativeKind::Text, QuickPreviewWindow::NativeKind::Hex}) {
+                q.native_kind_ = kind;
+                q.sel_focus_ = 2;
+                q.HandleFileKey('X', true, false, false, false);
+                q.HandleFileKey(VK_DELETE, false, true, false, false);
+                q.HandleFileKey(VK_F8, false, true, false, false);
+                Check(!posted(action) && !q.CanInvoke(A::Delete) && !q.CanInvoke(A::Cut) &&
+                    q.CanInvoke(A::CopyPath), "selection blocks cut and both delete actions");
+            }
+            q.sel_focus_ = 0;
+            Check(!q.HandleFileKey(VK_DELETE, false, false, false, false) && !posted(action),
+                "unbound Delete has no effect");
+            q.HandleFileKey(VK_F8, false, true, false, false);
+            Check(posted(action) && msg.wParam == static_cast<WPARAM>(A::Delete) && !msg.lParam,
+                "custom Shift shortcut requests ordinary delete");
+            q.HandleFileKey(VK_DELETE, false, true, false, false);
+            Check(posted(action) && msg.lParam == 1, "Shift+Delete requests permanent delete");
+            q.HandleFileKey(VK_F8, false, true, false, true);
+            q.item_.read_only = true;
+            q.HandleFileKey(VK_DELETE, false, true, false, false);
+            Check(!posted(action), "auto-repeat and read-only deletion blocked");
+            const auto rect = q.ChromeButtonRect(Button::Next);
+            const auto hit = MAKELPARAM(static_cast<int>((rect.left + rect.right) / 2), 8);
+            const auto down = [&] { SendMessageW(q.hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, hit); };
+            down();
+            Check(!posted(nav), "navigation waits for release");
+            SendMessageW(q.hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(0, 100));
+            down();
+            SendMessageW(q.hwnd_, WM_CANCELMODE, 0, 0);
+            SendMessageW(q.hwnd_, WM_LBUTTONUP, 0, hit);
+            Check(!posted(nav), "drag away and capture cancellation suppress navigation");
+            down();
+            SendMessageW(q.hwnd_, WM_LBUTTONUP, 0, hit);
+            Check(posted(nav) && msg.wParam == 1 && !posted(nav), "matching release navigates once");
+        }
+        DestroyWindow(owner);
+        return failures ? 1 : 0;
+    }
     static int RunTitleFallback() {
         const auto output = std::filesystem::absolute(L"bench_data/review-title-fallback");
         std::filesystem::create_directories(output);
@@ -559,7 +613,8 @@ int wmain(int argc, wchar_t** argv) {
     OleInitialize(nullptr);
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES}; InitCommonControlsEx(&controls);
     pulse::l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
-    const int result = title_only ? pulse::ui::QuickPreviewPlaybackProbe::RunTitleFallback()
+    const int result = wcscmp(argv[1], L"--preview-input") == 0 ? pulse::ui::QuickPreviewPlaybackProbe::RunPreviewInput()
+        : title_only ? pulse::ui::QuickPreviewPlaybackProbe::RunTitleFallback()
         : smooth_scroll_only ? pulse::ui::QuickPreviewPlaybackProbe::RunSmoothScroll()
         : end_seek_only ? pulse::ui::QuickPreviewPlaybackProbe::RunEndSeek(argv[2])
         : video_only ? pulse::ui::QuickPreviewPlaybackProbe::RunVideo(argv[2])

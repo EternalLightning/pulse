@@ -126,13 +126,9 @@ void TabController::ShowGroupMenu(WindowTabs& tabs, int group_id, POINT screen_p
     menu.SetFilterPlaceholder(TabText(Text::TabGroupName));
     menu.SetInitialFilterText(group->name);
     menu.SetFilterMinWidth(260.0f);
-    const auto build = [&](const std::wstring& query) {
-        TabGroup* current = FindGroup(tabs, id);
-        if (current && current->name != query) {
-            WillChangeTabStrip();
-            current->name = query;
-            Changed();
-        }
+    menu.SetHoverFirstOnOpen(false);
+    const auto build = [&](const std::wstring&) {
+        const TabGroup* current = FindGroup(tabs, id);
         std::vector<ui::FluentMenuItem> items;
         ui::FluentMenuItem colors;
         for (int i = 0; i < static_cast<int>(std::size(kPalette)); ++i) {
@@ -151,6 +147,11 @@ void TabController::ShowGroupMenu(WindowTabs& tabs, int group_id, POINT screen_p
     };
     const int command = menu.TrackPopup(screen_pt, build(group->name), build);
     menu.SetFilterPlaceholder(TabText(Text::TabMenuSearch));
+    if (!command && !menu.LastFilterCommitted()) return;
+    if (auto* current = FindGroup(tabs, id); current && current->name != menu.LastFilterQuery()) {
+        WillChangeTabStrip();
+        current->name = menu.LastFilterQuery();
+    }
 
     if (command >= CmdTabColorBase &&
         command < CmdTabColorBase + static_cast<int>(std::size(kPalette))) {

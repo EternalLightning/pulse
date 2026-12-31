@@ -567,6 +567,9 @@ LRESULT CALLBACK FluentMenu::MenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     case WM_CAPTURECHANGED:
         if (!is_sub) self->slider_drag_row_ = -1;
         break;
+    case WM_RBUTTONUP:
+        if (!is_sub) self->OnMouse({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}, true, true);
+        return 0;
     case WM_LBUTTONUP: {
         POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         if (is_sub) self->OnSubMouse(pt, true, depth);
@@ -1239,7 +1242,8 @@ void FluentMenu::BeginSliderDrag(POINT client_pt) {
     OnMouse(client_pt, false);
 }
 
-void FluentMenu::OnMouse(POINT client_pt, bool button_up) {
+void FluentMenu::OnMouse(POINT client_pt, bool button_up, bool context) {
+    if (context && slider_drag_row_ >= 0) return;
     if (!open_ || animating_out_) return;
     if (slider_drag_row_ >= 0) {
         const int row = slider_drag_row_;
@@ -1259,6 +1263,10 @@ void FluentMenu::OnMouse(POINT client_pt, bool button_up) {
     int row = client_pt.x >= kShadowMargin && client_pt.x < kShadowMargin + model_.WidthPx() &&
         y >= 0 && y < BodyHeightPx() ? model_.HitTestRow(y + scroll_y_) : -1;
     const FluentMenuItem* it = model_.At(row);
+    if (context) {
+        if (it && it->enabled && it->context_command) InvokeCommand(it->context_command);
+        return;
+    }
     const bool flyout_header = it && it->enabled && !it->children.empty();
     if (!button_up && DeferHover(0, row, client_pt)) return;
     if (button_up) {
@@ -1671,6 +1679,11 @@ bool FluentMenu::HandleMenuKey(WPARAM key) {
     const int current_row = depth >= 0 ? flyouts_[depth]->hover : hover_row_;
     const int current_choice = depth >= 0 ? flyouts_[depth]->hover_swatch : hover_swatch_;
     const auto* group = current_model.At(current_row);
+    if (depth < 0 && group && group->enabled && group->context_command &&
+        (key == VK_APPS || (key == VK_F10 && GetKeyState(VK_SHIFT) < 0))) {
+        InvokeCommand(group->context_command);
+        return true;
+    }
     if (depth < 0 && group && group->enabled && SwatchStripHasGlyphs(*group) &&
         (key == VK_LEFT || key == VK_RIGHT || (key == VK_RETURN && current_choice >= 0))) {
         const int last = static_cast<int>(group->quick_swatches.size()) - 1;
@@ -2130,7 +2143,7 @@ void FluentMenu::RefreshFilter() {
     model_.SetItems(std::move(items));
     model_.Layout(compositor_->DwriteFactory(), scale_,
                   (filter_min_width_ > 0.0f ? filter_min_width_ : 440.0f) * scale_, compositor_);
-    hover_row_ = model_.FirstEnabled();
+    hover_row_ = (external_edit_ || hover_first_on_open_) ? model_.FirstEnabled() : -1;
     hover_swatch_ = -1;
     LayoutWindow(popup_pt_);
     if (Render()) PresentCurrent();

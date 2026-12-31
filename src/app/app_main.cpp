@@ -9,6 +9,7 @@
 #include "archive_commands.h"
 #include "context_menu_settings_drag.h"
 #include "command_catalog.h"
+#include "about_info.h"
 #include "shortcut_settings_ui.h"
 #include "system_ctx_preview_drag.h"
 #include "app_exit.h"
@@ -303,6 +304,7 @@ bool Render(AppState& s, bool schedule_frame) {
     if (s.filterEditing) LayoutFilterEditor(s);
     LayoutLinkCreationEditor(s);
     LayoutFileCheckEditor(s);
+    LayoutShortcutFilter(s);
     CompleteFilterFocus(s);
 
     if (s.shot.active && !s.timing.first_frame_recorded) {
@@ -726,9 +728,18 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         // Shell dialogs (打开方式…/属性) must be owned by the Pulse window.
         s->ops.SetUiWindow(hwnd);
         s->ops.Start([hwnd] { PostMessageW(hwnd, WM_OPS_NOTIFY, 0, 0); });
-        s->globalSearchWindow.SetOpenCallback([s](const std::wstring& path, bool location) {
-            if (location) s->ops.RevealInExplorer(path);
-            else s->ops.OpenWith(path);
+        s->globalSearchWindow.SetResultCallback([s](const std::wstring& path, GlobalSearchWindow::ResultAction action) {
+            using Action = GlobalSearchWindow::ResultAction;
+            switch (action) {
+            case Action::Open: s->ops.OpenWith(path); break;
+            case Action::Location: s->ops.RevealInExplorer(path); break;
+            case Action::Properties: s->ops.ShowProperties(ClipboardPath(path)); break;
+            case Action::CopyPath:
+                if (!app::CopyTextToClipboard(s->hwnd, ClipboardPath(path)))
+                    s->notification_toast.ShowError(s->hwnd, l10n::Get(l10n::StringId::CopyPath),
+                        l10n::Pick(L"无法复制路径。", L"Could not copy the path."));
+                break;
+            }
         });
         s->context_menu.SetShellOperations({
             [s](std::vector<std::wstring> paths, HWND owner, bool background, bool extended,
@@ -1173,6 +1184,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (s->hwndFilterEdit) SendMessageW(s->hwndFilterEdit, WM_SETFONT, (WPARAM)s->editFont, TRUE);
         UpdateLinkCreationEditorFont(*s);
         UpdateFileCheckEditorFont(*s);
+        if (s->shortcut_filter_edit) SendMessageW(s->shortcut_filter_edit, WM_SETFONT, reinterpret_cast<WPARAM>(s->editFont), TRUE);
         if (s->addressEditing) LayoutAddressEditor(*s);
         if (!s->tagRenameId.empty()) LayoutTagRenameOverlay(*s);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1258,6 +1270,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (active) {
                 s->core.windows.Touch(hwnd);
             } else {
+                s->settings.BeginShortcutCapture(0);
                 CancelSettingsPointer(*s);
                 HandleMouseLeave(s, hwnd, WM_MOUSELEAVE, 0, 0);
                 const auto next = reinterpret_cast<HWND>(lParam);
@@ -1627,6 +1640,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_HOTKEY:
         if (s && wParam == GlobalSearchHotkey::kId) {
+            if (CaptureShortcutKey(*s, HIWORD(lParam), LOWORD(lParam))) return 0;
             if (s->settings.global_search_hotkey_capturing() && IsSettingsTab(ActiveTab(*s))) {
                 s->settings.CaptureGlobalSearchHotkey(HIWORD(lParam), LOWORD(lParam));
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -1668,7 +1682,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_COMMAND: {
         if (s && lParam && HIWORD(wParam) == EN_CHANGE &&
-            (SyncLinkCreationEdit(*s, reinterpret_cast<HWND>(lParam)) || SyncFileCheckEdit(*s, reinterpret_cast<HWND>(lParam))))
+            (SyncShortcutFilter(*s, reinterpret_cast<HWND>(lParam)) || SyncLinkCreationEdit(*s, reinterpret_cast<HWND>(lParam)) || SyncFileCheckEdit(*s, reinterpret_cast<HWND>(lParam))))
             return 0;
         if (s && reinterpret_cast<HWND>(lParam) == s->hwndFilterEdit &&
             HIWORD(wParam) == EN_CHANGE) {

@@ -13,6 +13,8 @@ struct ShortcutSettingsRow {
     std::wstring binding;
     std::wstring group;
     bool customized = false;
+    bool mouse = false;
+    bool recording = false;
 };
 
 } // namespace pulse::ui
