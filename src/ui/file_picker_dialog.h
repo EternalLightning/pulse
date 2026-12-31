@@ -2,6 +2,7 @@
 #pragma once
 
 #include "view_layout.h"
+#include "file_picker_commands.h"
 #include "../model/details_columns.h"
 #include "../model/entry_sort.h"
 #include "../model/file_visibility.h"
@@ -78,6 +79,7 @@ struct PickerFolderView {
 };
 
 struct FilePickerSpec {
+    PickerShortcuts shortcuts;
     PickerMode mode = PickerMode::Open;
     std::wstring title;
     std::wstring ok_button_label;

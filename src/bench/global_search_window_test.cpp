@@ -484,8 +484,9 @@ int wmain(int argc, wchar_t** argv) {
             state.TickMotion(start + 80);
             const float middle = visual_top();
             check(state.result_reflow.Pending() && first_top < middle && middle < final_top &&
-                state.ResultRowAt(80, middle - 1) == -1 && state.ResultRowAt(80, middle + 3) == 0,
-                "grouping moves the visible row and hits its current geometry");
+                state.ResultRowAt(80, middle - 1) == -1 && state.ResultRowAt(80, middle + 3) == 0 &&
+                std::abs(state.ResultBounds(0).top - middle) < 0.1f,
+                "grouping shares current geometry with mouse hits and keyboard context menu");
             check(RowPixelMatches(state, 0, 6, middle - final_top + 14, state.Theme().accent),
                 "the selected marker paints at the same intermediate row position");
             state.ApplyOrderCommand(Focus::Group, static_cast<int>(Group::None) + 1, start + 80);

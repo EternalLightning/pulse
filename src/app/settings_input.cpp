@@ -4,6 +4,7 @@
 #include "link_creation_tool.h"
 #include "file_check_tool.h"
 #include "settings_input.h"
+#include "../ui/settings_actions.h"
 #include "settings_value_dialog.h"
 #include "system_ctx_model.h"
 #include "app_hover.h"
@@ -131,9 +132,7 @@ void ActivatePreview(AppState& state, const H& hit) {
         }
     }
     state.menu->SetTheme(state.darkMode, state.accentColor);
-    state.menu->SetHoverFirstOnOpen(true);
     const int command = state.menu->TrackPopup(SettingsPopupPoint(state), std::move(items));
-    state.menu->SetHoverFirstOnOpen(false);
     if (command > 0 && Synchronize(state)) {
         if (hit.region == H::SettingsToggle) MoveMenuItem(state, hit, command == 1 ? -1 : 1);
         else state.settings.SystemCtx().DropPreview(hit.index - ui::kSysCtxPreviewBase, command - 1);
@@ -144,7 +143,7 @@ void ActivatePreview(AppState& state, const H& hit) {
 
 bool ActivateSettingsControl(AppState& state, const ui::HitTestResult& hit, bool keyboard) {
     if (!IsSetting(hit.region)) return false;
-    if ((hit.region == H::SettingsToggle && hit.index == 67) ||
+    if ((hit.region == H::SettingsToggle && hit.index == ui::kPulseMenuRestore) ||
         (hit.region == H::SettingsShortcut && hit.index == ui::ShortcutResetAll)) {
         const bool shortcuts = hit.region == H::SettingsShortcut;
         ui::ConfirmDialogSpec spec;

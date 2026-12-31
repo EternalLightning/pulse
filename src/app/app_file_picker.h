@@ -8,7 +8,7 @@ struct AppState;
 
 namespace app {
 struct AppPrefs;
-void SetFilePickerFolderViews(ui::FilePickerSpec& spec, const AppPrefs& prefs);
+void ApplyFilePickerPreferences(ui::FilePickerSpec& spec, const AppPrefs& prefs);
 }
 
 bool PickPulsePath(AppState& state, HWND owner, ui::FilePickerSpec spec, std::wstring& path,

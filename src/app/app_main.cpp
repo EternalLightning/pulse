@@ -1946,13 +1946,9 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (s) NavigateQuickPreview(*s, static_cast<int>(wParam));
         return 0;
 
-    case WM_QUICK_PREVIEW_OPEN:
-        if (s) OpenSelected(*s);
-        return 0;
-
     case WM_QUICK_PREVIEW_COMMAND:
         if (s) HandleQuickPreviewCommand(*s, static_cast<ui::QuickPreviewAction>(wParam),
-                                         (lParam & 1) != 0);
+                                         static_cast<uint64_t>(lParam));
         return 0;
 
     case WM_CLOUD_DOWNLOAD:

@@ -5,6 +5,7 @@
 
 #include "../common/localization.h"
 #include "settings_controller.h"
+#include "../ui/settings_actions.h"
 #include "command_catalog.h"
 #include "system_ctx_model.h"
 #include "../common/user_storage.h"
@@ -596,10 +597,10 @@ void SettingsController::ToggleUi(int index) {
             error_.clear();
             Apply(SettingsEffect::ListStyle);
         }
-    } else if (index >= 64 && index < 67) {
+    } else if (index >= ui::kPulseMenuTabBase && index < ui::kPulseMenuRestore) {
         EndMenuDrag();
-        context_tab_ = index - 64;
-    } else if (index == 67) {
+        context_tab_ = index - ui::kPulseMenuTabBase;
+    } else if (index == ui::kPulseMenuRestore) {
         const auto previous = *context_;
         context_->builtin_hidden = 0;
         context_->ResetBuiltinOrder();

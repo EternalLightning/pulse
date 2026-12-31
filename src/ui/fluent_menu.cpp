@@ -2031,11 +2031,22 @@ int FluentMenu::TrackPopup(POINT screen_pt, std::vector<FluentMenuItem> items,
     if (owner_ && IsWindow(owner_))
         SetScale(static_cast<float>(pulse::compat::WindowDpi(owner_)) / 96.0f);
     deferred_clicks_.clear();
-    if (!EnsureWindow()) {
-        toggle_rect_ = {};
-        dropdown_ = false;
+    const auto reset_options = [&] {
+        command_fn_ = nullptr;
+        filter_fn_ = nullptr;
         external_edit_ = nullptr;
+        initial_filter_text_.clear();
+        filter_min_width_ = 0.0f;
         max_visible_rows_ = 0;
+        anchor_to_rect_ = false;
+        dropdown_ = false;
+        toggle_rect_ = {};
+        hover_first_on_open_ = true;
+        select_all_on_open_ = true;
+    };
+    filter_committed_ = false;
+    if (!EnsureWindow()) {
+        reset_options();
         return 0;
     }
     HideSubWindow(); // stale flyout state from the previous invocation
@@ -2044,7 +2055,6 @@ int FluentMenu::TrackPopup(POINT screen_pt, std::vector<FluentMenuItem> items,
     filter_fn_ = std::move(filter);
     command_fn_ = std::move(command);
     filter_query_ = initial_filter_text_;
-    filter_committed_ = false;
     filter_composing_ = false;
     forward_tab_key_ = false;
     popup_pt_ = screen_pt;
@@ -2054,10 +2064,7 @@ int FluentMenu::TrackPopup(POINT screen_pt, std::vector<FluentMenuItem> items,
     slider_reveal_ = {};
     body_limit_px_ = 0.0f;
     if (items.empty() && !filter_fn_) {
-        toggle_rect_ = {};
-        dropdown_ = false;
-        external_edit_ = nullptr;
-        max_visible_rows_ = 0;
+        reset_options();
         return 0;
     }
     const float minW = filter_fn_
@@ -2071,15 +2078,9 @@ int FluentMenu::TrackPopup(POINT screen_pt, std::vector<FluentMenuItem> items,
     animating_out_ = false;
     LayoutWindow(screen_pt);
     if (!Render()) {
-        toggle_rect_ = {};
         backdrop_source_.Reset();
-        external_edit_ = nullptr;
-        max_visible_rows_ = 0;
         ShowWindow(hwnd_, SW_HIDE);
-        anchor_to_rect_ = false;
-        dropdown_ = false;
-        hover_first_on_open_ = true;
-        select_all_on_open_ = true;
+        reset_options();
         return 0;
     }
     open_ = true;
@@ -2105,20 +2106,11 @@ int FluentMenu::TrackPopup(POINT screen_pt, std::vector<FluentMenuItem> items,
         HideFilterEdit();
     }
     const int popup_result = RunModalLoop();
-    command_fn_ = nullptr;
     if (external_edit_) RemoveWindowSubclass(external_edit_, ExternalFilterEditProc, 2);
-    external_edit_ = nullptr;
     UpdateTooltip(-1);
-    initial_filter_text_.clear();
-    filter_min_width_ = 0.0f;
-    max_visible_rows_ = 0;
+    reset_options();
     scroll_y_ = 0.0f;
     scroll_motion_.Reset();
-    anchor_to_rect_ = false;
-    dropdown_ = false;
-    toggle_rect_ = {};
-    hover_first_on_open_ = true;
-    select_all_on_open_ = true;
     // Queue only after the modal loop has unwound, avoiding nested tab changes.
     if (forward_tab_key_ && owner_) PostMessageW(owner_, WM_KEYDOWN, VK_TAB, 0);
     auto deferred_clicks = std::move(deferred_clicks_);

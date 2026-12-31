@@ -942,9 +942,31 @@ private:
         UpdateClipboard();
     }
 
+    void SelectAllFiles() {
+        if (!CanSelectMultiple() || !Size()) return;
+        selection_.clear();
+        context_selection_ = false;
+        int first_selectable = -1;
+        for (int row = 0; row < static_cast<int>(Size()); ++row) {
+            if (!IsMultiSelectEntry(EntryAt(row))) continue;
+            if (first_selectable < 0) first_selectable = row;
+            selection_.insert(file_view_.SourceIndex(row));
+        }
+        if (first_selectable >= 0 && !selection_.contains(file_view_.SourceIndex(cursor_))) {
+            cursor_ = anchor_ = first_selectable;
+            RevealCursor();
+        }
+        if (basket_enabled_) UpdateBasketSelection();
+        else UpdateFilenameFromSelection();
+        QueueSnapshot();
+        Invalidate();
+    }
+
     void RunCommand(PickerCommand command) {
         using enum PickerCommand;
         if (!PickerCommandEnabled(command, CommandState())) return;
+        if (command == HistoryBack) { Invoke(Back); return; }
+        if (command == SelectAll) { SelectAllFiles(); return; }
         if (command == Refresh) { Invoke(RefreshLocation); return; }
         if (command == Undo) { BeginFileOperation(ops::PickerUndo{}); return; }
         if (command == Rename) { BeginRename(); return; }
@@ -957,7 +979,7 @@ private:
             POINT end{static_cast<LONG>(bounds.right), static_cast<LONG>(bounds.bottom)};
             ClientToScreen(window_, &start);
             ClientToScreen(window_, &end);
-            const int choice = menu_.TrackDropdown({start.x, start.y, end.x, end.y}, PickerNewMenu());
+            const int choice = menu_.TrackDropdown({start.x, start.y, end.x, end.y}, PickerNewMenu(spec_.shortcuts));
             if (choice) RunCommand(static_cast<PickerCommand>(choice));
             return;
         }
@@ -1100,7 +1122,7 @@ private:
         if (!item_menu) state.selected = 0;
         if (!menu_.Create(window_, &compositor_, scale_)) return;
         menu_.SetTheme(dark_, accent_);
-        const int choice = menu_.TrackPopup(point, PickerContextMenu(state));
+        const int choice = menu_.TrackPopup(point, PickerContextMenu(state, spec_.shortcuts));
         if (choice) RunCommand(static_cast<PickerCommand>(choice));
     }
 
@@ -1650,29 +1672,9 @@ private:
             else Submit();
             return;
         }
-        if (key == VK_BACK) { Invoke(Up); return; }
         if (!Size()) return;
         const bool ctrl = GetKeyState(VK_CONTROL) < 0;
         const bool shift = GetKeyState(VK_SHIFT) < 0;
-        if (key == 'A' && ctrl && CanSelectMultiple()) {
-            selection_.clear();
-            context_selection_ = false;
-            int first_selectable = -1;
-            for (int row = 0; row < static_cast<int>(Size()); ++row) {
-                if (!IsMultiSelectEntry(EntryAt(row))) continue;
-                if (first_selectable < 0) first_selectable = row;
-                selection_.insert(file_view_.SourceIndex(row));
-            }
-            if (first_selectable >= 0 && !selection_.contains(file_view_.SourceIndex(cursor_))) {
-                cursor_ = anchor_ = first_selectable;
-                RevealCursor();
-            }
-            if (basket_enabled_) UpdateBasketSelection();
-            else UpdateFilenameFromSelection();
-            QueueSnapshot();
-            Invalidate();
-            return;
-        }
         if (key == VK_SPACE) { Select(cursor_, false, ctrl); return; }
         const auto layout = FileLayout(offset_);
         if ((key == VK_LEFT || key == VK_RIGHT) && layout.Metrics().columns <= 1) return;
@@ -2222,7 +2224,8 @@ private:
         if (tooltip_opacity > 0.0f) {
             const auto info = ToolTipInfo(tooltip_control_);
             auto text = Get(info.label);
-            if (*info.shortcut) text += L" (" + std::wstring(info.shortcut) + L")";
+            const auto keys = ToolTipShortcut(tooltip_control_);
+            if (!keys.empty()) text += L" (" + keys + L")";
             const auto bounds = Bounds(tooltip_control_);
             const float right = static_cast<float>(compositor_.Width()) - Px(dialog_style::kMargin);
             const float width = std::min(painter_.MeasureButtonWidth(text), right - Bounds(Files).left);
@@ -2256,13 +2259,20 @@ private:
             (id >= Sort && id <= View);
     }
 
+    std::wstring ToolTipShortcut(Control id) const {
+        if (id == Back) {
+            auto key = spec_.shortcuts.Label(PickerCommand::HistoryBack);
+            return key.empty() ? L"Alt+Left" : key + L" / Alt+Left";
+        }
+        if (id == Forward) return L"Alt+Right";
+        if (id == Up) return L"Alt+Up";
+        return spec_.shortcuts.Label(id == RefreshLocation ? PickerCommand::Refresh : ToolbarCommand(id));
+    }
+
     static PickerCommandInfo ToolTipInfo(Control id) {
         if (id >= Back && id <= RefreshLocation) {
-            static constexpr PickerCommandInfo navigation[]{
-                {StringId::Back, L"", L"Alt+Left"}, {StringId::Forward, L"", L"Alt+Right"},
-                {StringId::Up, L"", L"Alt+Up"}, {StringId::Refresh, L"", L"F5"},
-            };
-            return navigation[id - Back];
+            static constexpr StringId navigation[]{StringId::Back, StringId::Forward, StringId::Up, StringId::Refresh};
+            return {navigation[id - Back], L""};
         }
         return id >= Sort && id <= View ? PickerCommandInfo{ViewToolLabel(id), L""}
             : PickerCommandPresentation(ToolbarCommand(id));
@@ -2289,43 +2299,46 @@ private:
         Invalidate();
     }
 
-    bool Shortcut(WPARAM key, bool alt = false) {
-        if (alt && (key == VK_LEFT || key == VK_RIGHT || key == VK_UP)) {
+    void Escape(HWND edit = nullptr) {
+        if (edit && edit == rename_edit_) {
+            FinishRename(false);
+            SetFocus(window_);
+        } else if (waiting_ || file_operation_) CancelPicker();
+        else if (address_editing_) EndAddressEdit();
+        else if (query_open_) ToggleQuery();
+        else CancelPicker();
+    }
+
+    bool Shortcut(WPARAM key, LPARAM flags) {
+        const bool alt = (flags & (1LL << 29)) != 0;
+        const bool repeat = (flags & (1LL << 30)) != 0;
+        const KeyChord chord{static_cast<unsigned>(key), GetKeyState(VK_CONTROL) < 0,
+            GetKeyState(VK_SHIFT) < 0, alt};
+        if (alt && !chord.ctrl && !chord.shift && (key == VK_LEFT || key == VK_RIGHT || key == VK_UP)) {
             Invoke(key == VK_LEFT ? Back : key == VK_RIGHT ? Forward : Up);
             return true;
         }
-        if (GetFocus() == window_ && (focus_ == Files || ToolbarCommand(focus_) != PickerCommand::None)) {
-            using enum PickerCommand;
-            const bool ctrl = GetKeyState(VK_CONTROL) < 0;
-            const bool shift = GetKeyState(VK_SHIFT) < 0;
-            auto command = PickerCommand::None;
-            if (alt && key == VK_RETURN) command = Properties;
-            if (!alt) {
-                if (key == VK_APPS || (key == VK_F10 && shift)) { ShowFileMenu({-1, -1}); return true; }
-                if (key == VK_F2) command = Rename;
-                if (key == VK_DELETE && !shift) command = Recycle;
-                if (ctrl && key == 'X' && !shift) command = Cut;
-                if (ctrl && key == 'C') command = shift ? CopyPath : Copy;
-                if (ctrl && key == 'V' && !shift) command = Paste;
-                if ((!ctrl && !shift && key == VK_F7) || (ctrl && shift && key == 'N')) command = NewFolder;
-            }
-            if (command != PickerCommand::None) { RunCommand(command); return true; }
-        }
-        if (alt) return false;
-        if (key == 'Z' && GetFocus() == window_ && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) >= 0) {
-            RunCommand(PickerCommand::Undo);
+        const bool window_focus = GetFocus() == window_;
+        const bool files = window_focus && (focus_ == Files || ToolbarCommand(focus_) != PickerCommand::None);
+        if (files && (chord == KeyChord{VK_APPS} || chord == KeyChord{VK_F10, false, true})) {
+            ShowFileMenu({-1, -1});
             return true;
         }
-        if (key == 'F' && GetKeyState(VK_CONTROL) < 0) {
+        const auto command = spec_.shortcuts.Lookup(chord);
+        if (command != PickerCommand::None && (files || (window_focus && command == PickerCommand::Undo) ||
+            (command == PickerCommand::Refresh && (window_focus || (key >= VK_F1 && key <= VK_F24))))) {
+            if (!repeat) RunCommand(command);
+            return true;
+        }
+        if (chord == KeyChord{'F', true}) {
             if (!query_open_) ToggleQuery();
             else SetFocus(query_edit_);
             return true;
         }
-        if (key == VK_F4 || (key == 'L' && GetKeyState(VK_CONTROL) < 0)) {
+        if (chord == KeyChord{VK_F4} || chord == KeyChord{'L', true}) {
             BeginAddressEdit();
             return true;
         }
-        if (key == VK_F5) { Invoke(RefreshLocation); return true; }
         return false;
     }
 
@@ -2548,9 +2561,9 @@ private:
         TrackDialogEditComposition(edit, message);
         if (edit == self.rename_edit_ && HandleFileNamePaste(edit, message, wparam)) return 0;
         if (!DialogEditComposing(edit)) {
-            if (message == WM_SYSKEYDOWN && self.Shortcut(wparam, true)) return 0;
+            if (message == WM_SYSKEYDOWN && self.Shortcut(wparam, lparam)) return 0;
             if (message == WM_KEYDOWN) {
-                if (self.Shortcut(wparam)) return 0;
+                if (self.Shortcut(wparam, lparam)) return 0;
                 if (wparam == VK_RETURN) {
                     if (edit == self.rename_edit_) { self.FinishRename(true); SetFocus(self.window_); }
                     else if (edit == self.address_) self.AddressEnter();
@@ -2562,10 +2575,7 @@ private:
                     return 0;
                 }
                 if (wparam == VK_ESCAPE) {
-                    if (edit == self.rename_edit_) { self.FinishRename(false); SetFocus(self.window_); }
-                    else if (edit == self.address_ && !self.waiting_ && !self.file_operation_) self.EndAddressEdit();
-                    else if (edit == self.query_edit_ && !self.waiting_ && !self.file_operation_) self.ToggleQuery();
-                    else self.CancelPicker();
+                    if (!(lparam & (1LL << 30))) self.Escape(edit);
                     return 0;
                 }
                 if (wparam == VK_TAB) {
@@ -2772,13 +2782,12 @@ private:
             }
             break;
         case WM_SYSKEYDOWN:
-            if (Shortcut(wparam, true)) return 0;
+            if (Shortcut(wparam, lparam)) return 0;
             break;
         case WM_KEYDOWN:
-            if (Shortcut(wparam)) return 0;
+            if (Shortcut(wparam, lparam)) return 0;
             if (wparam == VK_TAB) MoveFocus(GetKeyState(VK_SHIFT) < 0);
-            else if (wparam == VK_ESCAPE && focus_ == Files && query_open_ && !waiting_ && !file_operation_) ToggleQuery();
-            else if (wparam == VK_ESCAPE) CancelPicker();
+            else if (wparam == VK_ESCAPE) { if (!(lparam & (1LL << 30))) Escape(); }
             else if (focus_ == Files) {
                 keyboard_file_focus_ = true;
                 ListKey(wparam);

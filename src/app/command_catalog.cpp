@@ -17,26 +17,26 @@ using S = l10n::StringId;
 using P = ui::fluent::MenuPictogram;
 
 constexpr CommandDescriptor kCommands[] = {
-    {CmdCopy, S::Copy, L"\xE8C8", {'C', true}, A::Selection},
-    {CmdCut, S::Cut, L"\xE8C6", {'X', true}, A::MutableSelection},
-    {CmdPaste, S::Paste, L"\xE77F", {'V', true}, A::Paste},
-    {CmdRename, S::Rename, L"\xE8AC", {VK_F2}, A::Rename},
+    {CmdCopy, S::Copy, L"\xE8C8", file_keys::Copy, A::Selection},
+    {CmdCut, S::Cut, L"\xE8C6", file_keys::Cut, A::MutableSelection},
+    {CmdPaste, S::Paste, L"\xE77F", file_keys::Paste, A::Paste},
+    {CmdRename, S::Rename, L"\xE8AC", file_keys::Rename, A::Rename},
     {CmdDisplayAlias, S::DisplayAliasSet, ui::command_icons::kDisplayAliasGlyph, {VK_F2, false, true}, A::DisplayAlias},
-    {CmdDelete, S::Delete, L"\xE74D", {VK_DELETE}, A::MutableSelection},
-    {CmdProperties, S::Properties, ui::command_icons::kPropertiesGlyph, {VK_RETURN, false, false, true}, A::Properties},
-    {CmdCopyPath, S::CopyPath, ui::command_icons::kCopyPathGlyph, {'C', true, true}, A::CopyPath},
+    {CmdDelete, S::Delete, L"\xE74D", file_keys::Delete, A::MutableSelection},
+    {CmdProperties, S::Properties, ui::command_icons::kPropertiesGlyph, file_keys::Properties, A::Properties},
+    {CmdCopyPath, S::CopyPath, ui::command_icons::kCopyPathGlyph, file_keys::CopyPath, A::CopyPath},
     {CmdCopyToTarget, S::CopyToTarget, L"\xE8C8", {'C', true, false, true}, A::CopyToTarget},
     {CmdMoveToTarget, S::MoveToTarget, L"\xE8C6", {'X', true, false, true}, A::MoveToTarget},
-    {CmdNewFolder, S::NewFolder, L"\xE8F4", {VK_F7}, A::NewItem},
+    {CmdNewFolder, S::NewFolder, L"\xE8F4", file_keys::NewFolder, A::NewItem},
     {CmdNewFolderWithSelection, S::NewFolderWithSelection, L"\xE8F4", {}, A::GroupSelection},
     {CmdUngroupFolder, S::UngroupFolder, L"\xE8B7", {}, A::DissolveSelection},
     {CmdNewFile, S::File, L"\xE8A5", {}, A::NewItem},
-    {CmdUndo, S::Undo, L"\xE7A7", {'Z', true}, A::Undo},
+    {CmdUndo, S::Undo, L"\xE7A7", file_keys::Undo, A::Undo},
     {CmdBatchRename, S::BatchRename, L"\xE8AC", {'R', true, true}, A::BatchRename},
-    {CmdSelectAll, S::SelectAll, L"\xE8B3", {'A', true}, A::Entries},
+    {CmdSelectAll, S::SelectAll, L"\xE8B3", file_keys::SelectAll, A::Entries},
     {CmdInvertSelection, S::InvertSelection, L"\xE7A1", {'I', true}, A::Entries},
     {CmdSelectWildcard, S::SelectWildcard, L"\xE71C", {'A', true, true}, A::Entries},
-    {CmdRefresh, S::Refresh, L"\xE72C", {VK_F5}, A::View},
+    {CmdRefresh, S::Refresh, L"\xE72C", file_keys::Refresh, A::View},
     {CmdOpenTerminal, S::OpenTerminalHere, L"\xE756", {}, A::Terminal},
     {CmdPinWorkspace, S::PinWorkspace, L"\xE718", {}, A::PinWorkspace},
     {CmdLayoutSingle, S::LayoutSingle, L"", {'1', true}, A::Always, P::LayoutSingle},
@@ -79,12 +79,13 @@ constexpr CommandDescriptor kCommands[] = {
 // Bindings with an input context or a second key must not create duplicate
 // toolbar actions or commands that cannot run from the command palette.
 constexpr CommandDescriptor kInputBindings[] = {
+    {CmdDeletePermanently, S::PermanentDelete, L"\xE74D", file_keys::DeletePermanently, A::MutableSelection},
     {CmdNewWindow, S::ExternalOpenWindow, L"", {'N', true}, A::Always},
     {CmdNewTab, S::TooltipNewTab, L"", {'T', true}, A::Always},
     {CmdTabClose, S::TabClose, L"", {'W', true}, A::Always},
-    {CmdBack, S::Back, L"", {VK_BACK}, A::Always},
-    {CmdRefreshAlternate, S::Refresh, L"", {'R', true}, A::View},
-    {CmdNewFolderAlternate, S::NewFolder, L"", {'N', true, true}, A::NewItem},
+    {CmdBack, S::Back, L"", file_keys::Back, A::Always},
+    {CmdRefreshAlternate, S::Refresh, L"", file_keys::RefreshAlternate, A::View},
+    {CmdNewFolderAlternate, S::NewFolder, L"", file_keys::NewFolderAlternate, A::NewItem},
     {CmdRenameNext, S::Rename, L"", {VK_TAB}, A::Rename},
     {CmdRenamePrevious, S::Rename, L"", {VK_TAB, false, true}, A::Rename},
     {CmdMiddleCloseTab, S::TabClose, L"", {kMiddleClick}, A::Always},
@@ -119,6 +120,7 @@ bool ReservedShortcut(const CommandDescriptor& descriptor, const CommandShortcut
         return shortcut.key != descriptor.shortcut.key ||
             (shortcut.key == kDoubleClick && !shortcut.ctrl && !shortcut.alt && !shortcut.shift);
     }
+    if (file_keys::IsPreviewFind(shortcut)) return true;
     if (IsRenameBinding(descriptor.command)) {
         if (shortcut.key == VK_TAB) return shortcut.ctrl || shortcut.alt;
         if (shortcut.key == VK_RETURN || shortcut.key == VK_DELETE ||
@@ -197,12 +199,12 @@ const CommandDescriptor* FindCommandDescriptor(int command) {
 
 bool IsCommandEnabled(int command, const CommandContext& context) {
     if (context.recycle_selection) {
-        if (command == CmdDelete) return !context.read_only;
+        if (command == CmdDelete || command == CmdDeletePermanently) return !context.read_only;
         if (command == CmdProperties || command == CmdCopyPath) return true;
     }
     if (context.device_selection && context.selection_filesystem) {
         if (command == CmdCut) return context.device_cut;
-        if (command == CmdDelete) return context.device_delete;
+        if (command == CmdDelete || command == CmdDeletePermanently) return context.device_delete;
         if (command == CmdRename) return context.device_rename && context.selected_count == 1;
     }
     const auto* descriptor = FindCommandDescriptor(command);
@@ -210,32 +212,11 @@ bool IsCommandEnabled(int command, const CommandContext& context) {
 }
 
 std::wstring CommandShortcutText(const CommandShortcut& shortcut) {
-    if (!shortcut.key) return {};
-    std::wstring text;
-    if (shortcut.ctrl) text += L"Ctrl+";
-    if (shortcut.alt) text += L"Alt+";
-    if (shortcut.shift) text += L"Shift+";
+    if (!IsMouseGesture(shortcut.key)) return KeyChordText(shortcut);
+    auto text = ModifierText(shortcut);
     if (shortcut.key == kMiddleClick) text += l10n::Pick(L"中键", L"Middle click");
     else if (shortcut.key == kDoubleClick) text += l10n::Pick(L"双击", L"Double-click");
     else if (shortcut.key == kDragHover) text += l10n::Pick(L"拖动悬停", L"Drag hover");
-    else if (shortcut.key >= VK_F1 && shortcut.key <= VK_F24)
-        text += L"F" + std::to_wstring(shortcut.key - VK_F1 + 1);
-    else if (shortcut.key == VK_RETURN) text += L"Enter";
-    else if (shortcut.key == VK_DELETE) text += L"Delete";
-    else if (shortcut.key == VK_INSERT) text += L"Insert";
-    else if (shortcut.key == VK_SPACE) text += L"Space";
-    else if (shortcut.key == VK_TAB) text += L"Tab";
-    else if (shortcut.key == VK_ESCAPE) text += L"Esc";
-    else if (shortcut.key == VK_BACK) text += L"Backspace";
-    else if (shortcut.key == VK_HOME) text += L"Home";
-    else if (shortcut.key == VK_END) text += L"End";
-    else if (shortcut.key == VK_PRIOR) text += L"PageUp";
-    else if (shortcut.key == VK_NEXT) text += L"PageDown";
-    else if (shortcut.key == VK_LEFT) text += L"Left";
-    else if (shortcut.key == VK_RIGHT) text += L"Right";
-    else if (shortcut.key == VK_UP) text += L"Up";
-    else if (shortcut.key == VK_DOWN) text += L"Down";
-    else text += static_cast<wchar_t>(shortcut.key);
     return text;
 }
 
@@ -344,24 +325,31 @@ void ResetCommandShortcut(std::vector<CommandShortcutOverride>& overrides, int c
     std::erase_if(overrides, [=](const auto& entry) { return entry.command == command; });
 }
 
-void ConfigureCommandShortcuts(std::span<const CommandShortcutOverride> overrides) {
-    shortcut_overrides.clear();
-    for (const auto& entry : overrides) {
+std::vector<CommandShortcutOverride> NormalizeCommandShortcuts(std::span<const CommandShortcutOverride> overrides) {
+    std::vector<CommandShortcutOverride> normalized;
+    for (auto entry : overrides) {
         const auto* descriptor = FindCommandDescriptor(entry.command);
+        // A legacy binding displaced by Find must not silently re-enable its default key.
+        if (file_keys::IsPreviewFind(entry.shortcut)) entry.shortcut = {};
         if (!descriptor || (entry.shortcut.key &&
             ((!SupportedShortcutKey(entry.shortcut.key) && !IsMouseGesture(entry.shortcut.key)) ||
              ReservedShortcut(*descriptor, entry.shortcut)))) continue;
-        ResetCommandShortcut(shortcut_overrides, entry.command);
-        shortcut_overrides.push_back(entry);
+        ResetCommandShortcut(normalized, entry.command);
+        normalized.push_back(entry);
     }
     // Validate the final map together: exchanging two defaults must survive reload.
-    for (size_t i = 0; i < shortcut_overrides.size();) {
-        const auto entry = shortcut_overrides[i];
-        if (ValidateCommandShortcut(entry.command, entry.shortcut, shortcut_overrides) != ShortcutBindingResult::Success) {
-            shortcut_overrides.erase(shortcut_overrides.begin() + i);
+    for (size_t i = 0; i < normalized.size();) {
+        const auto entry = normalized[i];
+        if (ValidateCommandShortcut(entry.command, entry.shortcut, normalized) != ShortcutBindingResult::Success) {
+            normalized.erase(normalized.begin() + i);
             i = 0;
         } else ++i;
     }
+    return normalized;
+}
+
+void ConfigureCommandShortcuts(std::span<const CommandShortcutOverride> overrides) {
+    shortcut_overrides = NormalizeCommandShortcuts(overrides);
 }
 
 int LookupCommandShortcut(unsigned key, bool ctrl, bool shift, bool alt) {

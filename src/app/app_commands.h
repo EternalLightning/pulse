@@ -99,7 +99,7 @@ void ToggleQuickPreview(AppState& s);
 void EnsureQuickPreviewWindow(AppState& s);
 void NavigateQuickPreview(AppState& s, int direction);
 // File verb requested from inside the quick preview (WM_QUICK_PREVIEW_COMMAND).
-void HandleQuickPreviewCommand(AppState& s, ui::QuickPreviewAction action, bool shift);
+void HandleQuickPreviewCommand(AppState& s, ui::QuickPreviewAction action, uint64_t generation);
 // Keeps an open quick preview in step with the focused listing after a
 // snapshot refresh or directory notification: reloads a changed file,
 // re-anchors after an in-preview delete, closes when the entry is gone.

@@ -65,9 +65,10 @@ struct QuickPreviewPlaybackProbe {
         constexpr UINT nav = WM_APP + 1, action = WM_APP + 3;
         {
             QuickPreviewWindow q;
-            if (!owner || !q.Initialize(owner, nav, WM_APP + 2, action)) return 1;
+            if (!owner || !q.Initialize(owner, nav, action)) return 1;
             q.SetShortcuts([](unsigned key, bool ctrl, bool shift, bool) {
                 if (key == 'X' && ctrl) return A::Cut;
+                if (key == VK_DELETE && shift) return A::DeletePermanently;
                 if (key == VK_F8 && shift) return A::Delete;
                 return A::None;
             }, nullptr);
@@ -86,10 +87,10 @@ struct QuickPreviewPlaybackProbe {
             Check(!q.HandleFileKey(VK_DELETE, false, false, false, false) && !posted(action),
                 "unbound Delete has no effect");
             q.HandleFileKey(VK_F8, false, true, false, false);
-            Check(posted(action) && msg.wParam == static_cast<WPARAM>(A::Delete) && !msg.lParam,
+            Check(posted(action) && msg.wParam == static_cast<WPARAM>(A::Delete) && msg.lParam == static_cast<LPARAM>(q.generation()),
                 "custom Shift shortcut requests ordinary delete");
             q.HandleFileKey(VK_DELETE, false, true, false, false);
-            Check(posted(action) && msg.lParam == 1, "Shift+Delete requests permanent delete");
+            Check(posted(action) && msg.wParam == static_cast<WPARAM>(A::DeletePermanently), "Shift+Delete requests permanent delete");
             q.HandleFileKey(VK_F8, false, true, false, true);
             q.item_.read_only = true;
             q.HandleFileKey(VK_DELETE, false, true, false, false);

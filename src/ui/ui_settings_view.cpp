@@ -333,7 +333,7 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
         search.suppress_text = search.state.focused && !SettingsContentTransitionPending();
         painter_.DrawTextField(search);
         button(lay.shortcut_clear, L"", ShortcutClearFilter, -1, !vm.settings_shortcut_filter.empty(), L"\xE711");
-        button(lay.shortcut_reset_all, l10n::Pick(L"恢复全部快捷键…", L"Reset all shortcuts…"), ShortcutResetAll);
+        button(lay.shortcut_reset_all, ResetShortcutsLabel(), ShortcutResetAll);
         card(lay.global_search_row);
         const bool global_stacked = lay.global_search_hotkey_button.left < lay.global_search_row.left + 100 * scale_;
         const auto global_title = D2D1::RectF(lay.global_search_row.left + 16 * scale_,

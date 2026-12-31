@@ -118,8 +118,7 @@ constexpr UINT WM_CONTENT_SEARCH = WM_APP + 53;
 constexpr UINT WM_CONTENT_SELECTION = WM_APP + 64;
 constexpr UINT WM_DUPLICATE_SCAN = WM_APP + 58;
 constexpr UINT WM_QUICK_PREVIEW_NAVIGATE = WM_APP + 54;
-constexpr UINT WM_QUICK_PREVIEW_OPEN = WM_APP + 55;
-constexpr UINT WM_QUICK_PREVIEW_COMMAND = WM_APP + 65;  // wParam ui::QuickPreviewAction, lParam bit0 = Shift
+constexpr UINT WM_QUICK_PREVIEW_COMMAND = WM_APP + 65;  // wParam ui::QuickPreviewAction, lParam preview generation
 constexpr UINT WM_RECYCLE_INFO = WM_APP + 57;
 constexpr UINT WM_DUP_VOLUMES = WM_APP + 59;     // WindowResultMailbox notification
 constexpr UINT WM_SEARCH_HISTORY = WM_APP + 62;

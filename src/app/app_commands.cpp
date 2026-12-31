@@ -783,7 +783,8 @@ void DispatchMenuCommand(AppState& s, int cmd) {
             app::QueueDeviceOperation(s, L"properties", std::move(ids));
             return;
         }
-        if (cmd == app::CmdCut || cmd == app::CmdCopy || cmd == app::CmdDelete || cmd == app::CmdRename ||
+        if (cmd == app::CmdCut || cmd == app::CmdCopy || cmd == app::CmdDelete ||
+            cmd == app::CmdDeletePermanently || cmd == app::CmdRename ||
             cmd == app::CmdBatchRename || cmd == app::CmdCopyPath || cmd == app::CmdOpenPath ||
             cmd == app::CmdCopyToTarget || cmd == app::CmdMoveToTarget) return;
     }
@@ -956,6 +957,7 @@ void DispatchMenuCommand(AppState& s, int cmd) {
     case app::CmdCopy: CollectToTray(s, false); break;
     case app::CmdPaste: PasteIntoCurrent(s); break;
     case app::CmdDelete: DeleteSelected(s, false); break;
+    case app::CmdDeletePermanently: DeleteSelected(s, true); break;
     case app::CmdRename: ShowRenameOverlay(s); break;
     case app::CmdBatchRename: ShowBatchRename(s); break;
     case app::CmdAdvancedSearch: ShowAdvancedSearch(s); break;
@@ -2512,6 +2514,7 @@ bool QuickPreviewItemAt(AppState& s, const app::Tab& tab, int index, ui::QuickPr
                     entry.mtime.dwLowDateTime;
     if (item.path.empty()) return false;
     item.starred = s.places.IsStarred(item.path);
+    item.identity = entry.identity;
     item.read_only = IsRecycleTab(&tab) || tab.net_readonly;
     return true;
 }
@@ -2542,7 +2545,8 @@ void EnsureQuickPreviewWindow(AppState& s) {
     using Action = ui::QuickPreviewAction;
     static constexpr struct { int command; Action action; } bindings[] = {
         {app::CmdCut, Action::Cut}, {app::CmdCopy, Action::Copy}, {app::CmdCopyPath, Action::CopyPath},
-        {app::CmdRename, Action::Rename}, {app::CmdDelete, Action::Delete}, {app::CmdProperties, Action::Properties}
+        {app::CmdRename, Action::Rename}, {app::CmdDelete, Action::Delete},
+        {app::CmdDeletePermanently, Action::DeletePermanently}, {app::CmdProperties, Action::Properties}
     };
     s.quickPreview.SetShortcuts([](unsigned key, bool ctrl, bool shift, bool alt) {
         const int command = app::LookupCommandShortcut(key, ctrl, shift, alt);
@@ -2555,7 +2559,7 @@ void EnsureQuickPreviewWindow(AppState& s) {
         return std::wstring{};
     });
     s.quickPreview.Initialize(s.hwnd, WM_QUICK_PREVIEW_NAVIGATE,
-        WM_QUICK_PREVIEW_OPEN, WM_QUICK_PREVIEW_COMMAND, s.renderer.SharedThumbnailCache());
+        WM_QUICK_PREVIEW_COMMAND, s.renderer.SharedThumbnailCache());
 }
 
 void ToggleQuickPreview(AppState& s) {
@@ -2601,8 +2605,8 @@ void NavigateQuickPreview(AppState& s, int direction) {
     }
 }
 
-void HandleQuickPreviewCommand(AppState& s, ui::QuickPreviewAction action, bool shift) {
-    if (!s.quickPreview.visible()) return;
+void HandleQuickPreviewCommand(AppState& s, ui::QuickPreviewAction action, uint64_t generation) {
+    if (!s.quickPreview.visible() || generation != s.quickPreview.generation()) return;
     app::Tab* tab = ActiveTab(s);
     if (!tab || !tab->snapshot) return;
     // Verbs act on the previewed entry only: re-focus it in case the list
@@ -2610,18 +2614,24 @@ void HandleQuickPreviewCommand(AppState& s, ui::QuickPreviewAction action, bool 
     const ui::QuickPreviewItem shown = s.quickPreview.item();
     const int index = QuickPreviewEntryIndex(*tab, shown);
     if (index < 0) return;
-    if (action == ui::QuickPreviewAction::Delete) {
+    const auto& target = tab->EntryAt(static_cast<size_t>(index));
+    if (shown.identity != target.identity) return;
+    if (!shown.identity.Valid()) {
+        const auto modified = (static_cast<uint64_t>(target.mtime.dwHighDateTime) << 32) | target.mtime.dwLowDateTime;
+        if (shown.size != target.size || shown.modified != modified) return;
+    }
+    const bool permanent = action == ui::QuickPreviewAction::DeletePermanently;
+    if (permanent || action == ui::QuickPreviewAction::Delete) {
         // Capture a request-scoped target before SelectOnly or a global anchor.
         // Refusal leaves the list selection, preview and keeper state untouched.
-        if (tab->net_readonly) return;
-        const auto& entry = tab->EntryAt(static_cast<size_t>(index));
+        if (tab->net_readonly || shown.read_only) return;
         ops::OpRequest request;
-        request.type = shift || IsRecycleTab(tab) ? ops::OpType::RealDelete : ops::OpType::RecycleDelete;
+        request.type = permanent || IsRecycleTab(tab) ? ops::OpType::RealDelete : ops::OpType::RecycleDelete;
         request.delete_origin = ops::DeleteOrigin::Preview;
-        const std::wstring root = IsRecycleTab(tab) ? entry.recycle_path : shown.path;
+        const std::wstring root = IsRecycleTab(tab) ? target.recycle_path : shown.path;
         if (root.empty()) return;
         request.sources = {root};
-        request.delete_identities = {entry.identity};
+        request.delete_identities = {shown.identity};
         request.delete_targets.push_back({shown.path, {root}, IsRecycleTab(tab)});
         const auto vm = BuildVm(s);
         const uint64_t task = s.ops.Submit(std::move(request));
@@ -2650,7 +2660,8 @@ void HandleQuickPreviewCommand(AppState& s, ui::QuickPreviewAction action, bool 
         s.quickPreview.Close();
         ShowRenameOverlay(s);
         break;
-    case ui::QuickPreviewAction::Delete: break; // Explicit adapter above.
+    case ui::QuickPreviewAction::Delete:
+    case ui::QuickPreviewAction::DeletePermanently: break; // Explicit adapter above.
     case ui::QuickPreviewAction::Properties:
         DispatchMenuCommand(s, app::CmdProperties);
         break;
@@ -2678,7 +2689,8 @@ void SyncQuickPreview(AppState& s) {
         s.quickPreviewAnchorView = -1;
         ui::QuickPreviewItem fresh;
         if (!QuickPreviewItemAt(s, *tab, index, fresh)) return;
-        if (fresh.modified != shown.modified || fresh.size != shown.size ||
+        if (fresh.identity != shown.identity || fresh.read_only != shown.read_only ||
+            fresh.modified != shown.modified || fresh.size != shown.size ||
             fresh.attrs != shown.attrs) {
             s.quickPreview.Update(fresh);  // content changed on disk: reload
         } else {

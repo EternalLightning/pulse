@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../common/windows_compat.h"
 #include "../app/app_file_picker.h"
+#include "../app/context_menu.h"
 #include "../app/app_ops_ui.h"
 #include "../app/app_prefs.h"
 #include "../ops/clipboard.h"
@@ -673,7 +674,16 @@ bool PickerQueryReveal(const std::filesystem::path& root) {
             SendMessageW(picker, WM_KEYDOWN, VK_ESCAPE, 0);
             closed = WaitFor([&] { return !IsWindowVisible(query); }, 1000) &&
                 IsWindowVisible(picker) && ui::EditSurfaceOpacity(query) == 0;
-            if (closed) SendMessageW(picker, WM_KEYDOWN, VK_ESCAPE, 0);
+            if (closed) {
+                toggle();
+                closed = WaitFor([&] { return ui::EditSurfaceOpacity(query) == 255; }, 1000);
+                SendMessageW(query, WM_KEYDOWN, VK_TAB, 0);
+                SendMessageW(picker, WM_KEYDOWN, VK_ESCAPE, 0);
+                closed = closed && WaitFor([&] { return !IsWindowVisible(query); }, 1000) && IsWindowVisible(picker);
+                SendMessageW(picker, WM_KEYDOWN, VK_ESCAPE, 1LL << 30);
+                closed = closed && IsWindowVisible(picker);
+                SendMessageW(picker, WM_KEYDOWN, VK_ESCAPE, 0);
+            }
             finish = true;
         });
     };
@@ -877,7 +887,7 @@ bool SavedPickerViews(const std::filesystem::path& root) {
     spec.filename = L"draft";
     spec.software_device = true;
     spec.should_close = [&] { return finished.load(); };
-    app::SetFilePickerFolderViews(spec, prefs);
+    app::ApplyFilePickerPreferences(spec, prefs);
     spec.on_ready = [&](HWND picker) {
         const int dpi = static_cast<int>(compat::WindowDpi(picker));
         const auto px = [dpi](int dip) { return MulDiv(dip, dpi, 96); };
@@ -1139,6 +1149,35 @@ int wmain(int argc, wchar_t** argv) {
     namespace fs = std::filesystem;
     using enum ui::PickerCommand;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--bindings") {
+        ui::FilePickerSpec spec;
+        app::AppPrefs prefs;
+        app::ApplyFilePickerPreferences(spec, prefs);
+        const auto& keys = spec.shortcuts;
+        const bool defaults = keys.Lookup({VK_DELETE}) == Recycle && keys.Lookup({VK_DELETE, true}) == None &&
+            keys.Lookup({VK_DELETE, false, true}) == None && keys.Lookup({VK_F2, true}) == None &&
+            keys.Lookup({'R', true}) == Refresh && keys.Lookup({'N', true, true}) == NewFolder &&
+            keys.Lookup({'A', true}) == SelectAll && keys.Lookup({VK_BACK}) == HistoryBack;
+        prefs.command_shortcuts = {{app::CmdDelete, {VK_F8, false, true}}, {app::CmdCopy, {}},
+            {app::CmdRefreshAlternate, {}}, {app::CmdRename, {VK_F9}}, {app::CmdDeletePermanently, {VK_F11}}};
+        app::ApplyFilePickerPreferences(spec, prefs);
+        const bool custom = keys.Lookup({VK_DELETE}) == None && keys.Lookup({VK_F8, false, true}) == Recycle &&
+            keys.Lookup({VK_F11}) == None && keys.Lookup({'C', true}) == None &&
+            keys.Lookup({'R', true}) == None && keys.Lookup({VK_F9}) == Rename;
+        const auto menu = ui::PickerContextMenu({true, true, 1, true}, keys);
+        const auto labelled = [&](ui::PickerCommand cmd, std::wstring_view label) {
+            return std::ranges::any_of(menu, [&](const auto& item) {
+                return item.command == static_cast<int>(cmd) && item.shortcut == label;
+            });
+        };
+        const bool labels = labelled(Copy, L"") && labelled(Recycle, L"Shift+F8") && labelled(Rename, L"F9");
+        prefs.command_shortcuts = {{app::CmdDelete, {VK_F3}}};
+        app::ApplyFilePickerPreferences(spec, prefs);
+        const bool legacy = keys.Lookup({VK_F3}) == None && keys.Lookup({VK_DELETE}) == None;
+        std::printf("[%s] exact modifiers, remaps, removed bindings and picker menu labels\n",
+            defaults && custom && labels && legacy ? "PASS" : "FAIL");
+        return defaults && custom && labels && legacy ? 0 : 1;
+    }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--clipboard") return ClipboardCases();
     if (argc == 3 && std::wstring_view(argv[1]) == L"--copy-undo-confirm")
         return PickerCopyUndoConfirmation(fs::absolute(argv[2]));

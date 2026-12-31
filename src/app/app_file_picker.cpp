@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../common/path_parent.h"
 #include "app_file_picker.h"
+#include "command_catalog.h"
+#include "context_menu.h"
+#include "shortcut_settings_ui.h"
 #include "app_state.h"
 #include "cloud_roots.h"
 #include "file_picker_places.h"
@@ -17,7 +20,30 @@
 
 namespace pulse {
 
-void app::SetFilePickerFolderViews(ui::FilePickerSpec& spec, const AppPrefs& prefs) {
+void app::ApplyFilePickerPreferences(ui::FilePickerSpec& spec, const AppPrefs& prefs) {
+    // The bridge may run on a different thread. Snapshot bindings from its own preferences.
+    const auto overrides = ShortcutBindingsFor(prefs);
+    const auto bind = [&](ui::PickerCommand action, int command) {
+        return ui::PickerBinding{action, EffectiveCommandShortcut(command, overrides)};
+    };
+    using P = ui::PickerCommand;
+    spec.shortcuts.bindings = {
+        bind(P::Cut, CmdCut),
+        bind(P::Copy, CmdCopy),
+        bind(P::Paste, CmdPaste),
+        bind(P::Rename, CmdRename),
+        bind(P::Recycle, CmdDelete),
+        bind(P::Refresh, CmdRefresh),
+        bind(P::NewFolder, CmdNewFolder),
+        bind(P::NewFile, CmdNewFile),
+        bind(P::CopyPath, CmdCopyPath),
+        bind(P::Properties, CmdProperties),
+        bind(P::Undo, CmdUndo),
+        bind(P::SelectAll, CmdSelectAll),
+        bind(P::HistoryBack, CmdBack),
+        bind(P::NewFolder, CmdNewFolderAlternate),
+        bind(P::Refresh, CmdRefreshAlternate),
+    };
     spec.is_cloud_path = IsUnderCloudFilesRoot;
     spec.folder_sort = model::FolderSortModeFromInt(prefs.folder_sort_mode);
     spec.folder_view = [&views = prefs.folder_views](const std::wstring& path) {
@@ -38,7 +64,7 @@ void ConfigureAppPicker(AppState& state, HWND owner, ui::FilePickerSpec& spec) {
     spec.visibility = {state.appPrefs.show_hidden_files, state.appPrefs.show_protected_os_files};
     spec.verify_copies = state.appPrefs.verify_copies;
     spec.zebra_rows = state.appPrefs.list_zebra_rows;
-    app::SetFilePickerFolderViews(spec, state.appPrefs);
+    app::ApplyFilePickerPreferences(spec, state.appPrefs);
     spec.load_places = [tabs = app::CollectPickerTabs(state)](const auto& cancelled) mutable {
         auto places = app::LoadFilePickerPlaces(cancelled);
         places.open_tabs = std::move(tabs);

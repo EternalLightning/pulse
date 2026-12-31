@@ -11,6 +11,7 @@
 #include "window_material.h"
 #include "fluent_menu.h"
 #include "video_preview.h"
+#include "../common/file_identity.h"
 #include "smooth_scroll.h"
 
 #include <string>
@@ -24,13 +25,12 @@ struct QuickPreviewItem {
     DWORD attrs = 0;
     uint64_t modified = 0;
     uint64_t size = 0;
+    FileIdentity identity;
     bool starred = false;    // Places star state; drives the Star/Unstar verb label
     bool read_only = false;  // recycle / read-only view: no cut, rename, delete
 };
 
-// File verbs the preview asks its owner to run on the previewed entry. Posted
-// as wParam of the command message given to Initialize; lParam bit 0 requests
-// permanent deletion only for Shift+Delete.
+// The owner accepts posted commands only for the same preview generation.
 enum class QuickPreviewAction : int {
     None = 0,
     Open,
@@ -40,6 +40,7 @@ enum class QuickPreviewAction : int {
     ToggleStar,
     Rename,
     Delete,
+    DeletePermanently,
     Properties,
 };
 
@@ -50,8 +51,7 @@ public:
     QuickPreviewWindow(const QuickPreviewWindow&) = delete;
     QuickPreviewWindow& operator=(const QuickPreviewWindow&) = delete;
 
-    bool Initialize(HWND owner, UINT navigate_message, UINT open_message,
-                    UINT command_message = 0,
+    bool Initialize(HWND owner, UINT navigate_message, UINT command_message,
                     std::shared_ptr<ThumbnailCache> thumbnails = {});
     void Show(const QuickPreviewItem& item, bool dark, WindowEffect effect, bool safe_mode);
     void Update(const QuickPreviewItem& item);
@@ -66,6 +66,7 @@ public:
     void Close();
     bool visible() const noexcept;
     HWND hwnd() const noexcept { return hwnd_; }
+    uint64_t generation() const noexcept { return generation_; }
     const QuickPreviewItem& item() const noexcept { return item_; }
 
 private:
@@ -128,7 +129,7 @@ private:
     void DrawFindBar(ID2D1DeviceContext* dc, const D2D1_RECT_F& bar);
     void EnsureTextLayout(const std::wstring& text, bool hex, float width);
     bool HitTestText(float x, float y, uint32_t& index);
-    void CopyTextSelection(bool require_selection) const;
+    void CopyTextSelection() const;
     void SelectAllText();
     void OpenFind();
     void CloseFind();
@@ -147,7 +148,7 @@ private:
     void ShowContextMenu(POINT screen);
     bool CanInvoke(QuickPreviewAction action) const;
     bool HandleFileKey(unsigned key, bool ctrl, bool shift, bool alt, bool repeat);
-    void PostAction(QuickPreviewAction action, bool permanent = false);
+    void PostAction(QuickPreviewAction action);
     ShortcutLookup shortcut_lookup_ = nullptr;
     ShortcutLabel shortcut_label_ = nullptr;
     D2D1_RECT_F ChromeButtonRect(ChromeButton button) const;
@@ -160,7 +161,6 @@ private:
     HWND hwnd_ = nullptr;
     HWND owner_ = nullptr;
     UINT navigate_message_ = 0;
-    UINT open_message_ = 0;
     UINT command_message_ = 0;
     Compositor compositor_;
     std::shared_ptr<ThumbnailCache> thumbnails_;

@@ -370,7 +370,7 @@ struct QuickPreviewPlaybackProbe {
     static void Run(HWND owner) {
         QuickPreviewWindow window;
         auto cache = std::make_shared<ThumbnailCache>();
-        Check(window.Initialize(owner, WM_APP + 1, WM_APP + 2, 0, cache), "quick-preview initializes its real render window");
+        Check(window.Initialize(owner, WM_APP + 1, 0, cache), "quick-preview initializes its real render window");
         window.safe_mode_ = true;
         window.item_.path = L"C:\\Pulse-audit-controlled-text.txt";
         window.item_.name = L"controlled long text";

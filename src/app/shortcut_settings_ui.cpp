@@ -47,10 +47,10 @@ bool UsedByGlobalSearch(const AppPrefs& prefs, const CommandShortcut& shortcut) 
 }
 }
 
-void LoadShortcutBindings(AppPrefs& prefs) {
+std::vector<CommandShortcutOverride> ShortcutBindingsFor(const AppPrefs& prefs) {
     // Preserve existing assignments, including global search keys that previously
     // weren't checked against hard-coded navigation shortcuts.
-    auto& overrides = prefs.command_shortcuts;
+    auto overrides = prefs.command_shortcuts;
     for (const int command : {CmdNewWindow, CmdNewTab, CmdTabClose, CmdBack, CmdRefreshAlternate,
                               CmdNewFolderAlternate, CmdRenameNext, CmdRenamePrevious}) {
         if (std::ranges::any_of(overrides, [=](const auto& entry) { return entry.command == command; })) continue;
@@ -59,7 +59,12 @@ void LoadShortcutBindings(AppPrefs& prefs) {
                 return entry.shortcut == shortcut && FindCommandDescriptor(entry.command);
             })) overrides.push_back({command, {}});
     }
-    ConfigureCommandShortcuts(overrides);
+    return NormalizeCommandShortcuts(overrides);
+}
+
+void LoadShortcutBindings(AppPrefs& prefs) {
+    prefs.command_shortcuts = ShortcutBindingsFor(prefs);
+    ConfigureCommandShortcuts(prefs.command_shortcuts);
 }
 
 std::vector<ui::ShortcutSettingsRow> BuildShortcutSettingsRows(

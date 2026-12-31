@@ -175,7 +175,7 @@ void RunPicker(const std::shared_ptr<NativeDialogTakeover::Shared>& shared,
         const auto config = storage::ConfigurationRoot();
         std::wstring json;
         if (!config.empty() && ReadUtf8File(config + L"\\app.json", json)) prefs.FromJson(json);
-        SetFilePickerFolderViews(spec, prefs);
+        ApplyFilePickerPreferences(spec, prefs);
         spec.software_device = true;
         spec.cover_source = true;
         spec.external_handoff = true;

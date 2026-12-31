@@ -188,12 +188,12 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
         // Presets and tabs use the legacy SettingsToggle action indices.
         for (int i = 0; i < 3; ++i) {
             toggle(l.pulse_preset[i], 60 + i);
-            toggle(l.pulse_tab[i], 64 + i);
+            toggle(l.pulse_tab[i], kPulseMenuTabBase + i);
         }
         bool can_restore = vm.settings_builtin_hidden != 0;
         for (int i = 0; i < static_cast<int>(model::BuiltinMenuSurface::Count); ++i)
             can_restore |= PulseMenuOrderCustom(vm, static_cast<model::BuiltinMenuSurface>(i));
-        toggle(l.pulse_restore, 67, can_restore);
+        toggle(l.pulse_restore, kPulseMenuRestore, can_restore);
         toggle(l.pulse_order_reset, kSettingsMenuOrderReset);
         for (size_t i = 0; i < l.context_rows.size() && i < vm.settings_items.size(); ++i)
             add(l.context_rows[i], H::SettingsToggle, 100 + static_cast<int>(i), -1,

@@ -91,8 +91,8 @@ fs::SnapshotPtr BuildArchiveSnapshot(const app::ArchiveListing& listing, const s
 }
 std::optional<ops::ArchiveOperationResult> RunExtraction(AppState& s, const std::wstring& file, const std::wstring& destination,
                    const std::vector<std::wstring>& selected, const std::wstring& password,
-                   const std::wstring& member = {}, const std::wstring& source_view = {},
-                   uint64_t source_generation = 0) {
+                   const std::wstring& selection_root, const std::wstring& member = {},
+                   const std::wstring& source_view = {}, uint64_t source_generation = 0) {
     struct Task {
         std::atomic_bool done{false}, cancel{false};
         std::mutex progress_mutex;
@@ -111,7 +111,7 @@ std::optional<ops::ArchiveOperationResult> RunExtraction(AppState& s, const std:
     task->result->source_view = source_view;
     task->result->source_generation = source_generation;
     task->result->cache_password_on_success = !member.empty();
-    if (!s.worker.EnqueueIo([task, file, destination, selected, password, member] {
+    if (!s.worker.EnqueueIo([task, file, destination, selected, password, member, selection_root] {
         try {
             ops::ArchiveConflictResolver resolve;
             if (member.empty()) resolve = [task](const ops::ConflictItemInfo& conflict) {
@@ -131,7 +131,7 @@ std::optional<ops::ArchiveOperationResult> RunExtraction(AppState& s, const std:
             };
             auto& result = static_cast<ops::ArchiveOperationResult&>(*task->result);
             if (member.empty()) {
-                result = ops::ExtractArchive(file, destination, selected, password, &task->cancel, update, resolve);
+                result = ops::ExtractArchive(file, destination, selected, password, &task->cancel, update, resolve, selection_root);
             } else {
                 auto opened = ops::ExtractArchiveMemberForOpen(file, member, password, &task->cancel, update);
                 task->result->open_path = std::move(opened.path);
@@ -201,8 +201,9 @@ std::optional<ops::ArchiveOperationResult> RunExtraction(AppState& s, const std:
 }
 
 std::optional<ops::ArchiveOperationResult> ExtractToDestination(AppState& s, const std::wstring& file,
-    const app::ArchiveExtractOptions& options, const std::vector<std::wstring>& selected) {
-    auto result = RunExtraction(s, file, options.destination, selected, options.password);
+    const app::ArchiveExtractOptions& options, const std::vector<std::wstring>& selected,
+    const std::wstring& selection_root = {}) {
+    auto result = RunExtraction(s, file, options.destination, selected, options.password, selection_root);
     if (options.open_after_extract && result && result->outcome == ops::ArchiveOutcome::Success) {
         const auto destination = fs::NormalizePath(options.destination);
         const auto* tab = ActiveTab(s);
@@ -341,7 +342,7 @@ bool OpenArchiveSelection(AppState& s) {
                 !current.loading && current.snapshot) source_still_active = true;
         });
         if (!source_still_active) return true;
-        RunExtraction(s, file, {}, {}, open_password, member, source_view, source_generation);
+        RunExtraction(s, file, {}, {}, open_password, {}, member, source_view, source_generation);
     }
     return true;
 }
@@ -407,10 +408,11 @@ void ExtractArchiveSelection(AppState& s, bool all) {
         ExtractArchiveFile(s, tab->archive_file, ArchiveExtractMode::Dialog);
         return;
     }
+    const auto selection_root = tab->archive_prefix;
     std::vector<std::wstring> selected;
     for (int index : tab->SelectedIndices()) {
         const auto entry = tab->EntryAt(static_cast<size_t>(index));
-        selected.push_back(tab->archive_prefix + entry.name + (entry.is_dir ? L"/" : L""));
+        selected.push_back(selection_root + entry.name + (entry.is_dir ? L"/" : L""));
     }
     if (selected.empty()) return;
     const auto file = tab->archive_file;
@@ -424,7 +426,7 @@ void ExtractArchiveSelection(AppState& s, bool all) {
             picker.initial_path = path;
             return PickPulsePath(s, owner, std::move(picker), path);
         })) return;
-    ExtractToDestination(s, file, options, selected);
+    ExtractToDestination(s, file, options, selected, selection_root);
 }
 void HandleArchiveResult(AppState& s, LPARAM payload) {
     std::unique_ptr<Result> result(reinterpret_cast<Result*>(payload));

@@ -365,7 +365,7 @@ int main(int argc, char** argv) {
     RecycleAllDuplicateExtras(s); finished();
     check(s.duplicateScan.groups.size() == 1 && s.duplicateScan.groups[0].keep_index == 0 &&
         s.duplicateScan.groups[0].files.size() == 2, "duplicate group/all refusal preserves keeper and results");
-    const bool preview_ready = s.quickPreview.Initialize(owner, WM_QUICK_PREVIEW_NAVIGATE, WM_QUICK_PREVIEW_OPEN, WM_QUICK_PREVIEW_COMMAND);
+    const bool preview_ready = s.quickPreview.Initialize(owner, WM_QUICK_PREVIEW_NAVIGATE, WM_QUICK_PREVIEW_COMMAND);
     check(preview_ready, "isolated preview window initializes");
     if (!preview_ready) {
         std::cout << "[FAIL] preview D3D initialization precondition; stop GUI-dependent tests" << std::endl;
@@ -375,11 +375,12 @@ int main(int argc, char** argv) {
     }
     ui::QuickPreviewItem shown;
     shown.name = L"first.txt"; shown.path = EntryFullPath(tab, 0);
+    shown.identity = tab.EntryAt(0).identity;
     shown.attrs = FILE_ATTRIBUTE_OFFLINE; // Never load a real provider or media backend.
     s.quickPreview.Show(shown, false, ui::WindowEffect::None, true);
     Pump();
     revision = tab.selection_revision;
-    HandleQuickPreviewCommand(s, ui::QuickPreviewAction::Delete, false);
+    HandleQuickPreviewCommand(s, ui::QuickPreviewAction::Delete, s.quickPreview.generation());
     check(unchanged() && tab.selection_revision == revision && s.quickPreview.item().path == shown.path,
         "preview Delete branches before SelectOnly and preserves unrelated selection");
     finished();
@@ -389,7 +390,7 @@ int main(int argc, char** argv) {
         if (const auto pending = s.ops.PendingDeleteConfirmation()) s.ops.ResolveDeleteConfirmation(pending->token, false);
     });
     revision = tab.selection_revision;
-    HandleQuickPreviewCommand(s, ui::QuickPreviewAction::Delete, true);
+    HandleQuickPreviewCommand(s, ui::QuickPreviewAction::DeletePermanently, s.quickPreview.generation());
     finished();
     check(s.quickPreview.visible() && s.quickPreview.item().path == shown.path && tab.selection_revision == revision,
         "preview permanent cancellation preserves preview and unrelated selection");

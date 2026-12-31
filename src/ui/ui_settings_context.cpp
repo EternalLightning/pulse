@@ -54,9 +54,9 @@ void MainRenderer::DrawSettingsPulseMenu(const WindowViewModel& vm,const D2D1_RE
     {
         bool any=vm.settings_builtin_hidden!=0;
         for(int i=0;i<static_cast<int>(model::BuiltinMenuSurface::Count);++i) any|=PulseMenuOrderCustom(vm,static_cast<model::BuiltinMenuSurface>(i));
-        const bool hot=any && IsHovered(vm,HitTestResult::SettingsToggle,67);
+        const bool hot=any && IsHovered(vm,HitTestResult::SettingsToggle,kPulseMenuRestore);
         if(hot) fill(l.pulse_restore,4*s,theme.fill_hover);
-        painter_.DrawText(l10n::Pick(L"恢复默认…", L"Restore defaults…"),l.pulse_restore,
+        painter_.DrawText(RestoreMenuLabel(),l.pulse_restore,
                           compositor_->SmallFormat(),high_contrast && hot ? theme.text_selected : any ? theme.accent_ink : theme.text_disabled,fluent::HorizontalAlignment::Center);
     }
     // Presets.
@@ -92,7 +92,7 @@ void MainRenderer::DrawSettingsPulseMenu(const WindowViewModel& vm,const D2D1_RE
         const bool on=vm.settings_context_tab==i;
         fluent::SegmentedItemSpec item{};
         item.bounds=r;item.text=l10n::Get(kTabs[i]);item.shared_track=true;
-        item.state.checked=on;item.state.hovered=IsHovered(vm,HitTestResult::SettingsToggle,64+i);
+        item.state.checked=on;item.state.hovered=IsHovered(vm,HitTestResult::SettingsToggle,kPulseMenuTabBase+i);
         DrawSettingsSegment(vm, item);
     }
     // Rows (list order = menu order of the selected surface).

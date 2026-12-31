@@ -10,6 +10,7 @@
 namespace pulse::ui { struct WindowViewModel; }
 namespace pulse::app {
 struct AppPrefs;
+std::vector<CommandShortcutOverride> ShortcutBindingsFor(const AppPrefs& prefs);
 void LoadShortcutBindings(AppPrefs& prefs);
 std::vector<ui::ShortcutSettingsRow> BuildShortcutSettingsRows(
     std::span<const CommandShortcutOverride> overrides, std::wstring_view filter);

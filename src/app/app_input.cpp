@@ -2271,7 +2271,7 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
         } else if (hit.region == ui::HitTestResult::Rename) {
             ShowRenameOverlay(*s);
         } else if (hit.region == ui::HitTestResult::Delete) {
-            DeleteSelected(*s, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            DispatchMenuCommand(*s, GetKeyState(VK_SHIFT) < 0 ? app::CmdDeletePermanently : app::CmdDelete);
         } else if (hit.region == ui::HitTestResult::Extract) {
             ExtractArchiveSelection(*s, false);
         } else if (hit.region == ui::HitTestResult::ExtractAll) {
@@ -3518,7 +3518,8 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                         DispatchMenuCommand(state, command);
                 };
                 const bool needs_paths = command == app::CmdCut || command == app::CmdCopy ||
-                    command == app::CmdCopyPath || command == app::CmdDelete || command == app::CmdProperties ||
+                    command == app::CmdCopyPath || command == app::CmdDelete || command == app::CmdDeletePermanently ||
+                    command == app::CmdProperties ||
                     command == app::CmdCopyToTarget || command == app::CmdMoveToTarget ||
                     command == app::CmdDisplayAlias;
                 if (!needs_paths || !DeferContentSelection(*s, dispatch)) dispatch(*s);
@@ -3562,8 +3563,6 @@ LRESULT HandleKeyDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             ShowOmnibar(*s, OmnibarMode::Path);
         } else if (wParam == VK_F4) {
             ShowOmnibar(*s, OmnibarMode::Path);
-        } else if (wParam == VK_DELETE && shift && !ctrl && !alt) {
-            DeleteSelected(*s, true);
         } else if (wParam == VK_RETURN && !alt) {
             OpenSelected(*s);
         } else if (alt && wParam == VK_UP) {

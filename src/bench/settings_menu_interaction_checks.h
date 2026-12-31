@@ -33,6 +33,12 @@ struct FluentMenuTestPeer {
     static void Run(AppState& s, const std::filesystem::path& root, const std::function<void(bool, const char*)>& check) {
         if (!EnsureMenu(s)) { check(false, "create menu"); return; }
         menu = s.menu.get();
+        menu->SetHoverFirstOnOpen(false);
+        menu->SetInitialFilterText(L"stale");
+        menu->SetAnchorRect({1, 1, 40, 20});
+        menu->TrackPopup({80, 80}, {});
+        check(menu->hover_first_on_open_ && menu->initial_filter_text_.empty() && !menu->anchor_to_rect_,
+            "empty popup cannot leak options into the next menu");
         const auto timer = SetTimer(nullptr, 0, 40, Drive);
         if (!timer) { check(false, "drive menu"); return; }
         s.window_tabs.tab_groups.push_back({7, L"Original"});

@@ -45,7 +45,7 @@ int RunSettingsInteractionTest(AppState& s,const wchar_t* output) {
     snapshot(L"content-paused.png");
     HandleSettingsControl(s,action);check(wait([&]{return !s.contentSearch.GetStatus().paused;}),"inline resume reaches content index agent");
     auto select=[&](H control,int down) {
-        EnsureMenu(s);s.menu->SetHoverFirstOnOpen(true);
+        EnsureMenu(s);
         for(int i=0;i<down;++i) PostThreadMessageW(GetCurrentThreadId(),WM_KEYDOWN,VK_DOWN,0);
         PostThreadMessageW(GetCurrentThreadId(),WM_KEYDOWN,VK_RETURN,0);
         HandleSettingsControl(s,control);

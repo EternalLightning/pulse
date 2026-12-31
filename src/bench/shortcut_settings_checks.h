@@ -130,6 +130,20 @@ inline void RunShortcutSettingsChecks(const std::filesystem::path& root,
     check(Record(s, app::CmdRenameNext, VK_TAB, 0) &&
           app::LookupRenameShortcut(VK_TAB, false, false, false) == app::CmdRenameNext,
           "keyboard editor accepts Tab for sequential rename");
+    check(Record(s, app::CmdDelete, VK_F3, 0, true) &&
+          Record(s, app::CmdDeletePermanently, VK_F3, MOD_SHIFT, true),
+          "preview find keys cannot be reassigned to deletion");
+    check(Record(s, app::CmdDeletePermanently, VK_F8, MOD_SHIFT) &&
+          app::LookupCommandShortcut(VK_DELETE, false, true, false) == app::CmdNone &&
+          app::LookupCommandShortcut(VK_F8, false, true, false) == app::CmdDeletePermanently &&
+          app::LookupCommandShortcut(VK_DELETE, false, false, false) == app::CmdDelete,
+          "permanent delete is independent of ordinary delete");
+    HandleShortcutSettingsAction(s, ui::ShortcutRemove, app::CmdDeletePermanently);
+    check(!app::EffectiveCommandShortcut(app::CmdDeletePermanently).key,
+          "removing permanent delete does not restore Shift+Delete");
+    HandleShortcutSettingsAction(s, ui::ShortcutReset, app::CmdDeletePermanently);
+    check(app::LookupCommandShortcut(VK_DELETE, false, true, false) == app::CmdDeletePermanently,
+          "reset restores permanent delete");
     app::CommandShortcut f8{VK_F8};
     s.appPrefs.command_shortcuts = {{app::CmdCopy, f8}};
     app::ConfigureCommandShortcuts(s.appPrefs.command_shortcuts);
@@ -171,7 +185,7 @@ inline void RunShortcutSettingsChecks(const std::filesystem::path& root,
     check(CancelReset(s, H::SettingsShortcut, ui::ShortcutResetAll) &&
         app::EffectiveCommandShortcut(app::CmdCopy).key == VK_F8, "cancel preserves shortcut overrides");
     s.ctxMenuPrefs.builtin_hidden = 1;
-    check(CancelReset(s, H::SettingsToggle, 67) && s.ctxMenuPrefs.builtin_hidden == 1,
+    check(CancelReset(s, H::SettingsToggle, ui::kPulseMenuRestore) && s.ctxMenuPrefs.builtin_hidden == 1,
           "cancel preserves hidden context commands");
     check(CancelReset(s, H::SettingsSysCtx, ui::kSysCtxRestoreAll), "system restore uses a cancellable dialog");
     s.appPrefs.global_search_modifiers = MOD_CONTROL; s.appPrefs.global_search_key = 'C';

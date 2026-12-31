@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "../app/app_internal.h"
+#include "../app/app_commands.h"
 #include "../ui/ui_renderer_internal.h"
 #include <filesystem>
 #include <iostream>
@@ -24,6 +25,8 @@ int main(int argc, char** argv) {
         if (!ok) ++failures;
     };
     bench::ContentSearchFixture fixture;
+    const bool preview_only = argc == 2 && std::string_view(argv[1]) == "--preview-target";
+    if (preview_only && !fixture.Initialize(L"../bench_data", L"preview-target")) return 2;
     const bool menus_only = argc == 2 && std::string_view(argv[1]) == "--menu-interactions";
     if (menus_only && !fixture.Initialize(L"../bench_data", L"settings-menu")) return 2;
     if (maintenance_only && !fixture.Initialize(L"../bench_data", L"encoding-dropdown")) return 2;
@@ -49,8 +52,42 @@ int main(int argc, char** argv) {
     s.renderer.SetCompositor(&s.compositor);
     s.window_tabs.EnsureDefault();
     s.pane = s.window_tabs.Active()->FocusedPane();
-    if (menus_only) {
-        ui::FluentMenuTestPeer::Run(s, fixture.Root(), check);
+    if (preview_only) {
+        auto& tab = *ActiveTab(s);
+        tab.current_path = fixture.Root().wstring();
+        auto entries = std::make_shared<std::vector<fs::DirEntry>>();
+        for (auto name : {L"first.txt", L"second.txt"}) {
+            auto& entry = entries->emplace_back();
+            entry.name = name;
+            entry.attrs = FILE_ATTRIBUTE_OFFLINE;
+            entry.identity.value.FileId.Identifier[0] = static_cast<BYTE>(entries->size());
+        }
+        tab.SetSnapshot(entries);
+        tab.SelectOnly(0);
+        EnsureQuickPreviewWindow(s);
+        ui::QuickPreviewItem first, second;
+        if (!s.quickPreview.hwnd() || !SelectedQuickPreviewItem(s, first)) return 2;
+        s.quickPreview.Show(first, false, ui::WindowEffect::None, true);
+        const auto original = s.quickPreview.generation();
+        tab.SelectOnly(1);
+        if (!SelectedQuickPreviewItem(s, second)) return 2;
+        s.quickPreview.Update(second);
+        tab.SelectOnly(0);
+        const auto revision = tab.selection_revision;
+        HandleQuickPreviewCommand(s, ui::QuickPreviewAction::Rename, original);
+        check(s.quickPreview.visible() && tab.selection_revision == revision,
+            "a queued command cannot follow navigation to a different file");
+        auto replaced = std::make_shared<std::vector<fs::DirEntry>>(*entries);
+        replaced->back().identity.value.FileId.Identifier[0] = 3;
+        tab.SetSnapshot(replaced);
+        tab.SelectOnly(0);
+        HandleQuickPreviewCommand(s, ui::QuickPreviewAction::Rename, s.quickPreview.generation());
+        check(s.quickPreview.visible() && tab.selected_index == 0,
+            "a different file at the same path rejects the preview command");
+        s.quickPreview.Close();
+    }
+    if (menus_only || preview_only) {
+        if (menus_only) ui::FluentMenuTestPeer::Run(s, fixture.Root(), check);
         s.watches.Stop();
         s.menu.reset();
         s.renderer.SetCompositor(nullptr);

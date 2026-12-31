@@ -1170,6 +1170,55 @@ int wmain(int argc, wchar_t** argv) {
         ArchiveSafetyTests();
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--relative-selection") {
+        const auto root = fs::absolute(fs::path(L"bench_data") / (L"archive-relative-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
+        const auto source = root / L"source";
+        const std::wstring prefix = L"外层/课题6提交/";
+        const auto folder = source / prefix;
+        fs::create_directories(folder / L"数据/空目录");
+        std::ofstream(folder / L"scenario.mat") << "mat";
+        std::ofstream(folder / L"字段说明.txt") << "new";
+        std::ofstream(folder / L"数据/a.txt") << "inside";
+        std::ofstream(folder / L"unselected.txt") << "skip";
+        std::ofstream(source / L"scenario.mat") << "outside";
+        const auto read = [](const fs::path& file) {
+            std::ifstream input(file, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(input), {});
+        };
+        for (const auto extension : {L"zip", L"7z"}) {
+            const auto archive = root / (std::wstring(L"课题6提交.") + extension);
+            Check(Pack(archive, source, L""), "pack nested selection fixture");
+            const auto target = root / extension;
+            const auto extract = [&](const std::vector<std::wstring>& keys, const ArchiveConflictResolver& resolve = {}) {
+                return ExtractArchive(archive.wstring(), target.wstring(), keys, L"", nullptr, {}, resolve, prefix);
+            };
+            const auto result = extract({prefix + L"scenario.mat", prefix + L"字段说明.txt", prefix + L"数据/"});
+            if (result.outcome != ArchiveOutcome::Success) std::wcerr << result.error << L'\n';
+            Check(result.outcome == ArchiveOutcome::Success && read(target / L"scenario.mat") == "mat" &&
+                read(target / L"字段说明.txt") == "new" && read(target / L"数据/a.txt") == "inside" &&
+                fs::is_directory(target / L"数据/空目录") && !fs::exists(target / L"外层") &&
+                !fs::exists(target / L"课题6提交") && !fs::exists(target / L"unselected.txt"),
+                "selected files go directly into destination with selected folder and empty descendants intact");
+            std::ofstream(target / L"字段说明.txt") << "old";
+            bool prompted = false;
+            const auto kept = extract({prefix + L"字段说明.txt"}, [&](const ConflictItemInfo& conflict) {
+                prompted = read(conflict.destination) == "old";
+                return ArchiveConflictDecision{ConflictChoice::KeepBoth, false};
+            });
+            Check(prompted && kept.outcome == ArchiveOutcome::Success && read(target / L"字段说明.txt") == "old" &&
+                read(target / L"字段说明 (2).txt") == "new", "conflict checks use the rebased destination");
+            Check(extract({L"scenario.mat"}).outcome == ArchiveOutcome::Failed &&
+                extract({}).outcome == ArchiveOutcome::Failed && read(target / L"scenario.mat") == "mat",
+                "reject selections outside the requested folder and empty relative selections");
+            const auto all = root / (std::wstring(L"all-") + extension);
+            Check(ExtractArchive(archive.wstring(), all.wstring(), {}, L"").outcome == ArchiveOutcome::Success &&
+                read(all / prefix / L"scenario.mat") == "mat" && read(all / L"scenario.mat") == "outside",
+                "extract all retains archive root structure");
+        }
+        if (!failures) fs::remove_all(root);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--extract-conflicts-only") {
         const auto root = fs::absolute(fs::path(L"bench_data") / (L"archive-conflicts-" +
             std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));

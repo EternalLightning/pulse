@@ -6,6 +6,7 @@
 // ui_renderer_internal.h — Draw + HitTest shared geometry (not a public API).
 #pragma once
 #include "ui_renderer.h"
+#include "settings_actions.h"
 #include "empty_state_layout.h"
 #include "../common/localization.h"
 #include "../common/display_path.h"

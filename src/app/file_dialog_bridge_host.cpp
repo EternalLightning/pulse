@@ -362,7 +362,7 @@ wire::Response ShowBridgePicker(const wire::Request& request, HWND owner, DWORD 
     spec.visibility = {force_hidden || prefs.show_hidden_files, force_hidden || prefs.show_protected_os_files};
     spec.verify_copies = prefs.verify_copies;
     spec.zebra_rows = prefs.list_zebra_rows;
-    SetFilePickerFolderViews(spec, prefs);
+    ApplyFilePickerPreferences(spec, prefs);
     spec.load_places = LoadTakeoverPickerPlaces;
     bool use_windows = false;
     std::wstring native_folder;

@@ -195,7 +195,7 @@ bool SameIdentity(const WIN32_FILE_ATTRIBUTE_DATA& a, const WIN32_FILE_ATTRIBUTE
         CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) == 0;
 }
 
-enum class ExtractionCase { Conflict, All, Selected, Stay, Failure };
+enum class ExtractionCase { Conflict, All, Selected, Nested, Stay, Failure };
 
 int ExtractionUiTest(ExtractionCase scenario) {
     using namespace pulse;
@@ -204,10 +204,17 @@ int ExtractionUiTest(ExtractionCase scenario) {
     stdfs::create_directories(fixture / L"source");
     std::ofstream(fixture / L"source/duplicate.exe") << "archive version";
     std::ofstream(fixture / L"duplicate.exe") << "existing version";
-    const auto archive = fixture / L"fixture.7z";
+    const bool nested = scenario == ExtractionCase::Nested;
+    const bool selected = nested || scenario == ExtractionCase::Selected;
+    const auto archive = fixture / (nested ? L"课题6提交.zip" : L"fixture.7z");
+    const auto input_path = fixture / (nested ? L"课题6提交" : L"source/duplicate.exe");
+    if (nested) {
+        stdfs::create_directory(input_path);
+        std::ofstream(input_path / L"duplicate.exe") << "archive version";
+    }
     ops::ArchiveCompressionOptions options;
-    options.format = ops::ArchiveFormat::SevenZip;
-    if (ops::CreateArchive(archive.wstring(), {(fixture / L"source/duplicate.exe").wstring()}, options, false, nullptr)
+    options.format = nested ? ops::ArchiveFormat::Zip : ops::ArchiveFormat::SevenZip;
+    if (ops::CreateArchive(archive.wstring(), {input_path.wstring()}, options, false, nullptr)
         .outcome != ops::ArchiveOutcome::Success) return 1;
     auto state = std::make_unique<AppState>();
     state->isolatedTest = true;
@@ -269,31 +276,34 @@ int ExtractionUiTest(ExtractionCase scenario) {
     if (scenario == ExtractionCase::Conflict) {
         ExtractArchiveFile(*state, archive.wstring(), ArchiveExtractMode::Here);
     } else {
-        state->window_tabs.NewTab(ArchiveViewPath(archive.wstring()));
+        const std::wstring prefix = nested ? L"课题6提交/" : L"";
+        state->window_tabs.NewTab(ArchiveViewPath(archive.wstring(), prefix));
         state->pane = state->window_tabs.Active()->FocusedPane();
         auto& tab = *ActiveTab(*state);
         tab.archive_file = archive.wstring();
+        tab.archive_prefix = prefix;
         auto entries = std::make_shared<std::vector<fs::DirEntry>>(1);
         entries->front().name = L"duplicate.exe";
         tab.SetSnapshot(entries);
         tab.loading = false;
         tab.SelectOnly(0);
-        ExtractArchiveSelection(*state, scenario != ExtractionCase::Selected);
+        ExtractArchiveSelection(*state, !selected);
     }
     done.store(true);
     watchdog.join();
     state->worker.Stop();
     DestroyWindow(state->hwnd);
     if (scenario != ExtractionCase::Conflict) {
-        const auto output = scenario == ExtractionCase::Selected ? destination : destination / L"自定义 v1.2";
-        const bool open = scenario == ExtractionCase::All || scenario == ExtractionCase::Selected;
+        const auto output = selected ? destination : destination / L"自定义 v1.2";
+        const bool open = scenario == ExtractionCase::All || selected;
         const bool failed = scenario == ExtractionCase::Failure;
         const bool success = watch.prompt && watch.failure == failed &&
             (failed || stdfs::is_regular_file(output / L"duplicate.exe")) &&
+            (!nested || !stdfs::exists(output / L"课题6提交")) &&
             state->window_tabs.items.size() == (open ? 2u : 1u) &&
             ActiveTab(*state)->current_path == (open ? fs::NormalizePath(output.wstring()) : ArchiveViewPath(archive.wstring()));
         std::cout << (success ? "[PASS] " : "[FAIL] ") << "extraction output and active tab: "
-            << (failed ? "failure" : !open ? "unchecked" : scenario == ExtractionCase::All ? "custom folder" : "selection") << '\n';
+            << (failed ? "failure" : !open ? "unchecked" : scenario == ExtractionCase::All ? "custom folder" : nested ? "nested selection" : "selection") << '\n';
         if (success) stdfs::remove_all(fixture);
         return success ? 0 : 1;
     }
@@ -496,7 +506,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--destination-only") {
         int result = 0;
-        for (const auto scenario : {ExtractionCase::All, ExtractionCase::Selected, ExtractionCase::Stay, ExtractionCase::Failure})
+        for (const auto scenario : {ExtractionCase::All, ExtractionCase::Selected, ExtractionCase::Nested, ExtractionCase::Stay, ExtractionCase::Failure})
             result |= ExtractionUiTest(scenario);
         OleUninitialize();
         return result;

@@ -135,7 +135,7 @@ float LayoutSettingsShortcuts(SettingsLayout& l, const WindowViewModel& vm, floa
     const float left = l.content.left + 20 * scale, right = l.content.right - 20 * scale;
     const float width = std::max(1.0f, right - left);
     y += 20 * scale;
-    const auto reset = l10n::Pick(L"恢复全部快捷键…", L"Reset all shortcuts…");
+    const auto reset = ResetShortcutsLabel();
     const float reset_w = painter ? painter->MeasureButtonWidth(reset) : 180 * scale;
     const bool stack_actions = width < reset_w + 220 * scale;
     const float field_right = stack_actions ? right : right - reset_w - 12 * scale;

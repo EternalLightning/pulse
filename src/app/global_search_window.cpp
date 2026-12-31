@@ -469,12 +469,19 @@ struct GlobalSearchWindow::Impl {
         if (selected < 0 || selected >= static_cast<int>(rows.size())) return;
         InvokeResult(rows[static_cast<size_t>(selected)].path, location ? ResultAction::Location : ResultAction::Open);
     }
+    D2D1_RECT_F ResultBounds(int row) const {
+        if (result_reflow.Pending()) {
+            for (const auto& slot : result_slots)
+                if (slot.source == row) return ResultVisual(slot).bounds;
+        }
+        return ResultLayout().ItemRect(row);
+    }
     void ResultMenu(POINT screen) {
         int row = selected;
         if (screen.x == -1 && screen.y == -1) {
             if (focus != Focus::Results || row < 0 || row >= static_cast<int>(rows.size())) return;
-            const auto bounds = ResultLayout().ItemRect(row);
-            screen = {Px(32), Px(std::clamp(bounds.top + kRow * 0.5f, kResultsTop, kResultsTop + ViewHeight()))};
+            const auto bounds = ResultBounds(row);
+            screen = {Px(32), Px(std::clamp((bounds.top + bounds.bottom) * 0.5f, kResultsTop, kResultsTop + ViewHeight()))};
             ClientToScreen(hwnd, &screen);
         } else {
             auto client = screen;

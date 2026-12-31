@@ -136,7 +136,7 @@ int RunSettingsDropdownTest(AppState& s,const wchar_t* output) {
         static RECT popup{};popup={};
         const auto png=base/L"language-menu.png";
         SetEnvironmentVariableW(L"PULSE_TEST_DROPDOWN_SHOT",png.c_str());
-        EnsureMenu(s);s.menu->SetHoverFirstOnOpen(true);
+        EnsureMenu(s);
         SetTimer(s.hwnd,0x5347,350,[](HWND hwnd,UINT,UINT_PTR id,DWORD) {
             KillTimer(hwnd,id);
             EnumThreadWindows(GetCurrentThreadId(),[](HWND window,LPARAM parameter)->BOOL {

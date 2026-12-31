@@ -454,9 +454,9 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                 if(ContainsPt(lay.ctx_layer[1],x,y)) {r.region=HitTestResult::SettingsCtxPivot;r.index=5;return r;}
                 for(int i=0;i<3;++i) {
                     if(ContainsPt(lay.pulse_preset[i],x,y)) {r.region=HitTestResult::SettingsToggle;r.index=60+i;return r;}
-                    if(ContainsPt(lay.pulse_tab[i],x,y)) {r.region=HitTestResult::SettingsToggle;r.index=64+i;return r;}
+                    if(ContainsPt(lay.pulse_tab[i],x,y)) {r.region=HitTestResult::SettingsToggle;r.index=kPulseMenuTabBase+i;return r;}
                 }
-                if(ContainsPt(lay.pulse_restore,x,y)) {r.region=HitTestResult::SettingsToggle;r.index=67;return r;}
+                if(ContainsPt(lay.pulse_restore,x,y)) {r.region=HitTestResult::SettingsToggle;r.index=kPulseMenuRestore;return r;}
                 if(ContainsPt(lay.pulse_order_reset,x,y)) {r.region=HitTestResult::SettingsToggle;r.index=ui::kSettingsMenuOrderReset;return r;}
                 if(ContainsPt(lay.pulse_preview,x,y)) {
                     auto still=vm;still.settings_menu_drag=-1;

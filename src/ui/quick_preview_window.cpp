@@ -8,6 +8,7 @@
 #include "legacy_icons.h"
 #include "../common/windows_compat.h"
 #include "quick_preview_window.h"
+#include "../common/file_shortcuts.h"
 #include "../fs/cloud_state.h"
 #include "../common/localization.h"
 #include "../common/text_format.h"
@@ -114,13 +115,12 @@ QuickPreviewWindow::~QuickPreviewWindow() {
     if (hwnd_) DestroyWindow(hwnd_);
 }
 
-bool QuickPreviewWindow::Initialize(HWND owner, UINT navigate_message, UINT open_message,
-                                    UINT command_message, std::shared_ptr<ThumbnailCache> thumbnails) {
+bool QuickPreviewWindow::Initialize(HWND owner, UINT navigate_message, UINT command_message,
+                                    std::shared_ptr<ThumbnailCache> thumbnails) {
     if (hwnd_) return true;
     thumbnails_ = thumbnails ? std::move(thumbnails) : std::make_shared<ThumbnailCache>();
     owner_ = owner;
     navigate_message_ = navigate_message;
-    open_message_ = open_message;
     command_message_ = command_message;
     WNDCLASSEXW window_class{sizeof(window_class)};
     window_class.hInstance = GetModuleHandleW(nullptr);
@@ -254,12 +254,12 @@ void QuickPreviewWindow::Show(const QuickPreviewItem& item, bool dark, WindowEff
     thumbnails_->InvalidatePath(item.path);
     thumbnails_->SetNotifyWindow(hwnd_, ThumbnailCache::Consumer::QuickPreview);
     item_ = item;
+    ++generation_;
     dark_ = dark;
     effect_ = effect;
     safe_mode_ = safe_mode;
     handler_immediate_ = true;
     SetAppearance(dark, effect, accent_);
-    ++generation_;
     download_notice_ = PreviewHandlerHost::State::Idle;
     ResetView();
     ResetAnimation();
@@ -459,23 +459,23 @@ void QuickPreviewWindow::ActivateChromeButton(ChromeButton button) {
 
 bool QuickPreviewWindow::CanInvoke(QuickPreviewAction action) const {
     using A = QuickPreviewAction;
-    if (item_.read_only && (action == A::Cut || action == A::Rename || action == A::Delete)) return false;
+    const bool destructive = action == A::Cut || action == A::Delete || action == A::DeletePermanently;
+    if (item_.read_only && (destructive || action == A::Rename)) return false;
     const bool text = native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex;
-    return !(text && HasTextSelection() && (action == A::Cut || action == A::Delete));
+    return !(text && HasTextSelection() && destructive);
 }
 
 bool QuickPreviewWindow::HandleFileKey(unsigned key, bool ctrl, bool shift, bool alt, bool repeat) {
     if (find_open_ || !command_message_ || !shortcut_lookup_) return false;
-    const bool permanent = key == VK_DELETE && shift && !ctrl && !alt;
-    const auto action = permanent ? QuickPreviewAction::Delete : shortcut_lookup_(key, ctrl, shift, alt);
+    const auto action = shortcut_lookup_(key, ctrl, shift, alt);
     if (action == QuickPreviewAction::None) return false;
-    if (!repeat) PostAction(action, permanent);
+    if (!repeat) PostAction(action);
     return true;
 }
 
-void QuickPreviewWindow::PostAction(QuickPreviewAction action, bool permanent) {
+void QuickPreviewWindow::PostAction(QuickPreviewAction action) {
     if (!owner_ || !command_message_ || action == QuickPreviewAction::None || !CanInvoke(action)) return;
-    PostMessageW(owner_, command_message_, static_cast<WPARAM>(action), permanent ? 1 : 0);
+    PostMessageW(owner_, command_message_, static_cast<WPARAM>(action), static_cast<LPARAM>(generation_));
 }
 
 float QuickPreviewWindow::FitScale(float view_w, float view_h) const noexcept {
@@ -671,14 +671,13 @@ bool QuickPreviewWindow::HasTextSelection() const noexcept {
     return sel_anchor_ != sel_focus_;
 }
 
-void QuickPreviewWindow::CopyTextSelection(bool require_selection) const {
+void QuickPreviewWindow::CopyTextSelection() const {
     if (preview_text_.empty()) return;
     uint32_t a = (std::min)(sel_anchor_, sel_focus_);
     uint32_t b = (std::max)(sel_anchor_, sel_focus_);
     a = (std::min)(a, static_cast<uint32_t>(preview_text_.size()));
     b = (std::min)(b, static_cast<uint32_t>(preview_text_.size()));
     if (b <= a) {
-        if (require_selection) return;
         pulse::ops::WriteClipboardText(preview_text_);
         return;
     }
@@ -900,30 +899,28 @@ void QuickPreviewWindow::ShowContextMenu(POINT screen) {
     };
     if (text_kind) {
         // Text verbs keep their ids and order; file verbs follow below them.
-        add(kTextCmdCopy, StringId::Copy, kCopyGlyph, L"Ctrl+C", HasTextSelection());
+        add(kTextCmdCopy, StringId::Copy, kCopyGlyph, L"Ctrl+C", !preview_text_.empty());
+        if (!HasTextSelection()) items.back().text = l10n::Pick(L"复制全部文本", L"Copy all text");
         add(kTextCmdSelectAll, StringId::SelectAll, kSelectAllGlyph, L"Ctrl+A", true, !file_verbs);
         add(kTextCmdFind, StringId::Search, kSearchGlyph, L"Ctrl+F", true, file_verbs);
     }
     if (file_verbs) {
-        const bool writable = !item_.read_only;
-        add(file_cmd(QuickPreviewAction::Open), StringId::Open, kOpenGlyph, L"Enter");
-        if (!text_kind)
-            add(file_cmd(QuickPreviewAction::Copy), StringId::Copy, kCopyGlyph, L"Ctrl+C");
-        add(file_cmd(QuickPreviewAction::Cut), StringId::Cut, kCutGlyph, L"Ctrl+X", writable);
-        add(file_cmd(QuickPreviewAction::CopyPath), StringId::CopyPath, command_icons::kCopyPathGlyph,
-            L"Ctrl+Shift+C", true, true);
-        add(file_cmd(QuickPreviewAction::ToggleStar),
-            item_.starred ? StringId::Unstar : StringId::Star,
+        using A = QuickPreviewAction;
+        add(file_cmd(A::Open), StringId::Open, kOpenGlyph, L"Enter");
+        if (!text_kind) add(file_cmd(A::Copy), StringId::Copy, kCopyGlyph, L"");
+        add(file_cmd(A::Cut), StringId::Cut, kCutGlyph, L"");
+        add(file_cmd(A::CopyPath), StringId::CopyPath, command_icons::kCopyPathGlyph, L"", true, true);
+        add(file_cmd(A::ToggleStar), item_.starred ? StringId::Unstar : StringId::Star,
             item_.starred ? kStarFilledGlyph : kStarGlyph, L"", true, true);
-        add(file_cmd(QuickPreviewAction::Rename), StringId::Rename, kRenameGlyph, L"F2", writable);
-        add(file_cmd(QuickPreviewAction::Delete), StringId::Delete, kDeleteGlyph, L"Delete",
-            writable, true);
-        add(file_cmd(QuickPreviewAction::Properties), StringId::Properties, command_icons::kPropertiesGlyph,
-            L"Alt+Enter");
+        add(file_cmd(A::Rename), StringId::Rename, kRenameGlyph, L"");
+        add(file_cmd(A::Delete), StringId::Delete, kDeleteGlyph, L"", true, true);
+        add(file_cmd(A::Properties), StringId::Properties, command_icons::kPropertiesGlyph, L"");
     }
     if (items.empty()) return;
+    const auto target = generation_;
     const int cmd = text_menu_.TrackPopup(screen, std::move(items));
-    if (cmd == kTextCmdCopy) CopyTextSelection(true);
+    if (!visible() || target != generation_) return;
+    if (cmd == kTextCmdCopy) CopyTextSelection();
     else if (cmd == kTextCmdSelectAll) SelectAllText();
     else if (cmd == kTextCmdFind) OpenFind();
     else if (cmd >= kFileCmdBase)
@@ -1788,30 +1785,18 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
             return 0;
         }
         const bool text = native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex;
-        const bool text_key = text && ctrl && !shift && (wparam == 'A' || wparam == 'C' || wparam == 'F');
-        if (!text_key && HandleFileKey(static_cast<unsigned>(wparam), ctrl, shift, false, (lparam & (1LL << 30)) != 0))
-            return 0;
-        if (ctrl && !shift && wparam == 'F' &&
-            (native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex)) {
-            OpenFind();
-            return 0;
-        }
-        if (ctrl && !shift && wparam == 'C' &&
-            (native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex)) {
-            CopyTextSelection(false);
-            return 0;
-        }
-        if (ctrl && !shift && wparam == 'A' &&
-            (native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex)) {
-            SelectAllText();
-            return 0;
-        }
-        if ((wparam == VK_F3 || (find_open_ && wparam == VK_RETURN)) &&
-            (native_kind_ == NativeKind::Text || native_kind_ == NativeKind::Hex)) {
+        const KeyChord chord{static_cast<unsigned>(wparam), ctrl, shift};
+        if (text && (file_keys::IsPreviewFind(chord) || (find_open_ && wparam == VK_RETURN))) {
             if (!find_open_) OpenFind();
             FindNext(shift ? -1 : 1);
             return 0;
         }
+        if (text && ctrl && !shift) {
+            if (wparam == 'F') { OpenFind(); return 0; }
+            if (wparam == 'C') { CopyTextSelection(); return 0; }
+            if (wparam == 'A') { SelectAllText(); return 0; }
+        }
+        if (HandleFileKey(chord.key, ctrl, shift, false, (lparam & (1LL << 30)) != 0)) return 0;
         if (!find_open_ && native_kind_ == NativeKind::Bitmap) {
             if (wparam == '1' || wparam == VK_NUMPAD1) {
                 SetFitMode();
@@ -1824,8 +1809,8 @@ LRESULT QuickPreviewWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lp
                 return 0;
             }
         }
-        if (wparam == VK_RETURN && owner_ && open_message_ && !find_open_)
-            PostMessageW(owner_, open_message_, 0, 0);
+        if (chord == file_keys::Open && !find_open_)
+            PostAction(QuickPreviewAction::Open);
         else if ((wparam == VK_LEFT || wparam == VK_UP) && owner_ && navigate_message_)
             PostMessageW(owner_, navigate_message_, static_cast<WPARAM>(-1), 0);
         else if ((wparam == VK_RIGHT || wparam == VK_DOWN) && owner_ && navigate_message_)

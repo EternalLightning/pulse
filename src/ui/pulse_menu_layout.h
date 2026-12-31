@@ -159,7 +159,7 @@ inline float LayoutSettingsPulseMenu(SettingsLayout& l, const WindowViewModel& v
     y = LayoutCtxLayerCards(l.ctx_layer[0], l.ctx_layer[1], left, right, y, painter, s);
 
     const float top = y;
-    const float restore_w = std::min(available * 0.42f, text_width(l10n::Pick(L"恢复默认…", L"Restore defaults…")) - 8 * s);
+    const float restore_w = std::min(available * 0.42f, text_width(RestoreMenuLabel()) - 8 * s);
     l.pulse_restore = D2D1::RectF(body_right - restore_w, top + 12 * s, body_right, top + 40 * s);
     l.pulse_title = D2D1::RectF(left + 54 * s, top + 14 * s, l.pulse_restore.left - 8 * s, top + 38 * s);
     y = l.pulse_restore.bottom + 12 * s;

@@ -75,6 +75,7 @@ std::wstring CommandShortcutText(const CommandShortcut& shortcut);
 CommandShortcut EffectiveCommandShortcut(int command);
 CommandShortcut EffectiveCommandShortcut(int command, std::span<const CommandShortcutOverride> overrides);
 bool HasCommandShortcut(const CommandShortcut& shortcut, std::span<const CommandShortcutOverride> overrides);
+std::vector<CommandShortcutOverride> NormalizeCommandShortcuts(std::span<const CommandShortcutOverride> overrides);
 void ConfigureCommandShortcuts(std::span<const CommandShortcutOverride> overrides);
 bool ParseCommandShortcut(std::wstring_view text, CommandShortcut& shortcut);
 enum class ShortcutBindingResult { Success, Invalid, Reserved, Conflict };

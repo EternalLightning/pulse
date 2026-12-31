@@ -114,10 +114,11 @@ void CleanupOpenedArchiveMembers();
 // Extracts directly to destination; failures/cancellation may leave partial output.
 // A persistent journal admits only unchanged extractor-reported residuals for
 // unattended replacement on retry.
+// Member keys stay archive-relative. A selection root removes only the browsed directory from output paths.
 ArchiveOperationResult ExtractArchive(const std::wstring& path, const std::wstring& destination,
     const std::vector<std::wstring>& selected_paths, const std::wstring& password,
     const std::atomic_bool* cancel = nullptr, const ArchiveProgressCallback& progress = {},
-    const ArchiveConflictResolver& resolve_conflict = {});
+    const ArchiveConflictResolver& resolve_conflict = {}, const std::wstring& selection_root = {});
 // Compatibility adapter; callers requiring cancellation/password details use the typed result.
 bool ExtractArchive(const std::wstring& path, const std::wstring& destination,
     const std::vector<std::wstring>& selected_paths, const std::wstring& password,
