@@ -9,6 +9,15 @@
 
 namespace pulse::ui {
 struct InteractionFeedbackUiTest {
+    static void DrawMaintenanceFrame(MainRenderer& r, const WindowViewModel& vm,
+                                     D2D1_RECT_F bounds, const Theme& theme, uint64_t now, bool motion) {
+        r.motion_enabled_ = motion;
+        r.settings_switch_now_ = now;
+        ++r.settings_switch_frame_;
+        r.surface_animating_ = false;
+        r.DrawSettings(vm, bounds, theme);
+    }
+
     static bool RunDisclosure(AppState& s, const std::filesystem::path& root) {
         int failures = 0;
         const auto check = [&](bool ok, const char* label) {
@@ -36,7 +45,7 @@ struct InteractionFeedbackUiTest {
                     r.TickDetailsSections(vm, now, bounds.right, r.MotionEnabled() && !IsHighContrast());
                     r.DrawAnimatedDetailsPanel(vm, bounds, theme);
                 }
-                else if (widget == 2) r.DrawSettingsCore(vm, bounds, theme);
+                else if (widget == 2) r.DrawSettings(vm, bounds, theme);
                 else r.DrawSidebar(vm, bounds, theme);
                 D2D1_MATRIX_3X2_F transform; dc->GetTransform(&transform);
                 check(transform._11 == 1 && transform._12 == 0 && transform._21 == 0 && transform._22 == 1,
@@ -125,9 +134,9 @@ struct InteractionFeedbackUiTest {
             widget = 2; vm.settings_page = 1; vm.settings_expanded = 0;
             draw(2200, L"settings-closed");
             vm.settings_expanded = 2; draw(2300, nullptr); draw(2360, L"settings-middle");
-            check(r.hover_tracks_.contains(L"settings-disclosure:1:1") &&
-                r.hover_tracks_.at(L"settings-disclosure:1:1").animation.value > 0 &&
-                r.hover_tracks_.at(L"settings-disclosure:1:1").animation.value < 1,
+            check(r.hover_tracks_.contains(L"settings-maintenance") &&
+                r.hover_tracks_.at(L"settings-maintenance").animation.value > 0 &&
+                r.hover_tracks_.at(L"settings-maintenance").animation.value < 1,
                 "settings maintenance section draws an intermediate disclosure angle");
             draw(2500, L"settings-open");
             r.SetDetailsPanelVisible(false);

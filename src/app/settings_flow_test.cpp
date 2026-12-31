@@ -610,7 +610,7 @@ int RunSettingsFlowTest(AppState& s,const wchar_t* output) {
                 if(page==1) {
                     check(layout.index_action[0].bottom==0 && layout.index_volume_rows.empty(),"collapsed maintenance has no invisible hit targets");
                     check(hit(layout.disclosure[1]).region==H::SettingsDisclosure,"maintenance disclosure hit target");
-                    check(hit(layout.content_header).region!=H::SettingsContentAction,"shared scope header has no maintenance hit target");
+                    check(hit(layout.section[1]).region!=H::SettingsContentAction,"content section title has no maintenance hit target");
                     check(hit(layout.content_options).region==H::SettingsContentAction && hit(layout.content_options).index==2,"shared text encoding hit target");
                     check(layout.content_rebuild.bottom<=layout.group[1].bottom && layout.section[2].bottom==0,"rebuild lives inside content card without a redundant more-options section");
                 }

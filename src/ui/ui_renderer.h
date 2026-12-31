@@ -1757,6 +1757,7 @@ private:
                        float exit_ms = BinaryTransition::kHoverExitMs);
     float ControlHoverOpacity(const D2D1_RECT_F& bounds, bool hovered);
     float SelectionOpacity(const std::wstring& key, bool selected);
+    float MaintenanceProgress(const WindowViewModel& vm) const;
     float DisclosureProgress(const std::wstring& key, bool expanded);
 
 };

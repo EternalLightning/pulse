@@ -8,6 +8,13 @@
 
 namespace pulse::ui {
 
+float MainRenderer::MaintenanceProgress(const WindowViewModel& vm) const {
+    if (vm.settings_page != 1) return -1.0f;
+    const auto it = hover_tracks_.find(L"settings-maintenance");
+    if (it == hover_tracks_.end()) return -1.0f;
+    return it->second.animation.value;
+}
+
 float MainRenderer::DisclosureProgress(const std::wstring& key, bool expanded) {
     auto& track = hover_tracks_[key];
     track.frame = settings_switch_frame_;

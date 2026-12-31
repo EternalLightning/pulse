@@ -634,11 +634,10 @@ void FluentMenu::LayoutWindow(POINT screen_pt, bool place_window) {
     HMONITOR mon = MonitorFromPoint(screen_pt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{ sizeof(mi) };
     GetMonitorInfoW(mon, &mi);
-    float available = static_cast<float>(mi.rcWork.bottom - mi.rcWork.top - kShadowMargin * 2) - FilterHeaderPx();
-    if (!dropdown_ && !anchor_to_rect_ && !top_center_ && !filter_fn_) {
-        const float below = static_cast<float>(mi.rcWork.bottom - screen_pt.y - kShadowMargin * 2) - FilterHeaderPx();
-        if (below >= model_.RowHeightPx()) available = std::min(available, below);
-    }
+    const bool context = !dropdown_ && !anchor_to_rect_ && !top_center_ && !filter_fn_;
+    // Transparent shadow margins may extend beyond the work area.
+    const int margin = context ? 0 : kShadowMargin;
+    const float available = static_cast<float>(mi.rcWork.bottom - mi.rcWork.top - margin * 2) - FilterHeaderPx();
     if (max_visible_rows_ > 0 || model_.HeightPx() > available) {
         if (max_visible_rows_ <= 0) max_visible_rows_ = model_.Count();
         body_limit_px_ = std::max(model_.RowHeightPx(), available);
@@ -679,8 +678,8 @@ void FluentMenu::LayoutWindow(POINT screen_pt, bool place_window) {
     } else {
         if (x + w > mi.rcWork.right) x = (std::max)(mi.rcWork.left, mi.rcWork.right - w);
         if (x < mi.rcWork.left) x = mi.rcWork.left;
-        if (y + h > mi.rcWork.bottom) y = (std::max)(mi.rcWork.top, mi.rcWork.bottom - h);
-        if (y < mi.rcWork.top) y = mi.rcWork.top;
+        const int inset = context ? kShadowMargin : 0;
+        y = std::max<int>(mi.rcWork.top - inset, std::min<int>(y, mi.rcWork.bottom - h + inset));
     }
     base_x_ = x;
     base_y_ = y;

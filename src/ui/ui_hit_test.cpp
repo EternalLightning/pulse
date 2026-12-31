@@ -210,7 +210,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             return r;
         }
         const SettingsLayout lay = MakeSettingsLayout(vm, rect, scale_, title_bar_height_,
-                                                      status_height_, &painter_, EffectiveSidebarWidth(rect.right));
+                                                      status_height_, &painter_, EffectiveSidebarWidth(rect.right), false, MaintenanceProgress(vm));
         if (y >= rect.bottom - status_height_) {
             r.region = StatusBarHitRegion(vm, rect, x, y, scale_, status_height_,
                                           compositor_);
@@ -401,6 +401,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                 if (ContainsPt(lay.content_index_row, x, y)) {
                     r.region = HitTestResult::SettingsContentIndex; return r;
                 }
+                if (!ContainsPt(lay.maintenance_clip, x, y)) return r;
                 for (int i = 0; i < 4; ++i) {
                     if (ContainsPt(lay.index_action[i], x, y)) {
                         r.region = HitTestResult::SettingsIndexAction;

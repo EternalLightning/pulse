@@ -258,7 +258,7 @@ bool Render(AppState& s, bool schedule_frame) {
     RefreshStationaryHover(s, vm);
 
     D2D1_RECT_F rect = D2D1::RectF(0, 0, (float)s.compositor.Width(), (float)s.compositor.Height());
-    if (vm.settings_open && (vm.settings_page == 4 || vm.settings_page == 12 || vm.settings_page == 13) && vm.settings_scroll > 0.0f) {
+    if (vm.settings_open && (vm.settings_page == 1 || vm.settings_page == 4 || vm.settings_page == 12 || vm.settings_page == 13) && vm.settings_scroll > 0.0f) {
         s.settings.SetScroll(vm.settings_scroll, s.renderer.SettingsMaxScroll(vm, rect.right, rect.bottom));
         vm.settings_scroll = s.settings.scroll();
     }

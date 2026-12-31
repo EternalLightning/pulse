@@ -16,7 +16,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
     using I = l10n::StringId;
     using H = HitTestResult;
     auto* dc=compositor_->Dc();
-    const auto lay=MakeSettingsLayout(vm,rect,scale_,title_bar_height_,status_height_,&painter_, EffectiveSidebarWidth(rect.right));
+    const auto lay=MakeSettingsLayout(vm,rect,scale_,title_bar_height_,status_height_,&painter_, EffectiveSidebarWidth(rect.right),false,MaintenanceProgress(vm));
     auto text=[&](const std::wstring& value,D2D1_RECT_F r,bool is_small=false) {
         painter_.DrawText(value,r,is_small ? compositor_->SmallFormat() : compositor_->TextFormat(),is_small ? theme.text_secondary : theme.text);
     };
@@ -87,8 +87,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
             FillRoundedRect(dc,brFillHover_.get(),r.left+2*scale_,r.top+2*scale_,r.right-r.left-4*scale_,r.bottom-r.top-4*scale_,6*scale_);
         }
         label(r,l10n::Get(title),l10n::Get(desc),icon);
-        const float expansion = DisclosureProgress(L"settings-disclosure:" + std::to_wstring(vm.settings_page) +
-            L":" + std::to_wstring(id), (vm.settings_expanded&(1u<<id)) != 0);
+        const float expansion = MaintenanceProgress(vm);
         D2D1_MATRIX_3X2_F transform; dc->GetTransform(&transform);
         dc->SetTransform(D2D1::Matrix3x2F::Rotation(90.0f * expansion,
             D2D1::Point2F(r.right-29*scale_, r.top+31*scale_)) * transform);
@@ -459,7 +458,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
     } else {
         section(0,I::SearchModeName);section(1,I::SearchModeContent);
         for (auto row : {lay.global_search_row, lay.search_pinyin_row,
-                lay.filename_status, lay.disclosure[1], lay.content_header, lay.content_types,
+                lay.disclosure[1],
                 lay.content_empty, lay.content_options, lay.content_rebuild}) {
             if (row.bottom <= row.top) continue;
             row.top += 2*scale_; row.bottom -= 2*scale_;
@@ -467,21 +466,13 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
         }
         toggle(lay.global_search_row,I::GlobalSearch,I::GlobalSearchDesc,L"\xE721",vm.settings_global_search_enabled,15);
         toggle(lay.search_pinyin_row,I::SearchPinyin,I::SearchPinyinDesc,L"\xE721",vm.settings_search_pinyin,9);
-        label(lay.filename_status,l10n::Get(I::SettingsFilenameIndex),vm.settings_index_status,L"\xE8A5",lay.filename_status.right-16*scale_);
         disclosure(lay.disclosure[1],I::SettingsMaintenance,I::SettingsMaintenanceDesc,L"\xE713",1,false);
-        label(lay.content_header,l10n::Get(I::SettingsContentFolders),vm.settings_content_summary,L"\xE8B7",
-            lay.content_header.right-16*scale_);
-
-        label(lay.content_types,l10n::Get(I::SettingsContentTypes),l10n::Get(I::SettingsContentTypesDesc),L"\xE8A5",
-            lay.content_types.right-16*scale_,(lay.content_types.bottom-lay.content_types.top)/scale_-45);
-
         if(vm.settings_content_folders.empty()) {
             label(lay.content_empty,l10n::Get(I::ContentIndexEmpty),l10n::Get(I::SettingsContentEmptyHelp),L"\xE8B7",lay.content_empty.right-16*scale_);
         }
         if(!vm.settings_content_instant && !vm.settings_content_folders.empty()) button(lay.content_pause,l10n::Get(vm.settings_content_paused ? I::ContentIndexResume : I::ContentIndexPause),H::SettingsContentAction,1);
         label(lay.content_options,l10n::Get(I::SettingsContentOptions),l10n::Get(I::SettingsContentOptionsDesc),L"\xE8A5");
         DrawIconText(lay.content_options.right-38*scale_,lay.content_options.top+22*scale_,18*scale_,18*scale_,L"\xE76C",L"",theme.text_secondary,0.75f);
-        text(l10n::Get(vm.settings_content_instant ? I::ContentInstantReady : I::SettingsContentHelp),lay.footer,true);
         if(!vm.settings_content_instant && !vm.settings_content_folders.empty()) {
         label(lay.content_rebuild,l10n::Get(I::ContentIndexRebuild),l10n::Get(I::SettingsContentRebuildHelp),L"\xE72C");
         DrawIconText(lay.content_rebuild.right-38*scale_,lay.content_rebuild.top+22*scale_,18*scale_,18*scale_,L"\xE76C",L"",theme.text_secondary,0.75f);

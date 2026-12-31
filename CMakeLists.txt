@@ -1502,7 +1502,7 @@ add_executable(pulse_file_check_hash_test EXCLUDE_FROM_ALL
 target_compile_options(pulse_file_check_hash_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(pulse_file_check_hash_test PRIVATE bcrypt advapi32)
 
-foreach(fixture duplicate_settings_ui duplicate_interaction duplicate_recycle file_check_ui)
+foreach(fixture global_search_settings_ui duplicate_settings_ui duplicate_interaction duplicate_recycle file_check_ui)
     add_executable(pulse_${fixture}_test EXCLUDE_FROM_ALL src/bench/${fixture}_test.cpp)
     pulse_use_application_objects(pulse_${fixture}_test)
 endforeach()

@@ -619,11 +619,8 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
 float LayoutSettingsContent(SettingsLayout& l, const WindowViewModel& vm, float scale,
                            float y, const fluent::Painter* painter) {
     const float left=l.content.left+20*scale,right=l.content.right-20*scale;
-    const bool narrow=right-left<560*scale;
     auto row=[&](float h) { auto r=D2D1::RectF(left,y,right,y+h*scale);y=r.bottom;return r; };
     y+=14*scale; l.section[1]=row(28);
-    l.content_header=row(72);
-    l.content_types=row(narrow ? 236.0f : 160.0f);
     if(vm.settings_content_folders.empty()) l.content_empty=row(84);
     else if (!vm.settings_content_instant) {
         auto r=row(52);
@@ -632,8 +629,7 @@ float LayoutSettingsContent(SettingsLayout& l, const WindowViewModel& vm, float 
     }
     l.content_options=row(64);
     if(!vm.settings_content_instant && !vm.settings_content_folders.empty()) l.content_rebuild=row(64);
-    l.group[1]=D2D1::RectF(left,l.content_header.top,right,y);
-    y+=8*scale; l.footer=row(40);
+    l.group[1]=D2D1::RectF(left,l.section[1].bottom,right,y);
     y+=24*scale;
     return y;
 }

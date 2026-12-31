@@ -46,8 +46,9 @@ void MainRenderer::DrawSettingsSegment(const WindowViewModel& vm, fluent::Segmen
 
 void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme) {
     ID2D1DeviceContext* dc = compositor_->Dc();
+    if (vm.settings_page == 1) DisclosureProgress(L"settings-maintenance", (vm.settings_expanded & 2u) != 0);
     const SettingsLayout lay = MakeSettingsLayout(vm, rect, scale_, title_bar_height_,
-                                                  status_height_, &painter_, EffectiveSidebarWidth(rect.right));
+                                                  status_height_, &painter_, EffectiveSidebarWidth(rect.right), false, MaintenanceProgress(vm));
     const auto panel_fill = UsesNativeMica(vm) ? NativeMicaPaneFill(vm) : vm.dark && !IsHighContrast()
         ? WithAlpha(HexColor(0xFFFFFF), vm.background_image.empty() ? 0.045f : 0.09f)
         : WithAlpha(theme.surface_sheet, std::max(sheet_alpha_, 0.25f));
@@ -368,7 +369,8 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
                                      brStrokeCard_.get(), 1.0f);
         };
         DrawSettingsCore(vm, rect, theme);
-        if (vm.settings_expanded & 2u) {
+        if (lay.maintenance_clip.bottom > lay.maintenance_clip.top) {
+        dc->PushAxisAlignedClip(lay.maintenance_clip, D2D1_ANTIALIAS_MODE_ALIASED);
         fluent::InfoBarSpec info;
         info.bounds = lay.index_info;
         info.title = pulse::l10n::Get((vm.settings_index_service || vm.settings_index_installed)
@@ -607,6 +609,7 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
                                   pulse::l10n::Get(pulse::l10n::StringId::Remove), {},
                                   fluent::ButtonKind::Standard, remove });
         }
+        dc->PopAxisAlignedClip();
         }
     } else if (vm.settings_page == 2) {
         DrawSettingsContext(vm,rect,theme);
@@ -1056,7 +1059,7 @@ float MainRenderer::SettingsDestinationOffset(const WindowViewModel& vm, int set
     case I::GlobalSearch: target=l.global_search_row;break;
     case I::GlobalSearchHotkey: target=l.global_search_hotkey_row;break;
     case I::SearchPinyin: target=l.search_pinyin_row;break;
-    case I::ContentIndexManage: target=l.content_header;break;
+    case I::ContentIndexManage: target=l.section[1];break;
     case I::ConfigurationLocation: target=l.configuration_path;break;
     case I::SettingsTransfer:
     case I::ExportSettingsTitle:
@@ -1074,7 +1077,7 @@ float MainRenderer::SettingsDestinationOffset(const WindowViewModel& vm, int set
 float MainRenderer::SettingsMaxScroll(const WindowViewModel& vm, float window_w, float window_h) const {
     const D2D1_RECT_F rect = D2D1::RectF(0, 0, window_w, window_h);
     const SettingsLayout lay = MakeSettingsLayout(vm, rect, scale_, title_bar_height_,
-                                                  status_height_, &painter_, EffectiveSidebarWidth(rect.right));
+                                                  status_height_, &painter_, EffectiveSidebarWidth(rect.right), false, MaintenanceProgress(vm));
     const float view = (std::max)(0.0f, lay.content.bottom - lay.content.top);
     return (std::max)(0.0f, lay.content_h - view);
 }
@@ -1083,7 +1086,7 @@ bool MainRenderer::SettingsScrollbarGeometry(const WindowViewModel& vm, float wi
                                             float window_h, D2D1_RECT_F& track,
                                             D2D1_RECT_F& thumb, float& maximum) const {
     const auto lay = MakeSettingsLayout(vm, D2D1::RectF(0, 0, window_w, window_h), scale_,
-                                       title_bar_height_, status_height_, &painter_, EffectiveSidebarWidth(window_w));
+                                       title_bar_height_, status_height_, &painter_, EffectiveSidebarWidth(window_w), false, MaintenanceProgress(vm));
     const auto bar = SettingsScrollbar(lay, vm.settings_scroll, scale_);
     track = bar.viewport;
     thumb = fluent::ScrollbarThumbRect(bar, scale_);

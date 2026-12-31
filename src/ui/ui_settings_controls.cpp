@@ -23,7 +23,7 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
     std::vector<H> controls;
     if (!vm.settings_open) return controls;
     const auto l = MakeSettingsLayout(vm, rect, scale_, title_bar_height_, status_height_, &painter_,
-        EffectiveSidebarWidth(rect.right), include_offscreen);
+        EffectiveSidebarWidth(rect.right), include_offscreen, MaintenanceProgress(vm));
     auto add = [&](D2D1_RECT_F bounds, H::Region region, int index = -1, int sub_index = -1,
                    bool enabled = true, const std::wstring& identity = std::wstring()) {
         if (!enabled || bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
@@ -162,6 +162,7 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
         add(l.content_options, H::SettingsContentAction, 2);
         add(l.content_rebuild, H::SettingsContentAction, 3, -1,
             !vm.settings_content_instant && !vm.settings_content_folders.empty());
+        const size_t first_maintenance = controls.size();
         for (int i = 0; i < ((vm.settings_index_service || vm.settings_index_installed) ? 3 : 4); ++i)
             add(l.index_action[i], H::SettingsIndexAction, i, -1,
                 (i != 0 || vm.settings_index_service) && (!vm.settings_index_migrating || i == 1));
@@ -179,6 +180,9 @@ std::vector<HitTestResult> MainRenderer::SettingsControls(const WindowViewModel&
         for (size_t i = 0; i < l.network_remove.size() && i < vm.settings_network_roots.size(); ++i)
             add(l.network_remove[i], H::SettingsNetworkRemove, static_cast<int>(i), -1,
                 true, vm.settings_network_roots[i].path);
+        controls.erase(std::remove_if(controls.begin() + first_maintenance, controls.end(), [&](const H& control) {
+            return control.control_bounds.bottom > l.maintenance_clip.bottom;
+        }), controls.end());
     } else if (vm.settings_page == 2) {
         add(l.ctx_layer[1], H::SettingsCtxPivot, 5);
         // Presets and tabs use the legacy SettingsToggle action indices.

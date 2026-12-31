@@ -123,12 +123,12 @@ int main(int argc, char** argv) {
             if (populated) vm.settings_content_folders = {{L"C:\\", L"Ready", false}, {L"D:\\", L"Ready", false}};
             const auto layout = ui::MakeSettingsLayout(vm, rect, scale, s.renderer.TitleBarHeight(), 28*scale, &painter);
             auto hit = [&](const auto& r) { return s.renderer.HitTest(vm, rect, (r.left+r.right)/2, (r.top+r.bottom)/2); };
-            check(hit(layout.content_header).region != ui::HitTestResult::SettingsContentAction,
-                "shared scope header has no maintenance action");
+            check(hit(layout.section[1]).region != ui::HitTestResult::SettingsContentAction,
+                "content section title has no maintenance action");
             check(layout.section[2].bottom == 0 && (!populated || layout.content_rebuild.bottom <= layout.group[1].bottom),
                 "rebuild belongs to content card without a separate more-options group");
-            check(layout.content_types.left >= layout.content_header.left && layout.content_types.right <= layout.content_header.right,
-                "supported types stay inside the content card");
+            check(layout.content_options.left == layout.section[1].left && layout.content_options.right == layout.section[1].right,
+                "encoding row aligns with the content heading");
             if (populated) {
                 auto action_vm = vm;
                 const float maximum = s.renderer.SettingsMaxScroll(action_vm, rect.right, rect.bottom);

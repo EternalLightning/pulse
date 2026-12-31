@@ -1631,8 +1631,8 @@ struct SettingsLayout {
     std::vector<D2D1_RECT_F> category_rows;
     D2D1_RECT_F nav_group_label[5]{};
     D2D1_RECT_F theme_row{}, theme_tile[3]{}, effect_choice{}, language_choice{};
-    D2D1_RECT_F performance_row{}, text_compare_row{}, disclosure[2]{}, filename_status{};
-    D2D1_RECT_F content_header{}, content_types{}, content_pause{}, content_options{}, content_rebuild{}, content_empty{};
+    D2D1_RECT_F performance_row{}, text_compare_row{}, disclosure[2]{}, maintenance_clip{};
+    D2D1_RECT_F content_pause{}, content_options{}, content_rebuild{}, content_empty{};
     D2D1_RECT_F body{};
     D2D1_RECT_F nav{};
     D2D1_RECT_F content{};
@@ -1762,7 +1762,7 @@ size_t AboutRowLines(const WindowViewModel& vm, float card_w, float scale) {
 SettingsLayout MakeSettingsLayout(const WindowViewModel& vm, const D2D1_RECT_F& rect,
                                   float scale, float title_h, float status_h,
                                   const fluent::Painter* painter, float sidebar_width = -1.0f,
-                                  bool include_offscreen = false) {
+                                  bool include_offscreen = false, float maintenance = -1.0f) {
     SettingsLayout l;
     if (sidebar_width < 0) sidebar_width = (rect.right / scale < kSidebarRailWindowDip
         ? kSidebarRailWidthDip : 224.0f) * scale;
@@ -1880,13 +1880,13 @@ SettingsLayout MakeSettingsLayout(const WindowViewModel& vm, const D2D1_RECT_F& 
             l10n::Get(l10n::StringId::SearchPinyinDesc),scale,painter);
         l.search_pinyin_row = D2D1::RectF(card_left, y, card_right, y + pinyin_height);
         y += pinyin_height;
-        l.filename_status = D2D1::RectF(card_left, y, card_right, y + 72*scale);
-        y += 72*scale;
         l.disclosure[1] = D2D1::RectF(card_left, y, card_right, y + 64*scale);
         y += 64*scale;
         l.group[0] = D2D1::RectF(card_left, l.global_search_row.top, card_right, y);
         y += 10*scale;
-        if (vm.settings_expanded & 2u) {
+        if (maintenance < 0) maintenance = (vm.settings_expanded & 2u) ? 1.0f : 0.0f;
+        if (maintenance > 0) {
+        const float start = y;
         l.index_info = D2D1::RectF(card_left, y, card_right, y + 58.0f * scale);
         y += 70.0f * scale;
         l.index_status = D2D1::RectF(card_left, y, card_right, y + 82.0f * scale);
@@ -1945,6 +1945,8 @@ SettingsLayout MakeSettingsLayout(const WindowViewModel& vm, const D2D1_RECT_F& 
         }
         if (vm.settings_network_roots.empty()) y += 44.0f * scale;
         y += 24.0f * scale;
+        y = start + (y - start) * maintenance;
+        l.maintenance_clip = D2D1::RectF(l.content.left, start, l.content.right, y);
         }
         y = LayoutSettingsContent(l, vm, scale, y, painter);
     } else if (vm.settings_page == 2) {

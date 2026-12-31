@@ -7,8 +7,10 @@
 #include "../ui/ui_renderer_internal.h"
 #include <filesystem>
 #include <iostream>
+#include "interaction_feedback_cases.h"
 
-int main() {
+int main(int argc, char** argv) {
+    const bool maintenance_only = argc == 2 && std::string_view(argv[1]) == "--maintenance";
     using namespace pulse;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
@@ -70,11 +72,13 @@ int main() {
                 auto hit = [&](const auto& r) {
                     return s.renderer.HitTest(vm, rect, (r.left+r.right)/2, (r.top+r.bottom)/2);
                 };
-                D2D1_RECT_F track{}, thumb{};
-                float maximum = 0;
-                check(s.renderer.SettingsScrollbarGeometry(vm, rect.right, rect.bottom, track, thumb, maximum) &&
-                    track.left > row.right && track.right == layout.content.right - 4 * scale &&
-                    hit(thumb).region == ui::HitTestResult::Scrollbar, "shortcut scrollbar aligns with its hit target");
+                if (!maintenance_only) {
+                    D2D1_RECT_F track{}, thumb{};
+                    float maximum = 0;
+                    check(s.renderer.SettingsScrollbarGeometry(vm, rect.right, rect.bottom, track, thumb, maximum) &&
+                        track.left > row.right && track.right == layout.content.right - 4 * scale &&
+                        hit(thumb).region == ui::HitTestResult::Scrollbar, "shortcut scrollbar aligns with its hit target");
+                }
                 const auto toggle_hit = s.renderer.HitTest(index_vm, rect,
                     (toggle.left+toggle.right)/2, (toggle.top+toggle.bottom)/2);
                 check(toggle_hit.region == ui::HitTestResult::SettingsToggle && toggle_hit.index == 15,
@@ -95,32 +99,76 @@ int main() {
                 };
                 check(fits(l10n::Get(l10n::StringId::GlobalSearchDesc), toggle.right-toggle.left-126*scale, 43*scale),
                     "global search lifecycle description fits at width and DPI");
-                const auto& types = index_layout.content_types;
-                check(!l10n::Get(l10n::StringId::SettingsContentTypes).empty() &&
-                    !l10n::Get(l10n::StringId::SettingsContentTypesDesc).empty(), "supported types localized strings load");
-                check(fits(l10n::Get(l10n::StringId::SettingsContentTypesDesc), types.right-types.left-70*scale,
-                    types.bottom-types.top-45*scale), "supported document types fit at width and DPI");
-                check(index_layout.content_header.bottom <= types.top && types.bottom <= index_layout.content_options.top,
-                    "document types do not overlap surrounding rows");
+                check(index_layout.disclosure[1].top == index_layout.search_pinyin_row.bottom &&
+                    index_layout.footer.bottom == 0, "maintenance follows pinyin without a status card or footer");
+                auto compact = index_vm;
+                compact.settings_content_folders.resize(1);
+                compact.settings_content_instant = true;
+                auto layout_at = [&](float progress) {
+                    return ui::MakeSettingsLayout(compact, rect, scale, s.renderer.TitleBarHeight(),
+                        28*scale, &painter, -1, false, progress);
+                };
+                const auto closed = layout_at(0), half = layout_at(0.5f), opened = layout_at(1);
+                check(closed.content_options.top == closed.section[1].bottom &&
+                    closed.index_info.bottom == 0 && half.maintenance_clip.bottom < half.section[1].top &&
+                    half.section[1].top > closed.section[1].top && half.section[1].top < opened.section[1].top,
+                    "encoding follows heading and tracks clipped maintenance height");
                 if (state == 2) check(fits(vm.settings_global_search_error,
                     layout.shortcut_global_error.right-layout.shortcut_global_error.left,
                     layout.shortcut_global_error.bottom-layout.shortcut_global_error.top),
                     "shortcut conflict text fits its measured wrapped caption at width and DPI");
                 const auto theme = ui::MakeTheme(dark, ui::HexColor(0x0078D4));
-                s.compositor.Dc()->BeginDraw();
-                s.renderer.Render(vm, rect, theme);
-                check(SUCCEEDED(s.compositor.Dc()->EndDraw()), "global search settings render completes");
                 const auto file = output/(std::wstring(language)+L"-"+std::to_wstring(width)+L"-"+
                     std::to_wstring(static_cast<int>(scale*100))+(dark ? L"-dark-" : L"-light-")+std::to_wstring(state)+L".png");
-                check(s.compositor.SaveSnapshot(file.c_str()), "global search settings screenshot saved");
+                if (!maintenance_only) {
+                    s.compositor.Dc()->BeginDraw();
+                    s.renderer.Render(vm, rect, theme);
+                    check(SUCCEEDED(s.compositor.Dc()->EndDraw()), "global search settings render completes");
+                    check(s.compositor.SaveSnapshot(file.c_str()), "global search settings screenshot saved");
+                }
                 if (state == 0) {
-                    index_vm.settings_scroll += index_layout.content_header.top-index_layout.content.top;
+                    index_vm = compact;
+                    index_vm.settings_expanded &= ~2u;
                     s.compositor.Dc()->BeginDraw();
                     s.renderer.Render(index_vm, rect, theme);
-                    check(SUCCEEDED(s.compositor.Dc()->EndDraw()), "content types settings render completes");
+                    check(SUCCEEDED(s.compositor.Dc()->EndDraw()), "compact search settings render completes");
                     const auto content_file = output/(L"content-"+file.filename().wstring());
-                    check(s.compositor.SaveSnapshot(content_file.c_str()), "content types screenshot saved");
+                    check(s.compositor.SaveSnapshot(content_file.c_str()), "compact search screenshot saved");
+                    if (maintenance_only && width == 1100 && scale == 1 && !dark) {
+                        using H = ui::HitTestResult;
+                        auto frame = [&](bool expand, uint64_t now, bool motion = true) {
+                            index_vm.settings_expanded = expand ? 2u : 0u;
+                            s.compositor.Dc()->BeginDraw();
+                            ui::InteractionFeedbackUiTest::DrawMaintenanceFrame(s.renderer, index_vm, rect, theme, now, motion);
+                            if (FAILED(s.compositor.Dc()->EndDraw())) return -1.0f;
+                            for (const auto& h : s.renderer.SettingsControls(index_vm, rect)) {
+                                if (h.region == H::SettingsContentAction && h.index == 2) {
+                                    const auto& r = h.control_bounds;
+                                    const auto hit_row = s.renderer.HitTest(index_vm, rect,
+                                        (r.left+r.right)/2, (r.top+r.bottom)/2);
+                                    if (r.bottom < closed.content.bottom &&
+                                        (hit_row.region != h.region || hit_row.index != 2)) return -1.0f;
+                                    return r.top;
+                                }
+                            }
+                            return -1.0f;
+                        };
+                        const auto start = frame(false, 1000, false);
+                        const auto full = frame(true, 1010, false);
+                        check(start > 0 && full > start && frame(false, 1020, false) == start,
+                            "reduced motion applies both maintenance states immediately");
+                        frame(true, 1100);
+                        const auto mid = frame(true, 1120);
+                        const auto reversed = frame(false, 1120);
+                        const auto closing = frame(false, 1160);
+                        const auto end = frame(false, 1320);
+                        check(start < mid && mid < full && reversed == mid && closing < mid &&
+                            closing > start && end == start && !s.renderer.SurfaceAnimating(),
+                            "maintenance reverses smoothly, keeps hit targets aligned and stops");
+                        s.renderer.RefreshMotionPreferences();
+                    }
                 }
+                if (maintenance_only) break;
             }
         }
     }

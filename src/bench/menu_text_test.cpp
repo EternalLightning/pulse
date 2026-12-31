@@ -24,6 +24,18 @@ namespace pulse::ui {
 struct FluentMenuTestPeer {
 #include "menu_scroll_render_cases.h"
 #include "menu_pointer_cases.h"
+    static bool BottomPlacement(FluentMenu& menu, std::vector<FluentMenuItem> rows, bool oversized) {
+        menu.model_.SetItems(std::move(rows));
+        menu.model_.Layout(menu.compositor_->DwriteFactory(), menu.scale_);
+        MONITORINFO info{sizeof(info)};
+        if (!GetMonitorInfoW(MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY), &info)) return false;
+        const auto& work = info.rcWork;
+        menu.LayoutWindow({work.left + 40, work.bottom - 120}, false);
+        const int height = static_cast<int>(std::ceil(menu.BodyHeightPx()));
+        return menu.base_y_ + FluentMenu::kShadowMargin + height == work.bottom &&
+            (oversized ? height == work.bottom - work.top && height < menu.model_.HeightPx()
+                       : height == menu.model_.HeightPx() && menu.max_visible_rows_ == 0);
+    }
     static bool Begin(FluentMenu& menu, std::vector<FluentMenuItem> items) {
         menu.model_.SetItems(std::move(items));
         menu.model_.Layout(menu.compositor_->DwriteFactory(), menu.scale_);
@@ -479,6 +491,19 @@ int wmain(int argc, wchar_t** argv) {
     {
         Compositor compositor;
         Check(owner && compositor.Init(owner), "create menu rendering host");
+        if (argc == 2 && wcscmp(argv[1], L"--bottom-placement") == 0) {
+            for (float scale : {1.0f, 1.5f}) {
+                for (bool oversized : {false, true}) {
+                    FluentMenu menu;
+                    std::vector<FluentMenuItem> rows(oversized ? 300 : 8, Item(1, L"Command"));
+                    Check(menu.Create(owner, &compositor, scale) &&
+                        FluentMenuTestPeer::BottomPlacement(menu, std::move(rows), oversized),
+                        oversized ? "oversized menu uses full work height" : "bottom menu shifts up without scrolling");
+                }
+            }
+            DestroyWindow(owner); CoUninitialize();
+            return failures ? 1 : 0;
+        }
         if (argc == 2 && wcscmp(argv[1], L"--pointer") == 0) {
             std::vector<FluentMenuItem> rows;
             for (int i = 0; i < 8; ++i) rows.push_back(Item(100 + i, L"Command"));
