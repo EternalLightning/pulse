@@ -392,52 +392,79 @@ static bool InTabDropArea(const AppState& target, POINT client) {
     return client.x >= area.left && client.x < area.right && client.y >= 0 && client.y < area.bottom;
 }
 
-bool TryTransferLayoutTabAtScreenPoint(AppState& source, size_t index, POINT screen_point) {
-    bool transferred = false;
-    bool covered_by_window = false;
-    auto route = [&](HWND hwnd, AppState& target) {
-        if (transferred || !target.hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
-        RECT wr{};
-        if (!GetWindowRect(hwnd, &wr) || screen_point.x < wr.left || screen_point.x >= wr.right ||
-            screen_point.y < wr.top || screen_point.y >= wr.bottom) return;
-        covered_by_window = true;
-        if (&target == &source) return;
-        POINT client = screen_point;
-        ScreenToClient(hwnd, &client);
-        const D2D1_RECT_F bounds = D2D1::RectF(0, 0,
-            static_cast<float>(target.compositor.Width()),
-            static_cast<float>(target.compositor.Height()));
-        const ui::HitTestResult hit = target.renderer.HitTest(BuildVm(target, false), bounds,
-            static_cast<float>(client.x), static_cast<float>(client.y));
-        if (InTabDropArea(target, client)) {
-            transferred = TransferLayoutTab(source, index, target);
-            return;
-        }
-        switch (hit.region) {
-        case ui::HitTestResult::Tab:
-        case ui::HitTestResult::TabClose:
-        case ui::HitTestResult::TabNew:
-        case ui::HitTestResult::TabGroup:
-        case ui::HitTestResult::TabScrollLeft:
-        case ui::HitTestResult::TabScrollRight:
-            transferred = TransferLayoutTab(source, index, target);
-            break;
-        case ui::HitTestResult::Row:
-        case ui::HitTestResult::Pane:
-        case ui::HitTestResult::PaneEmptyNewFolder:
-        case ui::HitTestResult::PaneEmptyNewMenu:
-            transferred = TransferLayoutTabIntoPaneArea(source, index, target);
-            break;
-        default: break;
-        }
-    };
-    if (AppState* target = WindowTransferTargetAtPoint(source, screen_point, covered_by_window))
-        route(target->hwnd, *target);
-    if (!transferred && !covered_by_window && source.hwnd) {
-        transferred = PostMessageW(source.hwnd, WM_DETACH_LAYOUT_TAB,
-            static_cast<WPARAM>(index), 0) != FALSE;
+TabDrop ResolveExternalTabDrop(AppState& source, size_t index, POINT screen_point) {
+    if (index >= source.window_tabs.items.size() || !source.hwnd) return {};
+    // The drag image is a transparent layered window. Ask for the visible recipient,
+    // never search underneath another application for a Pulse window.
+    HWND hwnd = GetAncestor(WindowFromPoint(screen_point), GA_ROOT);
+    if (hwnd == source.hwnd) return {};
+    AppState* target = source.core.windows.Lookup(hwnd);
+    if (!target) {
+        RECT bounds{};
+        if (GetWindowRect(source.hwnd, &bounds) && PtInRect(&bounds, screen_point)) return {};
+        if (source.core.windows.Count() >= kMaxTopLevelWindows) return {};
+        return {TabDropKind::Detach};
     }
-    return transferred;
+    if (target->exit_requested || !target->pane || IsIconic(hwnd)) return {};
+    POINT client = screen_point;
+    if (!ScreenToClient(hwnd, &client)) return {};
+    TabDrop drop{TabDropKind::Transfer};
+    drop.window = hwnd;
+    if (InTabDropArea(*target, client)) return drop;
+    const auto bounds = D2D1::RectF(0, 0, static_cast<float>(target->compositor.Width()),
+        static_cast<float>(target->compositor.Height()));
+    const auto hit = target->renderer.HitTest(HitTestVm(*target), bounds,
+        static_cast<float>(client.x), static_cast<float>(client.y));
+    switch (hit.region) {
+    case ui::HitTestResult::Row:
+    case ui::HitTestResult::Pane:
+    case ui::HitTestResult::PaneEmptyNewFolder:
+    case ui::HitTestResult::PaneEmptyNewMenu: {
+        const auto& incoming = *source.window_tabs.items[index];
+        const auto* layout = target->window_tabs.Active();
+        if (layout && !incoming.terminal && layout->panes.size() + incoming.panes.size() <= 4) {
+            drop.kind = TabDropKind::JoinPanes;
+            drop.target = layout;
+        }
+        return drop;
+    }
+    default: return {};
+    }
+}
+
+bool CommitExternalTabDrop(AppState& source, size_t index, POINT screen_point, const TabDrop& drop) {
+    const auto current = ResolveExternalTabDrop(source, index, screen_point);
+    if (current.kind != drop.kind || current.window != drop.window || current.target != drop.target)
+        return false;
+    if (drop.kind == TabDropKind::Detach) {
+        const auto* moved = source.window_tabs.items[index].get();
+        auto target = std::make_unique<ResolvedOpenTarget>();
+        target->this_pc = true;
+        target->detach_point = screen_point;
+        auto* child = reinterpret_cast<AppState*>(SendMessageW(source.hwnd, WM_NEW_WINDOW, 0,
+            reinterpret_cast<LPARAM>(target.release())));
+        if (!child) return false;
+        if (index >= source.window_tabs.items.size() || source.window_tabs.items[index].get() != moved ||
+            !TransferLayoutTab(source, index, *child, true, true)) {
+            RequestWindowClose(*child);
+            return false;
+        }
+        child->compositor.QueueShowTransition();
+        ShowWindow(child->hwnd, SW_SHOWNOACTIVATE);
+        ProcessPendingResults(*child);
+        UpdateWindow(child->hwnd);
+        SetForegroundWindow(child->hwnd);
+        return true;
+    }
+    auto* target = source.core.windows.Lookup(drop.window);
+    if (!target) return false;
+    if (drop.kind == TabDropKind::JoinPanes) return TransferLayoutTabIntoPaneArea(source, index, *target);
+    return drop.kind == TabDropKind::Transfer && TransferLayoutTab(source, index, *target);
+}
+
+bool TryTransferLayoutTabAtScreenPoint(AppState& source, size_t index, POINT screen_point) {
+    const auto drop = ResolveExternalTabDrop(source, index, screen_point);
+    return CommitExternalTabDrop(source, index, screen_point, drop);
 }
 
 bool TryMergeWindowAtScreenPoint(AppState& source, POINT screen_point) {

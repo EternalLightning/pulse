@@ -23,6 +23,17 @@
 
 namespace pulse::ui {
 
+static fluent::ScrollbarSpec SettingsScrollbar(const SettingsLayout& lay, float offset, float scale) {
+    fluent::ScrollbarSpec bar;
+    bar.viewport = D2D1::RectF(lay.content.right - 12 * scale, lay.content.top,
+                               lay.content.right - 4 * scale, lay.content.bottom);
+    bar.offset = offset;
+    bar.viewport_extent = lay.content.bottom - lay.content.top;
+    bar.content_extent = lay.content_h;
+    bar.expand_progress = 1.0f;
+    return bar;
+}
+
 void MainRenderer::DrawSettingsButton(const WindowViewModel& vm, fluent::ButtonSpec spec) {
     spec.state.pressed = spec.state.enabled && SettingsPressed(vm, spec.bounds);
     painter_.DrawButton(spec);
@@ -153,11 +164,6 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
         dc->SetTextAntialiasMode(aa);
         dc->SetTextRenderingParams(previous.get());
     }
-    if (vm.settings_page == 0 || vm.settings_page == 1)
-        painter_.DrawText(l10n::Get(vm.settings_page == 0 ? l10n::StringId::SettingsAppearanceIntro : l10n::StringId::SettingsSearchIntro),
-            D2D1::RectF(lay.content.left+pad,origin+60*scale_,lay.content.right-pad,origin+84*scale_),
-            compositor_->SmallFormat(),theme.text_secondary);
-
 
     if (IsSettingsCategory(vm.settings_page)) {
         DrawSettingsCore(vm, rect, theme);
@@ -322,9 +328,10 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
             compositor_->SmallFormat(), theme.text_secondary);
         card(lay.global_search_row);
         const bool global_stacked = lay.global_search_hotkey_button.left < lay.global_search_row.left + 100 * scale_;
-        const auto global_title = D2D1::RectF(lay.global_search_row.left + 16 * scale_, lay.global_search_row.top + 12 * scale_,
+        const auto global_title = D2D1::RectF(lay.global_search_row.left + 16 * scale_,
+            global_stacked ? lay.global_search_row.top + 12 * scale_ : lay.global_search_hotkey_button.top,
             global_stacked ? lay.global_search_row.right - 16 * scale_ : lay.global_search_hotkey_button.left - 12 * scale_,
-            lay.global_search_row.top + 40 * scale_);
+            global_stacked ? lay.global_search_row.top + 40 * scale_ : lay.global_search_hotkey_button.bottom);
         painter_.DrawText(l10n::Get(l10n::StringId::GlobalSearchHotkey), global_title, compositor_->TextFormat(), theme.text);
         fluent::ButtonSpec global;
         global.bounds = lay.global_search_hotkey_button;
@@ -764,7 +771,7 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
         };
         auto label = [&](const D2D1_RECT_F& row, const D2D1_RECT_F& bounds,
                          I title, const wchar_t* icon) {
-            DrawIconText(row.left + 16 * scale_, row.top + 17 * scale_, 24 * scale_,
+            DrawIconText(row.left + 16 * scale_, (bounds.top + bounds.bottom) * 0.5f - 12 * scale_, 24 * scale_,
                 24 * scale_, icon, L"", theme.text_secondary, 0.85f);
             painter_.DrawText(pulse::l10n::Get(title), bounds, compositor_->TextFormat(), theme.text);
         };
@@ -799,7 +806,6 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
         DrawSettingsSwitch(vm, L"duplicate:skip-small", lay.dup_skip_small_switch, skip_small);
         divider(lay.dup_skip_small_row);
         label(lay.dup_min_row, lay.dup_min_label, I::DupMinSize, L"\xE8A4");
-        caption(pulse::l10n::Get(I::DupMinSizeDesc), lay.dup_min_description);
         divider(lay.dup_min_row);
         static constexpr pulse::l10n::StringId kScope[] = {
             pulse::l10n::StringId::DupScopeFolder,
@@ -969,17 +975,8 @@ void MainRenderer::DrawSettings(const WindowViewModel& vm, const D2D1_RECT_F& re
     }
     dc->PopAxisAlignedClip();
 
-    const float view = lay.content.bottom - lay.content.top;
-    if (lay.content_h > view + 1.0f) {
-        fluent::ScrollbarSpec bar;
-        bar.viewport = D2D1::RectF(lay.content.right - 18.0f * scale_, lay.content.top,
-                                   lay.content.right - 10.0f * scale_, lay.content.bottom);
-        bar.offset = vm.settings_scroll;
-        bar.viewport_extent = view;
-        bar.content_extent = lay.content_h;
-        bar.expand_progress = 1.0f;
-        painter_.DrawScrollbar(bar);
-    }
+    const auto bar = SettingsScrollbar(lay, vm.settings_scroll, scale_);
+    if (bar.content_extent > bar.viewport_extent + 1.0f) painter_.DrawScrollbar(bar);
     });
     surface_animating_ |= settings_content_surface_.pending;
     if (vm.settings_focus_region != HitTestResult::None) {
@@ -1087,13 +1084,7 @@ bool MainRenderer::SettingsScrollbarGeometry(const WindowViewModel& vm, float wi
                                             D2D1_RECT_F& thumb, float& maximum) const {
     const auto lay = MakeSettingsLayout(vm, D2D1::RectF(0, 0, window_w, window_h), scale_,
                                        title_bar_height_, status_height_, &painter_, EffectiveSidebarWidth(window_w));
-    fluent::ScrollbarSpec bar;
-    bar.viewport = D2D1::RectF(lay.content.right - 18.0f * scale_, lay.content.top,
-                              lay.content.right - 10.0f * scale_, lay.content.bottom);
-    bar.offset = vm.settings_scroll;
-    bar.viewport_extent = lay.content.bottom - lay.content.top;
-    bar.content_extent = lay.content_h;
-    bar.expand_progress = 1.0f;
+    const auto bar = SettingsScrollbar(lay, vm.settings_scroll, scale_);
     track = bar.viewport;
     thumb = fluent::ScrollbarThumbRect(bar, scale_);
     maximum = (std::max)(0.0f, bar.content_extent - bar.viewport_extent);

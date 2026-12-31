@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "directory_sync.h"
+#include "../common/native_path.h"
 #include "fs_enum.h"
 #include "../common/path_utils.h"
 #include "../common/unique_resource.h"
@@ -7,14 +8,6 @@
 
 namespace pulse::fs {
 namespace {
-
-std::wstring Join(std::wstring_view directory, std::wstring_view child) {
-    if (child.empty()) return std::wstring(directory);
-    std::wstring result(directory);
-    if (!result.empty() && result.back() != L'\\') result += L'\\';
-    result += child;
-    return result;
-}
 
 void TrimTrailingSeparator(std::wstring_view& path) {
     while (!path.empty() && path.back() == L'\\') path.remove_suffix(1);
@@ -137,7 +130,7 @@ struct Comparison {
             if (!Read(folder.path, entries)) return std::nullopt;
             for (auto& entry : entries) {
                 if (entry.is_reparse) return std::nullopt;
-                if (entry.is_dir) pending.push_back({Join(folder.path, entry.name), descendants.size() + 1});
+                if (entry.is_dir) pending.push_back({path::JoinRelativePath(folder.path, entry.name), descendants.size() + 1});
                 descendants.push_back({std::move(entry.name), folder.index, entry.size, PackedTime(entry.mtime),
                     entry.is_dir});
             }
@@ -149,7 +142,7 @@ struct Comparison {
     void Add(const PendingFolder& parent, const DirEntry& entry, size_t from, SyncChange change,
              const DirEntry* destination = nullptr) {
         DirectorySyncItem item;
-        item.source = Join(parent[from], entry.name);
+        item.source = path::JoinRelativePath(parent[from], entry.name);
         item.relative = path::RelativeDescendantPath(plan.roots[from], item.source);
         item.destination_dir = parent[1 - from];
         item.change = change;
@@ -193,7 +186,7 @@ struct Comparison {
                 } else if (a.is_dir != b.is_dir) {
                     Add(parent, a, 0, SyncChange::TypeConflict, &b);
                 } else if (a.is_dir) {
-                    pending.push_back({Join(parent[0], a.name), Join(parent[1], b.name)});
+                    pending.push_back({path::JoinRelativePath(parent[0], a.name), path::JoinRelativePath(parent[1], b.name)});
                 } else if (a.name != b.name) {
                     Add(parent, a, 0, SyncChange::NameConflict, &b);
                 } else {
@@ -228,8 +221,12 @@ std::optional<std::wstring_view> DirectoryRelativePath(std::wstring_view root, s
 }
 
 std::wstring MapLinkedDirectory(const std::array<std::wstring, 2>& roots, size_t from, std::wstring_view path) {
-    const auto relative = DirectoryRelativePath(roots[from], path);
-    return relative ? Join(roots[1 - from], *relative) : std::wstring{};
+    auto source = roots[from];
+    std::wstring current(path);
+    pulse::path::NormalizeSeparators(source);
+    pulse::path::NormalizeSeparators(current);
+    const auto relative = DirectoryRelativePath(source, current);
+    return relative ? pulse::path::JoinRelativePath(roots[1 - from], *relative) : std::wstring{};
 }
 
 bool IsDirectorySyncCopy(SyncChange change) {

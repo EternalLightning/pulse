@@ -6,6 +6,7 @@
 #include "../app/app_internal.h"
 #include "../ui/file_operation_dialog.h"
 #include "../app/app_exit.h"
+#include "../app/app_ui_schedule.h"
 #include "../app/settings_transfer_ui.h"
 #include "../app/app_input.h"
 #include "../app/tab_transfer.h"
@@ -307,6 +308,155 @@ app::LayoutTab* AddLoadedTab(AppState& state, const std::wstring& path) {
     BindCurrentLayout(state);
     if (state.pane) StartLoadingPath(state, state.pane->view, path, PathLoadReason::Navigate);
     return &layout;
+}
+
+int RunTabDragChecks() {
+    const auto root = std::filesystem::absolute(L"bench_data/tab-drag") / std::to_wstring(GetCurrentProcessId());
+    storage::OverrideDefaultRootForTesting((root / L"profile").wstring());
+    l10n::Initialize(GetModuleHandleW(nullptr), L"zh-CN");
+    WNDCLASSW wc{};
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = WndProc;
+    wc.lpszClassName = app::SingleInstanceCoordinator::WindowClassName();
+    RegisterClassW(&wc);
+    AppState state;
+    state.isolatedTest = true;
+    for (const auto* path : {L"A", L"B", L"C", L"D"})
+        std::filesystem::create_directories(root / path);
+    state.open_path = (root / L"A").wstring();
+    const HWND hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+        wc.lpszClassName, L"Tab drag", WS_OVERLAPPEDWINDOW & ~WS_CAPTION,
+        -20000, -20000, 1250, 760, nullptr, nullptr, wc.hInstance, &state);
+    if (!hwnd) return 1;
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    auto& tabs = state.window_tabs;
+    for (const auto* path : {L"B", L"C", L"D"}) AddLoadedTab(state, (root / path).wstring());
+    Check(Wait([&] {
+        return std::all_of(tabs.items.begin(), tabs.items.end(),
+            [](const auto& t) { return t->ActiveFolder() && !t->ActiveFolder()->loading; });
+    }), "load four isolated single-pane tabs");
+    const auto center = [&](int index) {
+        D2D1_RECT_F a{};
+        state.renderer.TabItemRect(BuildVm(state, false), static_cast<float>(state.compositor.Width()), index, &a);
+        return MAKELPARAM(static_cast<int>((a.left + a.right) * 0.5f), static_cast<int>((a.top + a.bottom) * 0.5f));
+    };
+    const auto press = [&](int index) {
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, center(index));
+    };
+    const auto move = [&](LPARAM xy) { SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, xy); };
+    const auto release = [&](LPARAM xy) {
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, xy);
+    };
+    const auto merge = [&](int from, int to) {
+        if (tabs.items.size() <= static_cast<size_t>(std::max(from, to))) return false;
+        auto* source = tabs.items[from]->FocusedPane();
+        auto* target = tabs.items[to].get();
+        press(from);
+        const auto xy = center(to);
+        move(xy);
+        const auto deadline = GetTickCount64() + 3000;
+        const bool armed = state.tabDrag.due != 0;
+        while (state.tabDrag.due && GetTickCount64() < deadline) {
+            MSG msg{};
+            if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                // Capture also routes the desktop cursor here. This gesture supplies its own pointer stream.
+                if (msg.hwnd == hwnd && msg.message >= WM_MOUSEFIRST && msg.message <= WM_MOUSELAST) continue;
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            } else WaitForUiFrameOrMessage(state.core, 10);
+        }
+        const bool dwell = armed && state.tabDrag.drop.kind == TabDropKind::Split;
+        if (!dwell) std::printf("[DIAG] %d -> %d, active=%d, candidate=%d, target=%d, kind=%d\n",
+            from, to, state.tabDrag.active, state.tabDrag.candidate, state.tabDrag.drop.index,
+            static_cast<int>(state.tabDrag.drop.kind));
+        release(xy);
+        return dwell && tabs.Active() == target && target->panes.size() == 2 &&
+            target->panes[1].get() == source && state.pane == source && !state.tabDrag.pending &&
+            GetCapture() != hwnd && !state.tabDrag.due;
+    };
+    press(0);
+    move(center(1));
+    const bool captured = GetCapture() == hwnd && state.tabDrag.due;
+    ReleaseCapture();
+    Check(captured && !state.tabDrag.pending && !state.tabDrag.due && tabs.items.size() == 4,
+        "losing capture cancels the pending split and its deadline");
+    Check(merge(0, 1), "stationary pointer arms a split through the production frame loop");
+    Check(merge(1, 2) && tabs.items.size() == 2, "immediately merge the remaining two single tabs");
+    if (tabs.items.size() >= 2) {
+        auto* moving = tabs.items[0].get();
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.lpszClassName = L"PulseDragCoverFixture";
+        RegisterClassW(&wc);
+        const HWND cover = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName,
+            L"Cover", WS_POPUP, -18000, -20000, 500, 400, nullptr, nullptr, wc.hInstance, nullptr);
+        ShowWindow(cover, SW_SHOWNOACTIVATE);
+        POINT p{-17800, -19800};
+        bool covered = false;
+        Check(cover && !WindowTransferTargetAtPoint(state, p, covered) && covered,
+            "drop surface is covered by a non-Pulse window");
+        ScreenToClient(hwnd, &p);
+        const auto outside = MAKELPARAM(p.x, p.y);
+        press(0);
+        move(outside);
+        Check(state.tabDrag.drop.kind == TabDropKind::Detach, "foreign window offers detachment");
+        // Clear any animation damage, then measure only this synchronous pointer update.
+        ValidateRect(hwnd, nullptr);
+        move(MAKELPARAM(p.x + 16, p.y + 8));
+        Check(state.tabDrag.drop.kind == TabDropKind::Detach && !GetUpdateRect(hwnd, nullptr, FALSE),
+            "external pointer movement leaves the source window clean");
+        move(center(0));
+        Check(state.tabDrag.drop.kind == TabDropKind::Cancel && GetUpdateRect(hwnd, nullptr, FALSE),
+            "returning to the strip repaints the in-window drag feedback");
+        SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        release(center(0));
+        Check(!state.tabDrag.active && tabs.items[0].get() == moving && state.core.windows.Count() == 1,
+            "return and Escape leave the original strip intact");
+        press(0);
+        move(outside);
+        release(outside);
+        DestroyWindow(cover);
+        auto* detached = state.core.windows.MostRecentExcept(hwnd);
+        Check(detached && state.core.windows.Count() == 2 && tabs.items.size() == 1 &&
+            detached->window_tabs.Active() == moving && moving->panes.size() == 2,
+            "release over another application moves the original split into a real new window");
+        if (detached && tabs.items.size() == 1) {
+            // Keep the second gesture away from unrelated always-on-top desktop windows.
+            SetWindowPos(detached->hwnd, HWND_TOP, -18000, -20000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            POINT tab_point{65, 24};
+            ClientToScreen(detached->hwnd, &tab_point);
+            auto* remaining = tabs.Active();
+            const auto drop = ResolveExternalTabDrop(state, 0, tab_point);
+            if (drop.kind != TabDropKind::Transfer || drop.window != detached->hwnd) {
+                const auto actual = GetAncestor(WindowFromPoint(tab_point), GA_ROOT);
+                auto* visible = WindowTransferTargetAtPoint(state, tab_point, covered);
+                wchar_t name[96]{};
+                GetClassNameW(actual, name, ARRAYSIZE(name));
+                std::printf("[DIAG] point %ld,%ld kind=%d target=%p isVisible=%d iconic=%d top=%p hit=%p (%ls)\n",
+                    tab_point.x, tab_point.y, static_cast<int>(drop.kind), detached->hwnd,
+                    IsWindowVisible(detached->hwnd), IsIconic(detached->hwnd), visible ? visible->hwnd : nullptr,
+                    actual, name);
+            }
+            Check(drop.kind == TabDropKind::Transfer && drop.window == detached->hwnd,
+                "destination strip is recognized even after detachment");
+            if (drop.kind == TabDropKind::Transfer) {
+                const HWND blocker = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName,
+                    L"Cover", WS_POPUP, -18000, -20000, 500, 400, nullptr, nullptr, wc.hInstance, nullptr);
+                ShowWindow(blocker, SW_SHOWNOACTIVATE);
+                Check(blocker && !CommitExternalTabDrop(state, 0, tab_point, drop) && tabs.Active() == remaining &&
+                    state.core.windows.Count() == 2, "a newly covered target cancels without a fallback action");
+                DestroyWindow(blocker);
+                Check(CommitExternalTabDrop(state, 0, tab_point, drop) &&
+                    detached->window_tabs.Active() == remaining && detached->window_tabs.items.size() == 2,
+                    "cross-window transfer preserves both layouts");
+            }
+        }
+    }
+    // Moving the last tab already started asynchronous shutdown on the source.
+    AppState* live = state.exit_requested ? state.core.windows.MostRecentExcept(hwnd) : &state;
+    if (live) RequestApplicationExit(*live);
+    Check(Wait([&] { return state.core.windows.Count() == 0; }), "drag fixture closes all its windows");
+    Pump();
+    return failures ? 1 : 0;
 }
 
 int RunHomeInteractionChecks() {
@@ -1104,6 +1254,11 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     compat::EnableDpiAwareness();
     if (FAILED(OleInitialize(nullptr))) return 2;
+    if (argc == 2 && std::string(argv[1]) == "--tab-drag-only") {
+        const int result = RunTabDragChecks();
+        OleUninitialize();
+        return result;
+    }
     if (argc == 2 && std::string(argv[1]) == "--home-only") {
         const int result = RunHomeInteractionChecks();
         OleUninitialize();

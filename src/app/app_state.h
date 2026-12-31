@@ -457,13 +457,14 @@ struct AppState : AppCoreOwner {
     float stripHScrollMaxDip = 0.0f;
 
     TabDrag tabDrag;
+    const app::LayoutTab* tabClosePressed = nullptr;
     bool window_caption_dragging = false;
     bool paneDragPending = false;
     bool paneDragging = false;
     int paneDragLayoutIndex = -1;
     int paneDragPaneIndex = -1;
     POINT paneDragStartPt{};
-    struct TabTrack { float start = 0.0f; int durationMs = 150; std::chrono::steady_clock::time_point t0; };
+    struct TabTrack { float start = 0.0f; int durationMs = 150; std::chrono::steady_clock::time_point t0; float end = 0; };
     std::unordered_map<const app::LayoutTab*, TabTrack> tabTracks;
     std::unordered_map<const app::LayoutTab*, float> tabOffsets;
     // Chip slide channel (px, key = app::TabGroup::id) for collapsed-group

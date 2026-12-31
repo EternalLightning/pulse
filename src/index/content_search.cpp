@@ -173,16 +173,9 @@ std::vector<std::wstring> EffectiveRoots(const ContentSearchRequest& request) {
 }
 
 std::wstring NormalizeWalkRoot(std::wstring path) {
+    pulse::path::NormalizeDirectorySeparators(path);
     if (path.size() == 2 && path[1] == L':') path.push_back(L'\\');
-    while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
     return path;
-}
-
-std::wstring Win32Path(const std::wstring& path) {
-    if (path.size() >= 4 && path.compare(0, 4, L"\\\\?\\") == 0) return path;
-    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\')
-        return L"\\\\?\\UNC" + path.substr(1);
-    return L"\\\\?\\" + path;
 }
 
 // A skipped directory counts as one entry. Its descendants are never listed.
@@ -204,11 +197,12 @@ bool LoadCandidatePaths(const ContentSearchRequest& request, const std::atomic<b
     progress.current_root.clear();
     progress.total_files = request.candidate_paths.size();
     if (!callback(progress, {})) return false;
-    for (const auto& path : request.candidate_paths) {
+    for (auto path : request.candidate_paths) {
+        pulse::path::NormalizeSeparators(path);
         if (cancelled.load()) return false;
         if (request.skip_system_locations && ContentSystemPath(path)) continue;
         WIN32_FILE_ATTRIBUTE_DATA data{};
-        if (!GetFileAttributesExW(Win32Path(path).c_str(), GetFileExInfoStandard, &data))
+        if (!GetFileAttributesExW(pulse::path::ExtendedAbsolutePath(path).c_str(), GetFileExInfoStandard, &data))
             continue;
         if (fs::IsCloudPlaceholder(data.dwFileAttributes)) {
             skipped.Record(path);
@@ -219,8 +213,8 @@ bool LoadCandidatePaths(const ContentSearchRequest& request, const std::atomic<b
         ULARGE_INTEGER size{data.nFileSizeLow, data.nFileSizeHigh};
         if (size.QuadPart < request.minimum_file_bytes) continue;
         Candidate candidate;
-        candidate.path = path;
         candidate.name = FileName(path);
+        candidate.path = std::move(path);
         candidate.size = size.QuadPart;
         candidate.modified = FileTimeValue(data.ftLastWriteTime);
         files.push_back(std::move(candidate));
@@ -247,7 +241,7 @@ bool ReadCandidate(const std::wstring& path, const WIN32_FIND_DATAW& data,
 }
 
 HANDLE OpenDirectoryListing(const std::wstring& dir, WIN32_FIND_DATAW& data) {
-    const std::wstring query = JoinContentPath(Win32Path(dir), L"*");
+    const std::wstring query = JoinContentPath(pulse::path::ExtendedAbsolutePath(dir), L"*");
     HANDLE find = FindFirstFileExW(query.c_str(), FindExInfoBasic, &data,
         FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (find != INVALID_HANDLE_VALUE) return find;
@@ -288,7 +282,7 @@ bool EnumerateCandidates(const ContentSearchRequest& request,
             const auto dir = std::move(queue.front());
             queue.pop_front();
             if (request.skip_system_locations && ContentSystemPath(dir)) continue;
-            const DWORD directory_attrs = GetFileAttributesW(Win32Path(dir).c_str());
+            const DWORD directory_attrs = GetFileAttributesW(pulse::path::ExtendedAbsolutePath(dir).c_str());
             if (directory_attrs != INVALID_FILE_ATTRIBUTES && fs::IsCloudPlaceholder(directory_attrs)) {
                 skipped.Record(dir);
                 continue;
@@ -376,7 +370,7 @@ bool CheckHashFile(HANDLE handle, Candidate& file, HashRead& read, bool opening)
 }
 
 HashFileOwner OpenHashFile(Candidate& file, DWORD flags, HashRead& read) {
-    const auto path = Win32Path(file.path);
+    const auto path = pulse::path::ExtendedAbsolutePath(file.path);
     const auto attrs = GetFileAttributesW(path.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || read.SkipCloud(attrs) ||
         (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)))
@@ -754,7 +748,7 @@ bool RunContentSearch(const ContentSearchRequest& request, const std::atomic<boo
         std::wstring content;
         uint64_t bytes = 0;
         DWORD read_error = ERROR_SUCCESS;
-        if (!ReadSearchableDocument(Win32Path(file.path), maximum, content, bytes,
+        if (!ReadSearchableDocument(pulse::path::ExtendedAbsolutePath(file.path), maximum, content, bytes,
                 &read_error, text::Encoding::Auto, [&] { return cancelled.load(); })) {
             if (read_error == ERROR_CANCELLED) break;
             if (IsIndexedContentExtension(extension))

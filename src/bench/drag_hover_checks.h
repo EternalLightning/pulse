@@ -30,7 +30,10 @@ inline int RunDragHoverChecks() {
     s.renderer.SetDetailsPanelVisible(false);
     ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
     const auto root = std::filesystem::absolute(L"bench_data/drag-hover");
+    // Switching tabs requests a fresh listing. A stopped worker reports ERROR_BUSY.
+    check(s.worker.Start([](app::WorkResult) {}), "start folder refresh worker");
     for (auto name : {L"source", L"first", L"second"}) {
+        std::filesystem::create_directories(root / name);
         auto* tab = s.window_tabs.NewTab((root / name).wstring()).ActiveFolder();
         tab->loading = false;
         auto entries = std::make_shared<std::vector<fs::DirEntry>>(2);
@@ -87,8 +90,16 @@ inline int RunDragHoverChecks() {
     s.dropTarget->DragEnter(data, MK_LBUTTON, screen(source_point), &effect);
     check(!s.dragHoverTab.due, "the active tab never starts a hover");
     bind({});
-    over(target_point);
-    check(!s.dragHoverTab.due, "disabled hover gesture does not switch tabs");
+    auto* first_folder = s.window_tabs.items[1]->ActiveFolder();
+    check(over(target_point, MK_CONTROL) == DROPEFFECT_COPY && !s.dragHoverTab.due &&
+        s.dropDestDir == first_folder->current_path, "disabled hover still allows direct tab drops");
+    first_folder->net_readonly = true;
+    check(!over(target_point) && s.dropDestDir.empty(), "read-only tab refuses file drops");
+    first_folder->net_readonly = false;
+    const auto saved_path = first_folder->current_path;
+    first_folder->current_path = app::MakeHomePath();
+    check(!over(target_point) && s.dropDestDir.empty(), "virtual tab refuses file drops");
+    first_folder->current_path = saved_path;
     bind({app::kDragHover, true});
     over(target_point);
     check(!s.dragHoverTab.due, "a required modifier gates hover");
@@ -104,8 +115,8 @@ inline int RunDragHoverChecks() {
     s.dropTarget->DragEnter(data, MK_LBUTTON, screen(target_point), &effect);
     const auto first = s.dragHoverTab;
     check(first.due && s.ui_schedule.deadline && s.ui_schedule.deadline <= first.due &&
-        over(target_point, MK_SHIFT) == DROPEFFECT_NONE && s.dragHoverTab.due == first.due &&
-        s.dropDestDir.empty(), "tab hover preserves its deadline across move modifiers and never offers a drop");
+        over(target_point, MK_SHIFT) == DROPEFFECT_MOVE && s.dragHoverTab.due == first.due &&
+        s.dropDestDir == saved_path, "tab hover offers move without restarting its deadline");
     s.window_tabs.MoveTab(2, 1);
     s.dragHoverTab.due = 1;
     RunUiDeadlines(s, GetTickCount64());
@@ -116,6 +127,8 @@ inline int RunDragHoverChecks() {
     check(s.window_tabs.active == 1 && !s.dragHoverTab.due && !s.springEntered &&
         source->SelectedCount() == 2, "stationary OLE drag switches once and retains the source selection");
     const auto destination = ActiveTab(s)->current_path;
+    check(over(target_point, MK_CONTROL) == DROPEFFECT_COPY && s.dropDestDir == destination,
+        "the tab itself remains a destination after switching");
     check(over(blank(), MK_CONTROL) == DROPEFFECT_COPY && s.dropDestDir == destination &&
         over(blank(), MK_SHIFT) == DROPEFFECT_MOVE && s.dropDestDir == destination,
         "the same drag can choose a copy or move destination inside the newly active tab");
@@ -124,21 +137,24 @@ inline int RunDragHoverChecks() {
     effect = allowed;
     s.dropTarget->Drop(data, 0, screen(source_point), &effect);
     check(effect == DROPEFFECT_NONE && s.window_tabs.active == 1 && !s.dragHoverTab.due,
-        "releasing on a tab cannot commit a transfer or trigger a late switch");
+        "releasing on the source folder rejects a redundant transfer without a late switch");
     s.dropTarget->Release();
     s.dropTarget = nullptr;
     data->Release();
     const auto virtual_over = [&](POINT pt) {
         return ResolveVirtualDropTarget(s, pt, MK_LBUTTON, DROPEFFECT_COPY, DROPEFFECT_COPY);
     };
-    check(virtual_over(source_point).empty() && s.dragHoverTab.due,
-        "virtual files retain the pending hover without a writable destination");
+    ActiveTab(s)->net_readonly = true;
+    check(virtual_over(source_point) == source->current_path && s.dragHoverTab.due,
+        "virtual files can copy directly to a writable tab even from a read-only view");
+    ActiveTab(s)->net_readonly = false;
     s.dragHoverTab.due = 1;
-    check(virtual_over(source_point).empty() && ActiveTab(s) == source &&
+    check(virtual_over(source_point) == source->current_path && ActiveTab(s) == source &&
         virtual_over(blank()) == source->current_path, "virtual files can continue to the selected tab's folder");
     ClearDropFeedback(s);
     StopUiScheduling(s);
     s.watches.Stop();
+    s.worker.Stop();
     s.renderer.SetCompositor(nullptr);
     s.compositor.Shutdown();
     DestroyWindow(s.hwnd);

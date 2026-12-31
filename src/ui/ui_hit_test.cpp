@@ -169,32 +169,15 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             if (vm.tabs[static_cast<size_t>(i)].hidden) return false;
             const auto& item = strip.items[static_cast<size_t>(i)];
             float tabLeft = item.left + vm.tabs[static_cast<size_t>(i)].x_offset * strip.pitch;
-            if (vm.tab_drag_index >= 0 && i >= vm.tab_drag_index &&
-                i < vm.tab_drag_index + std::max(1, vm.tab_drag_count)) {
-                // Floating run: positions follow the drag cursor, skipping
-                // hidden (collapsed) members just like the draw path.
-                float fx = vm.tab_drag_x;
-                for (int k = vm.tab_drag_index; k < i; ++k)
-                    if (!vm.tabs[static_cast<size_t>(k)].hidden) fx += strip.pitch;
-                tabLeft = fx;
-            }
             const auto bounds = strip.SpanRect(tabLeft, tabLeft + (item.right - item.left));
             if (x < bounds.left || x >= bounds.right ||
                 (strip.vertical && (y < bounds.top || y >= bounds.bottom))) return false;
             r.index = i;
             const bool show_close = !rail && TabCloseVisible(vm, i, bounds.right - bounds.left, scale_);
-            const float close_hit = (kTabClosePadDip + kTabCloseSizeDip) * scale_;
-            r.region = show_close && x >= bounds.right - close_hit
+            r.region = show_close && ContainsPt(TabCloseRect(bounds, scale_), x, y)
                 ? HitTestResult::TabClose : HitTestResult::Tab;
             return true;
         };
-        // Raised run is on top, so it wins overlapping hits.
-        if (vm.tab_drag_index >= 0 && vm.tab_drag_index < static_cast<int>(vm.tabs.size())) {
-            const int dragN = std::max(1, vm.tab_drag_count);
-            for (int k = vm.tab_drag_index;
-                 k < vm.tab_drag_index + dragN && k < static_cast<int>(vm.tabs.size()); ++k)
-                if (hitTab(k)) return r;
-        }
         // The active tab is drawn over siblings and chips during animation.
         for (int i = 0; i < static_cast<int>(vm.tabs.size()); ++i)
             if (vm.tabs[static_cast<size_t>(i)].active && hitTab(i)) return r;
@@ -204,12 +187,6 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             if (chip.group >= 0 && chip.group < static_cast<int>(vm.tab_groups.size())) {
                 const auto& group = vm.tab_groups[static_cast<size_t>(chip.group)];
                 chip_left += group.x_offset;
-                if (vm.tab_drag_chip && vm.tab_drag_index >= 0 &&
-                    vm.tab_drag_index < static_cast<int>(vm.tabs.size()) &&
-                    vm.tabs[static_cast<size_t>(vm.tab_drag_index)].group == chip.group) {
-                    chip_left = group.collapsed ? vm.tab_drag_x
-                        : vm.tab_drag_x - chip.width - 4.0f * scale_;
-                }
             }
             if (ContainsPt(strip.ChipRect(chip_left, chip.width, 4.0f * scale_), x, y)) {
                 r.region = HitTestResult::TabGroup;
@@ -218,8 +195,6 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
             }
         }
         for (int i = 0; i < static_cast<int>(vm.tabs.size()); ++i) {
-            if (vm.tab_drag_index >= 0 && i >= vm.tab_drag_index &&
-                i < vm.tab_drag_index + std::max(1, vm.tab_drag_count)) continue;
             if (hitTab(i)) return r;
         }
         return r;
@@ -795,7 +770,7 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                     if (item.exiting || y >= slot.rc.top +
                         (slot.rc.bottom - slot.rc.top) * item.presence) continue;
                     if (!compact && item.expandable &&
-                        RectContains(SidebarExpandRect(slot.rc, scale_), x, y)) {
+                        RectContains(SidebarExpandHitRect(slot.rc, scale_), x, y)) {
                         r.region = HitTestResult::SidebarItemExpand;
                         r.index = slot.run;
                         r.path = item.path;

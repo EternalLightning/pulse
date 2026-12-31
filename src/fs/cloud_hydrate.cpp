@@ -3,6 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
+#include "../common/native_path.h"
 #include "cloud_hydrate.h"
 
 #include <memory>
@@ -14,9 +15,8 @@ HydrateResult HydrateByReading(const std::wstring& path, const std::atomic<bool>
                                const std::function<void(uint64_t)>& progress, DWORD* error) {
     if (error) *error = ERROR_SUCCESS;
     if (cancel.load(std::memory_order_relaxed)) return HydrateResult::Cancelled;
-    std::wstring target = path;
-    if (target.size() >= MAX_PATH - 12 && !target.starts_with(L"\\\\?\\"))
-        target = target.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + target.substr(2) : L"\\\\?\\" + target;
+    const auto target = path.size() >= MAX_PATH - 12 || path.starts_with(L"\\\\?\\")
+        ? pulse::path::ExtendedAbsolutePath(path) : path;
     // No FILE_FLAG_BACKUP_SEMANTICS: a folder fails here instead of having its
     // listing fetched.
     HANDLE file = CreateFileW(target.c_str(), GENERIC_READ,

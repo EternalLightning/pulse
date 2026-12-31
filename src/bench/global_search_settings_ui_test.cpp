@@ -70,6 +70,11 @@ int main() {
                 auto hit = [&](const auto& r) {
                     return s.renderer.HitTest(vm, rect, (r.left+r.right)/2, (r.top+r.bottom)/2);
                 };
+                D2D1_RECT_F track{}, thumb{};
+                float maximum = 0;
+                check(s.renderer.SettingsScrollbarGeometry(vm, rect.right, rect.bottom, track, thumb, maximum) &&
+                    track.left > row.right && track.right == layout.content.right - 4 * scale &&
+                    hit(thumb).region == ui::HitTestResult::Scrollbar, "shortcut scrollbar aligns with its hit target");
                 const auto toggle_hit = s.renderer.HitTest(index_vm, rect,
                     (toggle.left+toggle.right)/2, (toggle.top+toggle.bottom)/2);
                 check(toggle_hit.region == ui::HitTestResult::SettingsToggle && toggle_hit.index == 15,

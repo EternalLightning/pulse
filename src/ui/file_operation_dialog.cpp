@@ -204,13 +204,18 @@ constexpr float kTitleH = dialog_style::kTitleHeight;
 constexpr float kPadX = dialog_style::kMargin;
 constexpr float kFooterH = dialog_style::kFooterHeight;
 constexpr float kSourceY = kTitleH + kPadX;
-constexpr float kFileY = kSourceY + 24.0f;
-constexpr float kProgressY = kFileY + 28.0f;
-constexpr float kStatsY = kProgressY + 22.0f;
 constexpr float kStatsH = 60.0f;
-constexpr float kDetailY = kStatsY + kStatsH + 12.0f;
-constexpr float kDetailTextY = kDetailY + 36.0f;
-constexpr float kCollapsedH = kDetailY + 12.0f + kFooterH;
+
+struct TransferRows {
+    explicit TransferRows(ops::OpType type) : file_y(kSourceY + (type == ops::OpType::EmptyRecycle ? 0 : 24)) {}
+    float file_y;
+    float progress_y = file_y + 28;
+    float stats_y = progress_y + 22;
+    float detail_y = stats_y + kStatsH + 12;
+    float detail_text_y = detail_y + 36;
+    float collapsed_height = detail_y + 12 + kFooterH;
+};
+
 constexpr float kGraphBlockH = 156.0f;
 
 bool SameTransferPresentation(const ops::OpStatus& a, const ops::OpStatus& b) {
@@ -1376,7 +1381,7 @@ bool FileOperationWindow::Create(HWND owner, FileOperationCallbacks callbacks,
     if (!GetClassInfoExW(wc.hInstance, kTransferClass, &wc)) RegisterClassExW(&wc);
     const UINT owner_dpi = pulse::compat::WindowDpi(owner_);
     const int width = MulDiv(static_cast<int>(kDlgW), owner_dpi, 96);
-    const int height = MulDiv(static_cast<int>(kCollapsedH), owner_dpi, 96);
+    const int height = MulDiv(static_cast<int>(TransferRows(status_.type).collapsed_height), owner_dpi, 96);
     hwnd_ = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, kTransferClass, l10n::Get(l10n::StringId::OpWindow).c_str(),
         WS_POPUP | WS_THICKFRAME | WS_SYSMENU,
         CW_USEDEFAULT, CW_USEDEFAULT, width, height, owner_, nullptr,
@@ -1405,7 +1410,7 @@ void FileOperationWindow::Update(const ops::OpStatus& status) {
     const bool title_changed = shown.summary != status_.summary;
     const bool entering_failure = shown.phase == ops::OpPhase::Failed &&
         (new_task || status_.phase != ops::OpPhase::Failed);
-    const bool detail_changed = shown.phase != status_.phase ||
+    const bool detail_changed = shown.type != status_.type || shown.phase != status_.phase ||
         (shown.phase == ops::OpPhase::Failed && (shown.last_error != status_.last_error ||
             shown.failed_path != status_.failed_path));
     if (new_task || shown.phase != ops::OpPhase::Completed) completion_reveal_.Reset();
@@ -1496,7 +1501,7 @@ void FileOperationWindow::ResizeForDetails(bool preserve_center) {
     const int width = rect.right - rect.left;
     const int old_height = rect.bottom - rect.top;
     const float fraction = disclosure_.Pending() ? disclosure_.value : (detailed_ ? 1.0f : 0.0f);
-    const float collapsed = kCollapsedH * scale_;
+    const float collapsed = TransferRows(status_.type).collapsed_height * scale_;
     float extra = fraction > 0 ? DetailBlockHeight() : 0.0f;
     MONITORINFO monitor{sizeof(monitor)};
     const bool fit_failure = fraction > 0 && status_.phase == ops::OpPhase::Failed &&
@@ -1634,26 +1639,28 @@ void FileOperationWindow::Render(bool present) {
     const std::wstring src = failed && !status_.failed_path.empty() ? path::FriendlyPathText(status_.failed_path) :
         status_.source_label.empty() ? l10n::Get(l10n::StringId::OpFilePath) : status_.source_label;
     const std::wstring dst = status_.destination_label.empty() ? l10n::Get(l10n::StringId::OpDestination).c_str() : status_.destination_label;
+    const TransferRows rows(status_.type);
     std::wstring subtitle;
-    if (options_.use_summary_title) {
-        subtitle = l10n::Get(l10n::StringId::OpFromPrefix) + src;
-        if (!status_.destination_label.empty()) subtitle += L" → " + dst;
-    } else if (completed || failed || cancelled) {
-        subtitle = emptying ? title : src;
-        if (!emptying && !status_.destination_label.empty()) subtitle += L" → " + dst;
+    if (!emptying) {
+        if (options_.use_summary_title) {
+            subtitle = l10n::Get(l10n::StringId::OpFromPrefix) + src;
+            if (!status_.destination_label.empty()) subtitle += L" → " + dst;
+        } else if (completed || failed || cancelled) {
+            subtitle = src;
+            if (!status_.destination_label.empty()) subtitle += L" → " + dst;
+        }
+        else if (scanning && deleting) subtitle = l10n::Get(l10n::StringId::OpScanning);
+        else if (deleting) subtitle = l10n::Get(l10n::StringId::OpDeletingPrefix).c_str() + src;
+        else if (restoring) subtitle = l10n::Get(l10n::StringId::OpRestoringPrefix).c_str() + src;
+        else if (moving) subtitle = l10n::Get(l10n::StringId::OpFromPrefix).c_str() + src + l10n::Get(l10n::StringId::OpMoveTo).c_str() + dst;
+        else subtitle = l10n::Get(l10n::StringId::OpFromPrefix).c_str() + src + l10n::Get(l10n::StringId::OpCopyTo).c_str() + dst;
+        if (deleting) subtitle = FitPathMiddle(subtitle, (dip_w - kPadX * 2.0f - 72.0f) * scale_,
+            [&](const std::wstring& value) {
+                return typography::MeasureLine(&compositor_, compositor_.TextFormat(), value);
+            });
+        DrawEllipsizedText(compositor_, compositor_.TextFormat(),
+            Rect(scale_, kPadX, kSourceY, dip_w - kPadX * 2.0f - 72.0f, 22), subtitle, theme.text, theme.surface_sheet);
     }
-    else if (scanning && (deleting || emptying)) subtitle = l10n::Get(l10n::StringId::OpScanning);
-    else if (emptying) subtitle = l10n::Get(l10n::StringId::OpEmptyingSub);
-    else if (deleting) subtitle = l10n::Get(l10n::StringId::OpDeletingPrefix).c_str() + src;
-    else if (restoring) subtitle = l10n::Get(l10n::StringId::OpRestoringPrefix).c_str() + src;
-    else if (moving) subtitle = l10n::Get(l10n::StringId::OpFromPrefix).c_str() + src + l10n::Get(l10n::StringId::OpMoveTo).c_str() + dst;
-    else subtitle = l10n::Get(l10n::StringId::OpFromPrefix).c_str() + src + l10n::Get(l10n::StringId::OpCopyTo).c_str() + dst;
-    if (deleting) subtitle = FitPathMiddle(subtitle, (dip_w - kPadX * 2.0f - 72.0f) * scale_,
-        [&](const std::wstring& value) {
-            return typography::MeasureLine(&compositor_, compositor_.TextFormat(), value);
-        });
-    DrawEllipsizedText(compositor_, compositor_.TextFormat(),
-        Rect(scale_, kPadX, kSourceY, dip_w - kPadX * 2.0f - 72.0f, 22), subtitle, theme.text, theme.surface_sheet);
     wchar_t percent[32];
     if (status_.percent < 0.0f) percent[0] = 0;
     else swprintf_s(percent, L"%.0f%%", std::clamp(status_.percent, 0.0f, 100.0f));
@@ -1664,7 +1671,14 @@ void FileOperationWindow::Render(bool present) {
     std::wstring file_line;
     std::wstring badge_text;
     fluent::BadgeKind badge_kind = fluent::BadgeKind::Success;
-    if (cancelled) {
+    if (emptying) {
+        // The title already names the action. Use the one remaining line for live data or a failure.
+        if (failed) file_line = status_.last_error.empty() ? status_.failed_path : status_.last_error;
+        else if (scanning) file_line = l10n::Get(l10n::StringId::OpScanning);
+        else if (!completed && !cancelled && !status_.current_item.empty()) file_line = status_.current_item;
+        else file_line = l10n::Get(l10n::StringId::OpDeletedPrefix) + std::to_wstring(status_.completed_items)
+            + l10n::Get(l10n::StringId::OpItemsSuffix);
+    } else if (cancelled) {
         file_line = status_.summary;
         badge_text = l10n::Get(l10n::StringId::Cancel);
         badge_kind = fluent::BadgeKind::Neutral;
@@ -1685,40 +1699,38 @@ void FileOperationWindow::Render(bool present) {
         badge_text = l10n::Get(l10n::StringId::OpCompleted).c_str();
         badge_kind = fluent::BadgeKind::Success;
     } else if (scanning) {
-        if (deleting || emptying)
+        if (deleting)
             file_line = status_.current_item.empty() ? status_.summary : status_.current_item;
         else file_line = l10n::Get(l10n::StringId::OpScanning);
         badge_text = l10n::Get(l10n::StringId::OpPreparing).c_str();
         badge_kind = fluent::BadgeKind::Neutral;
-    } else if (emptying) {
-        file_line = l10n::Get(l10n::StringId::OpEmptyingSub);
-        badge_text = l10n::Get(l10n::StringId::OpEmptying);
-        badge_kind = fluent::BadgeKind::Accent;
     } else {
         file_line = status_.current_item.empty() ? src : l10n::Get(l10n::StringId::OpItemPrefix) + status_.current_item;
         badge_text = options_.use_summary_title ? status_.summary : deleting ? l10n::Get(l10n::StringId::OpDeleting).c_str() : moving ? l10n::Get(l10n::StringId::OpMoving).c_str() : l10n::Get(l10n::StringId::OpCopying).c_str();
         badge_kind = fluent::BadgeKind::Accent;
     }
-    const float badge_w = std::max(48.0f, painter_.MeasureBadgeWidth(badge_text) / std::max(scale_, 0.001f));
+    const float badge_w = emptying ? 60.0f : std::max(48.0f, painter_.MeasureBadgeWidth(badge_text) / std::max(scale_, 0.001f));
     const bool fading_completion = completed && completion_reveal_.opacity < 1.0f;
     if (fading_completion) compositor_.Dc()->PushLayer(D2D1::LayerParameters(
-        Rect(scale_, kPadX, kFileY, dip_w - kPadX * 2.0f, 22), nullptr,
+        Rect(scale_, kPadX, rows.file_y, dip_w - kPadX * 2.0f, 22), nullptr,
         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::Matrix3x2F::Identity(),
         completion_reveal_.opacity), nullptr);
     DrawEllipsizedText(compositor_, compositor_.TextFormat(),
-        Rect(scale_, kPadX, kFileY, dip_w - kPadX * 2.0f - badge_w - 12.0f, 22),
+        Rect(scale_, kPadX, rows.file_y, dip_w - kPadX * 2.0f - badge_w - 12.0f, 22),
         file_line, theme.text, theme.surface_sheet);
-    fluent::BadgeSpec badge{ Rect(scale_, dip_w - kPadX - badge_w, kFileY + 2, badge_w, 18),
-                            badge_text, badge_kind };
-    if (badge_kind == fluent::BadgeKind::Accent && !high_contrast) {
-        badge.use_custom_colors = true;
-        badge.custom_background = dark_ ? HexColor(0x12344A) : HexColor(0xE1F0FC);
-        badge.custom_foreground = sky;
+    if (!emptying) {
+        fluent::BadgeSpec badge{ Rect(scale_, dip_w - kPadX - badge_w, rows.file_y + 2, badge_w, 18),
+                                badge_text, badge_kind };
+        if (badge_kind == fluent::BadgeKind::Accent && !high_contrast) {
+            badge.use_custom_colors = true;
+            badge.custom_background = dark_ ? HexColor(0x12344A) : HexColor(0xE1F0FC);
+            badge.custom_foreground = sky;
+        }
+        painter_.DrawBadge(badge);
     }
-    painter_.DrawBadge(badge);
     if (fading_completion) compositor_.Dc()->PopLayer();
 
-    const auto track = Rect(scale_, kPadX, kProgressY, dip_w - kPadX * 2.0f, 10);
+    const auto track = Rect(scale_, kPadX, rows.progress_y, dip_w - kPadX * 2.0f, 10);
     painter_.FillRoundedRect(track, ScaleDip(scale_, 5.0f),
         dark_ ? HexColor(0xFFFFFF, 0.10f) : HexColor(0x000000, 0.10f));
     const bool indeterminate = (emptying || deleting || scanning) && TransferStatisticsActive(status_)
@@ -1747,7 +1759,7 @@ void FileOperationWindow::Render(bool present) {
         }
     }
 
-    const auto stats = Rect(scale_, kPadX, kStatsY, dip_w - kPadX * 2.0f, kStatsH);
+    const auto stats = Rect(scale_, kPadX, rows.stats_y, dip_w - kPadX * 2.0f, kStatsH);
     painter_.FillRoundedRect(stats, ScaleDip(scale_, 12.0f), theme.surface_card);
     const bool byte_transfer = status_.type == ops::OpType::Copy
         || status_.type == ops::OpType::Move;
@@ -1758,7 +1770,6 @@ void FileOperationWindow::Render(bool present) {
         : paused ? l10n::Get(l10n::StringId::OpPaused).c_str()
         : waiting ? l10n::Get(l10n::StringId::OpWaiting).c_str()
         : scanning && (emptying || deleting) ? l10n::Get(l10n::StringId::OpPreparing)
-        : emptying ? l10n::Get(l10n::StringId::OpEmptying)
         : !byte_transfer ? l10n::Get(l10n::StringId::OpNoEstimate).c_str()
         : status_.eta_seconds == 0 ? l10n::Get(l10n::StringId::OpEstimating).c_str()
         : l10n::Get(l10n::StringId::OpApprox).c_str() + FormatDuration(status_.eta_seconds);
@@ -1788,32 +1799,32 @@ void FileOperationWindow::Render(bool present) {
         ? l10n::StringId::OpRemainingItems : l10n::StringId::OpRemainingSize);
     const D2D1_COLOR_F time_color = failed ? theme.danger : theme.text;
     const float column = (dip_w - 64.0f) / 3.0f;
-    painter_.DrawText(l10n::Get(l10n::StringId::OpRemainingTime).c_str(), Rect(scale_, 32, kStatsY + 6, column - 8, 18),
+    painter_.DrawText(l10n::Get(l10n::StringId::OpRemainingTime).c_str(), Rect(scale_, 32, rows.stats_y + 6, column - 8, 18),
                       compositor_.SmallFormat(), theme.text_secondary);
-    painter_.DrawText(remaining_label, Rect(scale_, 32 + column, kStatsY + 6, column - 8, 18),
+    painter_.DrawText(remaining_label, Rect(scale_, 32 + column, rows.stats_y + 6, column - 8, 18),
                       compositor_.SmallFormat(), theme.text_secondary);
-    painter_.DrawText(l10n::Get(l10n::StringId::OpCurrentSpeed).c_str(), Rect(scale_, 32 + 2 * column, kStatsY + 6, column - 8, 18),
+    painter_.DrawText(l10n::Get(l10n::StringId::OpCurrentSpeed).c_str(), Rect(scale_, 32 + 2 * column, rows.stats_y + 6, column - 8, 18),
                       compositor_.SmallFormat(), theme.text_secondary);
-    painter_.DrawText(time_text, Rect(scale_, 32, kStatsY + 26, column - 8, 24),
+    painter_.DrawText(time_text, Rect(scale_, 32, rows.stats_y + 26, column - 8, 24),
                       compositor_.TextFormat(), time_color);
-    painter_.DrawText(items_text, Rect(scale_, 32 + column, kStatsY + 26, column - 8, 24),
+    painter_.DrawText(items_text, Rect(scale_, 32 + column, rows.stats_y + 26, column - 8, 24),
                       compositor_.TextFormat(), theme.text);
-    painter_.DrawText(speed_text, Rect(scale_, 32 + 2 * column, kStatsY + 26, column - 8, 24),
+    painter_.DrawText(speed_text, Rect(scale_, 32 + 2 * column, rows.stats_y + 26, column - 8, 24),
                       compositor_.TextFormat(), sky);
 
     const bool show_details = detailed_ || disclosure_.Pending();
     if (show_details) {
-        compositor_.Dc()->PushAxisAlignedClip(D2D1::RectF(0, kDetailY * scale_, width,
-            std::max(kDetailY * scale_, height - (kFooterH + 12.0f) * scale_)), D2D1_ANTIALIAS_MODE_ALIASED);
+        compositor_.Dc()->PushAxisAlignedClip(D2D1::RectF(0, rows.detail_y * scale_, width,
+            std::max(rows.detail_y * scale_, height - (kFooterH + 12.0f) * scale_)), D2D1_ANTIALIAS_MODE_ALIASED);
     }
     if (show_details && failed) {
-        const auto box = Rect(scale_, kPadX, kDetailY, dip_w - kPadX * 2.0f,
-            std::max(kGraphBlockH, height / scale_ - kFooterH - kDetailY - 12.0f));
+        const auto box = Rect(scale_, kPadX, rows.detail_y, dip_w - kPadX * 2.0f,
+            std::max(kGraphBlockH, height / scale_ - kFooterH - rows.detail_y - 12.0f));
         painter_.FillRoundedRect(box, ScaleDip(scale_, 12.0f), theme.surface_card);
-        painter_.DrawText(l10n::Get(l10n::StringId::OpErrorDetails), Rect(scale_, 32, kDetailY + 12, dip_w - 64, 20),
+        painter_.DrawText(l10n::Get(l10n::StringId::OpErrorDetails), Rect(scale_, 32, rows.detail_y + 12, dip_w - 64, 20),
                           compositor_.HeaderFormat(), theme.text);
-        const auto text_bounds = D2D1::RectF(32 * scale_, kDetailTextY * scale_,
-            width - 32 * scale_, std::max(kDetailTextY * scale_, height - (kFooterH + 24.0f) * scale_));
+        const auto text_bounds = D2D1::RectF(32 * scale_, rows.detail_text_y * scale_,
+            width - 32 * scale_, std::max(rows.detail_text_y * scale_, height - (kFooterH + 24.0f) * scale_));
 #ifdef PULSE_UI_TEST_HOOKS
         progress_inspection_.failure_text = text_bounds;
 #endif
@@ -1840,19 +1851,19 @@ void FileOperationWindow::Render(bool present) {
             painter_.DrawScrollbar(scrollbar);
         }
     } else if (show_details) {
-        const auto card = Rect(scale_, kPadX, kDetailY, dip_w - kPadX * 2.0f, 140);
+        const auto card = Rect(scale_, kPadX, rows.detail_y, dip_w - kPadX * 2.0f, 140);
         painter_.FillRoundedRect(card, ScaleDip(scale_, 12.0f), theme.surface_card);
         painter_.StrokeRoundedRect(card, ScaleDip(scale_, 12.0f), theme.stroke_card);
-        painter_.DrawGlyph(L"\xE8F1", Rect(scale_, 30, kDetailY + 8, 14, 14), sky);
-        painter_.DrawText(l10n::Get(l10n::StringId::OpSpeedHistory).c_str(), Rect(scale_, 48, kDetailY + 6, 220, 18),
+        painter_.DrawGlyph(L"\xE8F1", Rect(scale_, 30, rows.detail_y + 8, 14, 14), sky);
+        painter_.DrawText(l10n::Get(l10n::StringId::OpSpeedHistory).c_str(), Rect(scale_, 48, rows.detail_y + 6, 220, 18),
                           compositor_.SmallFormat(), theme.text_secondary);
         const std::wstring peak = l10n::Get(l10n::StringId::OpPeak)
             + (options_.estimated_bytes ? l10n::Get(l10n::StringId::OpApprox) : L"") + pulse::format::ByteSize(
             static_cast<uint64_t>(status_.peak_bytes_per_second)) + L"/s";
-        painter_.DrawText(peak, Rect(scale_, 280, kDetailY + 6, 156, 18),
+        painter_.DrawText(peak, Rect(scale_, 280, rows.detail_y + 6, 156, 18),
                           compositor_.SmallFormat(), theme.text_secondary,
                           fluent::HorizontalAlignment::Right);
-        const auto plot = Rect(scale_, 30, kDetailY + 28, dip_w - kPadX * 2.0f - 20.0f, 100);
+        const auto plot = Rect(scale_, 30, rows.detail_y + 28, dip_w - kPadX * 2.0f - 20.0f, 100);
 #ifdef PULSE_UI_TEST_HOOKS
         progress_inspection_.speed_plot = plot;
 #endif
@@ -2001,7 +2012,7 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
                 std::max(ScaleDip(scale_, 80.0f), painter_.MeasureButtonWidth(labels.pause)) + ScaleDip(scale_, 8.0f) : 0.0f);
         info->ptMinTrackSize = {static_cast<LONG>(std::ceil(std::max(ScaleDip(scale_, kDlgW),
             controls + ScaleDip(scale_, 2 * kPadX + 8)))),
-            static_cast<LONG>(std::ceil(ScaleDip(scale_, kCollapsedH + (detailed_ && !disclosure_.Pending() ? kGraphBlockH : 0.0f))))};
+            static_cast<LONG>(std::ceil(ScaleDip(scale_, TransferRows(status_.type).collapsed_height + (detailed_ && !disclosure_.Pending() ? kGraphBlockH : 0.0f))))};
         return 0;
     }
     case WM_NCHITTEST: {
@@ -2025,7 +2036,7 @@ LRESULT FileOperationWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM l
         if (wparam != SIZE_MINIMIZED && disclosure_.Pending() && !disclosure_frames_.Request(hwnd_))
             TickDisclosure(false);
         if (wparam != SIZE_MINIMIZED && !disclosure_.Pending() && detailed_ && status_.phase == ops::OpPhase::Failed &&
-            static_cast<float>(HIWORD(lparam)) < kCollapsedH * scale_ + DetailBlockHeight())
+            static_cast<float>(HIWORD(lparam)) < TransferRows(status_.type).collapsed_height * scale_ + DetailBlockHeight())
             ResizeForDetails(false);
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;

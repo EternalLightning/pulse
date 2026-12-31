@@ -938,7 +938,7 @@ private:
             StartLoad(directory_, PickerNavigation::Navigate, SUCCEEDED(result) ? std::move(operation_reveal_) : std::wstring{}, renamed);
         operation_reveal_.clear();
         if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_CANCELLED))
-            notice_ = Get(StringId::OpFailed) + std::wstring(L" · ") + format::FileOperationErrorText(result);
+            notice_ = Get(StringId::OpFailed) + l10n::Pick(L"。", L". ") + format::FileOperationErrorText(result);
         UpdateClipboard();
     }
 

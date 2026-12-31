@@ -868,7 +868,7 @@ BEGIN
     IDS_SYNC_NEWER_BOTH_WAYS                                         "Sync newer files both ways…"
     IDS_SYNC_LEFT_ARROW_RIGHT                                        "L → R"
     IDS_SYNC_RIGHT_ARROW_LEFT                                        "R → L"
-    IDS_SYNC_COPY_FOLDER_FORMAT                                      "%ls  Add folder %ls  ·  Items inside %llu"
+    IDS_SYNC_COPY_FOLDER_FORMAT                                      "%ls  Add folder %ls (%llu inside)"
     IDS_SYNC_CONFLICT_FILE_FORMAT                                    "%ls  File differs %ls"
     IDS_SYNC_COPY_FILE_FORMAT                                        "%ls  Add file %ls"
     IDS_SYNC_SKIP_LINK_FORMAT                                        "Skip link or folder containing a link %ls"

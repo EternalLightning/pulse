@@ -48,6 +48,29 @@ int main(int argc, char** argv) {
         std::cout << (ok ? "[PASS] " : "[FAIL] ") << name << std::endl;
         if (!ok) ++failed;
     };
+    if (argc == 2 && std::string_view(argv[1]) == "--native-paths-only") {
+        const auto root = std::filesystem::absolute(std::filesystem::path(L"bench_data") /
+            (L"cloud-paths-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())));
+        std::filesystem::create_directories(root);
+        const auto file = root / L"payload.txt";
+        std::ofstream(file) << "test";
+        const auto mixed = LR"(\\?\)" + root.wstring() + L"/payload.txt";
+        std::atomic_bool cancel{false};
+        uint64_t bytes = 0;
+        check(fs::HydrateByReading(mixed, cancel, [&](uint64_t n) { bytes = n; }, nullptr) ==
+            fs::HydrateResult::Done && bytes == 4, "cloud read accepts mixed extended paths");
+        fs::CloudPinApi api;
+        api.set_attributes = [](LPCWSTR path, DWORD) -> BOOL { return !wcschr(path, L'/'); };
+        const auto result = fs::ApplyCloudPin({mixed}, fs::CloudPinAction::Keep, &cancel, api);
+        check(result.changed == 1 && !result.failed, "pin probe and attribute write use the same native path");
+        const auto folder = LR"(\\?\)" + root.wstring() + L"/";
+        const auto recursive = fs::ApplyCloudPin({folder}, fs::CloudPinAction::Keep, &cancel, api);
+        check(recursive.visited == 2 && recursive.changed == 2 && !recursive.failed,
+            "pin traversal normalizes the folder wildcard and child paths");
+        std::filesystem::remove(file);
+        std::filesystem::remove(root);
+        return failed ? 1 : 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--sync-probe-only") {
         bench::CloudProbeAccessCases(check);
         return failed ? 1 : 0;

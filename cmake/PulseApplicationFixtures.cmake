@@ -35,6 +35,9 @@ if(PULSE_BUILD_ARCHITECTURE_FIXTURES)
         src/bench/content_refresh_test.cpp)
     add_executable(pulse_titlebar_layout_test
         src/bench/titlebar_layout_test.cpp)
+    add_executable(tab_close_interaction_test EXCLUDE_FROM_ALL
+        src/bench/tab_close_interaction_test.cpp)
+    pulse_use_application_objects(tab_close_interaction_test)
     add_executable(pulse_permission_operation_prompt_ui_test
         src/bench/permission_operation_prompt_ui_test.cpp)
     add_executable(pulse_pane_animation_application_test

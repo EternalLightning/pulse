@@ -3,6 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
+#include "../common/native_path.h"
 #include "cloud_pin.h"
 
 #include "cloud_state.h"
@@ -14,11 +15,8 @@ constexpr DWORD kSettable = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FI
                             FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_OFFLINE |
                             FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | kAttrPinned | kAttrUnpinned;
 
-// \\?\ form for paths past MAX_PATH; UNC and already-prefixed paths kept right.
 std::wstring Extended(const std::wstring& path) {
-    if (path.size() < MAX_PATH - 12 || path.rfind(L"\\\\?\\", 0) == 0) return path;
-    if (path.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + path.substr(2);
-    return L"\\\\?\\" + path;
+    return path.size() < MAX_PATH - 12 ? path : pulse::path::ExtendedAbsolutePath(path);
 }
 
 struct Item {
@@ -96,7 +94,7 @@ CloudPinResult ApplyCloudPin(const std::vector<std::wstring>& paths, CloudPinAct
     for (const auto& raw : paths) {
         if (Cancelled(cancel)) { result.cancelled = true; return result; }
         std::wstring path = raw;
-        while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
+        pulse::path::NormalizeDirectorySeparators(path);
         Item item;
         if (!Probe(path, item, api)) { Failed(result, GetLastError(), path); continue; }
         if (Foreign(item)) continue;
@@ -104,10 +102,11 @@ CloudPinResult ApplyCloudPin(const std::vector<std::wstring>& paths, CloudPinAct
         if (Enter(item, action)) folders.push_back(std::move(path));
         while (!folders.empty()) {
             if (Cancelled(cancel)) { result.cancelled = true; return result; }
-            const std::wstring folder = std::move(folders.back());
+            std::wstring folder = std::move(folders.back());
             folders.pop_back();
+            if (!folder.ends_with(L'\\')) folder.push_back(L'\\');
             WIN32_FIND_DATAW data{};
-            const HANDLE find = api.first(Extended(folder + L"\\*").c_str(), FindExInfoBasic, &data,
+            const HANDLE find = api.first(Extended(folder + L"*").c_str(), FindExInfoBasic, &data,
                                                  FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
             if (find == INVALID_HANDLE_VALUE) {
                 const DWORD error = GetLastError();
@@ -123,7 +122,7 @@ CloudPinResult ApplyCloudPin(const std::vector<std::wstring>& paths, CloudPinAct
                     (data.cFileName[1] == 0 || (data.cFileName[1] == L'.' && data.cFileName[2] == 0)))
                     continue;
                 Item child;
-                child.path = folder + L"\\" + data.cFileName;
+                child.path = folder + data.cFileName;
                 child.attrs = data.dwFileAttributes;
                 child.tag = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? data.dwReserved0 : 0;
                 if (Foreign(child)) continue;

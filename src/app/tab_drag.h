@@ -6,11 +6,14 @@
 #pragma once
 
 #include <windows.h>
+#include <cstdint>
+#include <memory>
 #include <vector>
+#include "tab_transfer.h"
+#include "../ui/binary_transition.h"
 
 namespace pulse {
-struct AppState;
-namespace app { struct LayoutTab; }
+struct TabDragGeometry;
 namespace ui { struct WindowViewModel; }
 
 struct TabDrag {
@@ -20,25 +23,21 @@ struct TabDrag {
     int group_id = 0;
     int index = -1;
     POINT press{};
-    int last_x = 0;
-    float press_left = 0, left = 0;
-    float flow_left = 0, flow_right = 0;
-    float slot_width = 0, pitch = 0;
-    float chip_width = 0; // A collapsed group occupies the chip plus its gap.
-    int run_start = 0, run_length = 1;
-    std::vector<int> order; // Display position to original window tab index.
-
     const app::LayoutTab* source = nullptr;
-    const app::LayoutTab* split_target = nullptr;
-    int split_index = -1;
-    bool stacked = false;
-    POINT split_point{};
-
-    int Position() const;
+    std::vector<const app::LayoutTab*> order;
+    int run_length = 1;
+    POINT point{};
+    TabDrop drop;
+    int candidate = -1;
+    uint64_t due = 0;
+    ui::BinaryTransition lift;
+    std::shared_ptr<TabDragGeometry> geometry;
 };
 
 void FillTabStripView(const AppState& s, ui::WindowViewModel& vm);
+void FillTabDragFeedback(const AppState& s, ui::WindowViewModel& vm);
 bool UpdateTabDrag(AppState& s, int x, int y);
+bool TickTabDrag(AppState& s, uint64_t now);
 void CommitTabDrag(AppState& s);
 void CancelTabDrag(AppState& s);
 }

@@ -9,6 +9,20 @@
 
 namespace pulse {
 struct AppState;
+namespace app { struct LayoutTab; }
+
+enum class TabDropKind { Cancel, Insert, JoinGroup, Split, Detach, Transfer, JoinPanes };
+struct TabDrop {
+    TabDropKind kind = TabDropKind::Cancel;
+    int index = -1; // insertion boundary or split target in the original strip
+    int group = 0;
+    float line = -1;
+    HWND window = nullptr;
+    const app::LayoutTab* target = nullptr;
+};
+TabDrop ResolveExternalTabDrop(AppState& source, size_t index, POINT screen_point);
+bool CommitExternalTabDrop(AppState& source, size_t index, POINT screen_point, const TabDrop& drop);
+
 
 bool IsWindowTransferDesktopSurface(HWND hwnd);
 // A covered point has a real top-level window above the desktop, even when

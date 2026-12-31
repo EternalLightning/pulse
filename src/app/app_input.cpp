@@ -372,24 +372,39 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
     D2D1_RECT_F rect = D2D1::RectF(0, 0, (float)s.compositor.Width(), (float)s.compositor.Height());
     ui::HitTestResult hit = s.renderer.HitTest(vm, rect, (float)pt.x, (float)pt.y);
 
-    if (hit.region == ui::HitTestResult::Tab && !s.exit_requested &&
+    const bool on_tab = hit.region == ui::HitTestResult::Tab || hit.region == ui::HitTestResult::TabClose;
+    // OLE stops its hover session before Drop. Resolve the same folder on release,
+    // but never arm a new switch or let an expired hover change the destination.
+    if (on_tab && !s.exit_requested &&
         (s.dropTarget ? s.dropTarget->HasActiveDrag() : allowed && (virtual_files || !sources.empty()))) {
-        s.springRow = -1;
-        s.springStart = 0;
         UpdateDragHoverTab(s, hit.index, key_state);
-        InvalidateRect(s.hwnd, nullptr, FALSE);
-        return DROPEFFECT_NONE;
+    } else {
+        CancelDragHoverTab(s);
     }
-    CancelDragHoverTab(s);
     if (virtual_files && !(allowed & DROPEFFECT_COPY)) return DROPEFFECT_NONE;
 
-    app::Pane* hitPane = PaneAtSlot(s, hit.pane_index);
+    app::Pane* hitPane = on_tab ? nullptr : PaneAtSlot(s, hit.pane_index);
     app::Tab* tab = hitPane ? hitPane->ActiveTab() : ActiveTab(s);
+    if (on_tab) {
+        s.springRow = -1;
+        s.springStart = 0;
+        const auto index = static_cast<size_t>(hit.index);
+        tab = index < s.window_tabs.items.size() ? s.window_tabs.items[index]->ActiveFolder() : nullptr;
+        if (s.exit_requested || !tab || tab->current_path.empty() || fs::IsVirtualPath(tab->current_path) ||
+            tab->net_readonly || tab->listing_failed) {
+            InvalidateRect(s.hwnd, nullptr, FALSE);
+            return DROPEFFECT_NONE;
+        }
+    }
     if (!tab) return DROPEFFECT_NONE;
 
     std::wstring destName;
     std::wstring row_path;
-    if (hit.region == ui::HitTestResult::ColumnStripRow ||
+    if (on_tab) {
+        s.dropDestDir = tab->current_path;
+        destName = BaseName(s.dropDestDir);
+        if (destName.empty()) destName = s.dropDestDir;
+    } else if (hit.region == ui::HitTestResult::ColumnStripRow ||
         hit.region == ui::HitTestResult::ColumnStripBlank) {
         if (hit.region == ui::HitTestResult::ColumnStripBlank || hit.index >= 0)
             s.dropDestDir = ColumnStripDropDirectory(*tab, hit.sub_index,
@@ -513,7 +528,7 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
             if (choices) *choices = available;
             effect = ui::ComputeDropEffect(key_state, false, available, preferred);
         } else if (virtual_files) {
-            effect = allowed & DROPEFFECT_COPY;
+            if (s.dropSidebar >= 0 || !tab->net_readonly) effect = allowed & DROPEFFECT_COPY;
         } else if (!ask) {
             effect = FileDropEffect(s, sources, s.dropDestDir, key_state, allowed, preferred);
             if (IsRedundantFileDrop(sources, s.dropDestDir, row_path, effect)) effect = DROPEFFECT_NONE;
@@ -540,7 +555,7 @@ static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>&
             return DROPEFFECT_NONE;
         }
     }
-    s.dropBadge = ask ? l10n::Pick(L"选择操作 · ", L"Choose action · ") + destName :
+    s.dropBadge = ask ? l10n::Pick(L"选择操作（", L"Choose action (") + destName + l10n::Pick(L"）", L")") :
         (effect == DROPEFFECT_LINK ? l10n::Get(l10n::StringId::DropLink).c_str() :
         effect == DROPEFFECT_MOVE ? l10n::Get(l10n::StringId::DropMove).c_str() :
         l10n::Get(l10n::StringId::DropCopy).c_str()) + destName;
@@ -560,12 +575,9 @@ std::wstring ResolveVirtualDropTarget(AppState& s, POINT pt, DWORD key_state,
     // Shift/Alt can be required for hover even while virtual-file copying is unavailable.
     if ((allowed & DROPEFFECT_COPY) || (s.dropTarget && s.dropTarget->HasActiveDrag())) {
         const DWORD effect = ResolveDropTargetImpl(s, {}, pt, key_state, allowed, preferred, true);
-        if (s.dragHoverTab.due) return {};
-        const auto* pane = s.dropSidebar >= 0 ? nullptr : PaneAtSlot(s, s.dropPaneIndex);
-        const auto* tab = pane ? pane->ActiveTab() : nullptr;
+        if (s.dragHoverTab.due && !effect) return {};
         if (effect == DROPEFFECT_COPY && !s.dropTray && !s.dropHeader &&
-            !s.dropDestDir.empty() && !fs::IsVirtualPath(s.dropDestDir) &&
-            (!tab || !tab->net_readonly)) return s.dropDestDir;
+            !s.dropDestDir.empty() && !fs::IsVirtualPath(s.dropDestDir)) return s.dropDestDir;
     }
     ClearDropFeedback(s);
     return {};
@@ -986,6 +998,8 @@ void ResetPaneDrag(AppState& s) {
     s.paneDragLayoutIndex = s.paneDragPaneIndex = -1;
 }
 
+} // namespace
+
 bool CancelWindowTransferDrag(AppState& s) {
     if (!s.tabDrag.pending && !s.tabDrag.active && !s.paneDragPending && !s.paneDragging) return false;
     ResetPaneDrag(s);
@@ -995,6 +1009,7 @@ bool CancelWindowTransferDrag(AppState& s) {
     return true;
 }
 
+namespace {
 // ---- Sidebar section header drag: reorders the sections ---------------------
 // The order lives in AppState::sidebarOrder (logical ids); the masks stay keyed
 // by id, so a reorder never shuffles what is hidden or folded.
@@ -1341,6 +1356,18 @@ bool TickSidebarFolds(AppState& s, ULONGLONG now) {
     return active;
 }
 
+void CancelTabClosePress(AppState& s) {
+    if (!s.tabClosePressed) return;
+    s.tabClosePressed = nullptr;
+    if (GetCapture() == s.hwnd) ReleaseCapture();
+}
+
+static const app::LayoutTab* TabCloseTarget(const AppState& s, const ui::HitTestResult& hit) {
+    if (hit.region != ui::HitTestResult::TabClose || hit.index < 0 ||
+        static_cast<size_t>(hit.index) >= s.window_tabs.items.size()) return nullptr;
+    return s.window_tabs.items[static_cast<size_t>(hit.index)].get();
+}
+
 static bool MiddleClickMoved(const AppState::MiddleClick& click, POINT point) {
     return std::abs(point.x - click.start.x) >= GetSystemMetrics(SM_CXDRAG) ||
            std::abs(point.y - click.start.y) >= GetSystemMetrics(SM_CYDRAG);
@@ -1597,11 +1624,11 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         }
 
         if (s->tabDrag.pending) {
-            if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
-                s->tabDrag = {};
+            if ((wParam & MK_LBUTTON) == 0) {
+                CancelTabDrag(*s);
+                InvalidateRect(hwnd, nullptr, FALSE);
                 if (GetCapture() == hwnd) ReleaseCapture();
             } else if (UpdateTabDrag(*s, mx, my)) {
-                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             } else if (!s->tabDrag.pending) {
                 if (GetCapture() == hwnd) ReleaseCapture();
@@ -1873,6 +1900,9 @@ LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         const ui::WindowViewModel& vm = HitTestVm(*s);
         D2D1_RECT_F rect = D2D1::RectF(0, 0, (float)s->compositor.Width(), (float)s->compositor.Height());
         ui::HitTestResult hit = s->renderer.HitTest(vm, rect, (float)mx, (float)my);
+        if (s->tabClosePressed && (!(wParam & MK_LBUTTON) || TabCloseTarget(*s, hit) != s->tabClosePressed)) {
+            CancelTabClosePress(*s);
+        }
         if (UpdateHoverFromHit(*s, hit, POINT{mx, my})) {
             if (hit.region == ui::HitTestResult::SidebarItem && fs::IsUncPath(hit.path))
                 RequestUncProbe(*s, hit.path);
@@ -1893,6 +1923,7 @@ LRESULT HandleMouseLeave(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         (void)wParam;
         (void)lParam;
         if (s) {
+            CancelTabClosePress(*s);
             s->mouseLeaveTracked = false;
             s->scrollbarHovered = false;
             s->hoverRow = -1;
@@ -2166,9 +2197,9 @@ LRESULT HandleLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARA
             SwitchTab(*s, hit.index);
             s->tabDrag = {.pending = true, .index = hit.index, .press = {mx, my}, .source = source};
             SetCapture(hwnd);
-        } else if (hit.region == ui::HitTestResult::TabClose && hit.index >= 0) {
-            CloseLayoutTab(*s, static_cast<size_t>(hit.index));
-            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (const auto* close_target = TabCloseTarget(*s, hit)) {
+            SetCapture(hwnd);
+            if (GetCapture() == hwnd) s->tabClosePressed = close_target;
         } else if (hit.region == ui::HitTestResult::HomeButton) {
             NavigateTo(*s, app::MakeHomePath());
         } else if (hit.region == ui::HitTestResult::HomeNetworkSettings) {
@@ -2720,6 +2751,19 @@ LRESULT HandleLButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         (void)msg;
         (void)wParam;
         if (s) {
+            if (const auto* pressed = std::exchange(s->tabClosePressed, nullptr)) {
+                if (GetCapture() != hwnd) return 0;
+                ReleaseCapture();
+                const auto rect = D2D1::RectF(0, 0, static_cast<float>(s->compositor.Width()),
+                    static_cast<float>(s->compositor.Height()));
+                const auto hit = s->renderer.HitTest(BuildVm(*s, false), rect,
+                    static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)));
+                if (TabCloseTarget(*s, hit) == pressed) {
+                    CloseLayoutTab(*s, static_cast<size_t>(hit.index));
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (s->columnResize.drag.Active()) {
                 // The release can arrive before the last mouse move.
                 MoveColumnResize(*s, static_cast<float>(GET_X_LPARAM(lParam)));
@@ -2866,17 +2910,16 @@ LRESULT HandleLButtonUp(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             const auto& drag = s->tabDrag;
             if (drag.pending || drag.active) {
                 if (drag.active) {
-                    POINT screen{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                    if (!drag.split_target || drag.split_point.x != screen.x || drag.split_point.y != screen.y)
-                        UpdateTabDrag(*s, screen.x, screen.y);
-                    const bool transferred = drag.active && !drag.from_chip && drag.index >= 0 && ClientToScreen(hwnd, &screen) &&
-                        TryTransferLayoutTabAtScreenPoint(*s, static_cast<size_t>(drag.index), screen);
-                    if (drag.active && !transferred) CommitTabDrag(*s);
+                    const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    if (point.x != drag.point.x || point.y != drag.point.y)
+                        UpdateTabDrag(*s, point.x, point.y);
+                    if (drag.active) CommitTabDrag(*s);
                 } else if (drag.from_chip && drag.group_id != 0) {
                     s->tabs.ToggleGroupCollapse(s->window_tabs, drag.group_id);
                     BindCurrentLayout(*s);
                 }
                 s->tabDrag = {};
+                s->hitTestVmValid = false;
                 if (GetCapture() == hwnd) ReleaseCapture();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
@@ -2980,6 +3023,7 @@ LRESULT HandleCaptureChanged(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LP
         (void)lParam;
         if (s) {
             s->middleClick.reset();
+            s->tabClosePressed = nullptr;
             if (EndDetailsPanelResize(*s)) InvalidateRect(hwnd, nullptr, FALSE);
             CancelSettingsPointer(*s);
             SysCtxPreviewDragCancel(*s);

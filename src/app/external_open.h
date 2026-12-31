@@ -5,6 +5,8 @@
 
 #pragma once
 #include "app_prefs.h"
+#include <windows.h>
+#include <optional>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -16,6 +18,7 @@ struct ResolvedOpenTarget {
     std::wstring file_path;
     std::wstring file_leaf;
     bool this_pc = false;
+    std::optional<POINT> detach_point;
 };
 
 ResolvedOpenTarget ResolveOpenTarget(std::wstring path);

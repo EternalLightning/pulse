@@ -9,6 +9,8 @@
 #include "ui_renderer_internal.h"
 #include "../common/localization.h"
 
+#include <optional>
+
 namespace pulse::ui {
 void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme) {
     using I = l10n::StringId;
@@ -29,7 +31,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
         const bool inline_control = right < r.right-60*scale_;
         const float text_height = (24.0f + (desc.empty() ? 0.0f : 1.0f+description_height))*scale_;
         const float top = inline_control ? (r.top+r.bottom-text_height)*0.5f : r.top+10*scale_;
-        const float icon_top = inline_control ? (r.top+r.bottom-24*scale_)*0.5f : r.top+17*scale_;
+        const float icon_top = inline_control ? (r.top+r.bottom-24*scale_)*0.5f : top + (desc.empty() ? 0 : 7 * scale_);
         DrawIconText(r.left+16*scale_,icon_top,24*scale_,24*scale_,icon,L"",theme.text_secondary,0.85f);
         text(title,D2D1::RectF(r.left+54*scale_,top,right,top+24*scale_));
         if(!desc.empty()) {
@@ -47,7 +49,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
             }
         }
     };
-    auto toggle=[&](D2D1_RECT_F r,I title,I desc,const wchar_t* icon,bool on,int hit) {
+    auto toggle=[&](D2D1_RECT_F r,I title,std::optional<I> desc,const wchar_t* icon,bool on,int hit) {
         if(IsHovered(vm,H::SettingsToggle,hit)) {
             if (IsHighContrast()) painter_.StrokeRoundedRect(r, 8*scale_, theme.stroke_card);
             else {
@@ -55,7 +57,8 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
                 FillRoundedRect(dc,brFillHover_.get(),r.left+2*scale_,r.top+2*scale_,r.right-r.left-4*scale_,r.bottom-r.top-4*scale_,6*scale_);
             }
         }
-        const auto bounds=SettingsToggleBounds(r,l10n::Get(desc),scale_,&painter_);
+        const std::wstring_view caption = desc ? std::wstring_view(l10n::Get(*desc)) : std::wstring_view{};
+        const auto bounds=SettingsToggleBounds(r,caption,scale_,&painter_);
         DrawIconText(bounds.icon.left,bounds.icon.top,bounds.icon.right-bounds.icon.left,
             bounds.icon.bottom-bounds.icon.top,icon,L"",theme.text_secondary,0.85f);
         const auto& heading=l10n::Get(title);
@@ -63,7 +66,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
             return MeasureTextWidth(compositor_->DwriteFactory(),compositor_->TextFormat(),value);
         });
         painter_.DrawText(fitted,bounds.title,compositor_->TextFormat(),theme.text);
-        painter_.DrawWrappedCaption(l10n::Get(desc),D2D1::Point2F(bounds.description.left,bounds.description.top),
+        if (!caption.empty()) painter_.DrawWrappedCaption(caption,D2D1::Point2F(bounds.description.left,bounds.description.top),
             bounds.description.right-bounds.description.left,theme.text_secondary);
         // Busy is enforced in HitTest/controller, not by recoloring every sibling
         // switch. Its geometry and checked appearance stay stable until result.
@@ -125,7 +128,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
         };
         if (vm.settings_page == 0) {
             const bool small_theme = lay.theme_tile[0].left < lay.theme_row.left + 100 * scale_;
-            label(lay.theme_row, l10n::Get(I::SettingsTheme), small_theme ? L"" : l10n::Get(I::SettingsThemeDesc),
+            label(lay.theme_row, l10n::Get(I::SettingsTheme), L"",
                   L"\xE790", small_theme ? lay.theme_row.right - 16 * scale_ : lay.theme_tile[0].left - 12 * scale_);
             const I theme_names[] = {I::SettingsThemeLight, I::SettingsThemeDark, I::SettingsThemeSystem};
             const int theme_values[] = {1, 2, 0};
@@ -162,15 +165,15 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
                                   compositor_->SmallFormat(), theme.text, fluent::HorizontalAlignment::Center);
             }
 
-            const bool narrow_accent = lay.accent_picker.left < lay.accent_card.left + 250 * scale_;
-            label(lay.accent_card, l10n::Get(I::SettingsThemeColor), l10n::Get(I::SettingsThemeColorDesc), L"\xE790",
+            const bool narrow_accent = lay.accent_card.right - lay.accent_card.left < 560 * scale_;
+            label(lay.accent_card, l10n::Get(I::SettingsThemeColor), L"", L"\xE790",
                   narrow_accent ? lay.accent_card.right - 16 * scale_ : lay.accent_picker.left - 12 * scale_);
             button(lay.accent_picker, L"#" + vm.settings_accent_hex, H::SettingsAccent, 0);
             button(lay.accent_system, l10n::Get(I::SettingsThemeSystem), H::SettingsAccent, 1, false, true,
                    vm.settings_accent_system ? L"\xE73E" : L"");
 
             const I effects[] = {I::EffectNone, I::EffectAcrylic, I::EffectMica, I::EffectMicaAlt};
-            label(lay.effect_card, l10n::Get(I::SettingsWindowEffect), l10n::Get(I::SettingsWindowEffectDesc),
+            label(lay.effect_card, l10n::Get(I::SettingsWindowEffect), L"",
                   L"\xE790", lay.effect_card.right - 16 * scale_);
             for (int i = 0; i < kWindowEffectCount; ++i) {
                 const auto r = lay.effect_row[i];
@@ -293,8 +296,8 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
                    0);
             const I blurs[] = {I::WallpaperBlurOff, I::WallpaperBlurLight, I::WallpaperBlurStrong};
             segmented(lay.wallpaper_blur_card, lay.wallpaper_blur_row, blurs, levels, vm.wallpaper_blur,
-                      H::SettingsWallpaperBlur, I::SettingsWallpaperBlur, l10n::Get(I::SettingsWallpaperBlurDesc));
-            dropdown(lay.language_card, lay.language_choice, I::SettingsLanguage, l10n::Get(I::SettingsLanguageDesc),
+                      H::SettingsWallpaperBlur, I::SettingsWallpaperBlur, L"");
+            dropdown(lay.language_card, lay.language_choice, I::SettingsLanguage, L"",
                      l10n::Get(languages[vm.settings_language]), 1);
             const I text_render[] = {I::TextRenderAuto, I::TextRenderSharp, I::TextRenderSmooth};
             const int text_render_values[] = {0, 1, 2};
@@ -311,7 +314,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
         } else if (vm.settings_page == 6) {
             toggle(lay.blank_click_row, I::SettingsBlankClickBack, I::SettingsBlankClickBackDesc, L"\xE72B",
                    vm.settings_blank_click_go_back, 7);
-            toggle(lay.hidden_files_row, I::SettingsShowHidden, I::SettingsShowHiddenDesc, L"\xE890",
+            toggle(lay.hidden_files_row, I::SettingsShowHidden, std::nullopt, L"\xE890",
                    vm.settings_show_hidden_files, 5);
             // Hidden + system entries: File Explorer keeps these behind a second option.
             toggle(lay.protected_files_row, I::SettingsShowProtected, I::SettingsShowProtectedDesc, L"\xE72E",
@@ -319,7 +322,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
             const I density[] = {I::SettingsDensityCompact, I::SettingsDensityStandard, I::SettingsDensityRoomy};
             const int heights[] = {28, 34, 40};
             segmented(lay.density_card, lay.density_row, density, heights, vm.settings_row_height, H::SettingsDensity,
-                      I::SettingsRowHeight, l10n::Get(I::SettingsRowHeightDesc));
+                      I::SettingsRowHeight, L"");
             toggle(lay.list_style_row[0], I::ListSmartDate, I::ListSmartDateDesc, L"\xE787",
                    vm.settings_list_smart_date, 17);
             toggle(lay.list_style_row[1], I::ListZebraRows, I::ListZebraRowsDesc, L"\xE8FD",
@@ -349,7 +352,7 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
 
             const I external_modes[] = {I::ExternalOpenReuse, I::ExternalOpenTab, I::ExternalOpenWindow};
             dropdown(lay.external_open_card, lay.external_open_choice, I::SettingsExternalOpen,
-                     l10n::Get(I::SettingsExternalOpenDesc),
+                     L"",
                      l10n::Get(external_modes[std::clamp(vm.settings_external_open_mode, 0, 2)]), 2);
             toggle(lay.vertical_tabs_row, I::VerticalTabs, I::VerticalTabsDesc, L"\xE8FD", vm.vertical_tabs, 49);
             toggle(lay.pinned_names_row, I::PinnedNames, I::PinnedNamesDesc, L"\xE718", vm.show_pinned_tab_names, 6);

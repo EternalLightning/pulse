@@ -281,7 +281,6 @@ void LoadArchiveView(AppState& s, app::Tab& tab, bool refresh) {
                     for (auto& item : listing.entries) {
                         if (cancel->load()) return;
                         if (!ops::IsSafeArchiveMember(item.path)) continue;
-                        std::replace(item.path.begin(), item.path.end(), L'\\', L'/');
                         if (item.encrypted) cache->encrypted.insert(item.path);
                         cache->entries.push_back(std::move(item));
                     }

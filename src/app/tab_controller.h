@@ -23,6 +23,8 @@ public:
         std::function<bool()> close_window_with_last_tab;
         std::function<void()> close_window;
         std::function<void()> will_change_tab_strip;
+        std::function<bool(size_t, size_t)> can_stack;
+        std::function<void(size_t, size_t)> stack;
     };
 
     explicit TabController(Callbacks callbacks = {}) : callbacks_(std::move(callbacks)) {}

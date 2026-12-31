@@ -558,7 +558,13 @@ int main(int argc, char* argv[]) {
                 if (scenario == 6) vm.pane.filter_error = L"Invalid filter: size:invalid";
                 const auto list = renderer.PaneListRect(vm.pane,
                     renderer.ContentRect(rect.right, rect.bottom));
-                const auto art = MakePaneEmptyLayout(list, scale, vm.pane.can_create ||
+                const auto folder_layout = MakeEmptyFolderLayout(list, scale, vm.pane.can_create && !recycle);
+                if (scenario == 0 || recycle)
+                    check(!folder_layout.show_message && (!folder_layout.show_action ||
+                        folder_layout.action.top == folder_layout.title.bottom + 14 * scale),
+                        "empty folders and recycle bin reserve no caption space");
+                const auto art = scenario == 0 || recycle ? folder_layout.art :
+                    MakePaneEmptyLayout(list, scale, vm.pane.can_create ||
                     vm.pane.listing_failed || !vm.pane.filter_text.empty(),
                     scenario == 4 ? 320.0f / 240.0f : 512.0f / 360.0f).art;
                 if (scenario <= 1 || filtered) {

@@ -11,6 +11,7 @@
 #include "../app/app_input.h"
 #include "../app/archive_navigation.h"
 #include "../app/tab_drag.h"
+#include "../app/app_visual_animation.h"
 #include "../app/tab_transfer.h"
 #include "../app/app_network_locations.h"
 #include "../app/network_locations.h"
@@ -229,12 +230,13 @@ bool CheckDropTransfers(pulse::AppState& s, POINT point) {
     };
     s.dropTarget = new ui::WindowDropTarget(s.hwnd, std::move(cb));
     ClientToScreen(s.hwnd, &point);
-    const POINTL screen{point.x, point.y};
+    POINTL screen{point.x, point.y};
+    app::Tab* drop_tab = nullptr;
     const auto transfer = [&](const wchar_t* name, const disk::path& target, const disk::path& source,
                               bool reverse, DWORD keys, DWORD expected) {
         const auto dest = target / name;
         disk::create_directory(dest);
-        ActiveTab(s)->current_path = fs::NormalizePath(dest.wstring());
+        (drop_tab ? drop_tab : ActiveTab(s))->current_path = fs::NormalizePath(dest.wstring());
         const auto first = source / L"first.txt";
         const auto second = local / L"second.txt";
         std::ofstream(first) << "first";
@@ -272,7 +274,8 @@ bool CheckDropTransfers(pulse::AppState& s, POINT point) {
         s.dropTarget->Drop(data, right ? 0 : keys, screen, &effect);
         if (timer) KillTimer(nullptr, timer);
         drop_command = 0;
-        const bool submitted = effect == expected && data->PerformedEffect() == expected;
+        const bool submitted = effect == expected && data->PerformedEffect() == expected &&
+            (!drop_tab || (ActiveTab(s) != drop_tab && !s.dragHoverTab.due));
         data->Release();
         const auto deadline = GetTickCount64() + 10000;
         if (right && (!menu_invoked || !submitted || !hover)) {
@@ -328,6 +331,22 @@ bool CheckDropTransfers(pulse::AppState& s, POINT point) {
     } else if (!n) {
         std::puts("[SKIP] set PULSE_TEST_DROP_DEST_ROOT to a fixture directory on a second volume for mixed transfers");
     }
+    if (ok) {
+        const auto original = s.window_tabs.active;
+        drop_tab = s.window_tabs.NewTab(local.wstring()).ActiveFolder();
+        s.window_tabs.SwitchTab(original);
+        BindCurrentLayout(s);
+        D2D1_RECT_F bounds{};
+        ok = s.renderer.TabItemRect(BuildVm(s, false), static_cast<float>(s.compositor.Width()),
+            static_cast<int>(s.window_tabs.items.size() - 1), &bounds);
+        POINT center{static_cast<LONG>((bounds.left + bounds.right) / 2),
+            static_cast<LONG>((bounds.top + bounds.bottom) / 2)};
+        ClientToScreen(s.hwnd, &center);
+        screen = {center.x, center.y};
+        if (ok) ok &= transfer(L"tab-same-volume", local, local, false, 0, DROPEFFECT_MOVE);
+        if (ok) ok &= transfer(L"tab-ctrl-copy", local, local, false, MK_CONTROL, DROPEFFECT_COPY);
+        if (ok && n) ok &= transfer(L"tab-cross-volume", root, local, false, 0, DROPEFFECT_COPY);
+    }
     s.dropTarget->Release();
     s.dropTarget = nullptr;
     s.shortcut_drop_mailbox->Close();
@@ -342,7 +361,7 @@ int CheckTabSplit(pulse::AppState& s) {
     using namespace pulse;
     auto& tabs = s.window_tabs;
     for (int i = 0; i < 3; ++i) tabs.NewTab(app::MakeHomePath());
-    const auto drag = [&](int from, int to, bool vertical, bool stacked, bool cancel) {
+    const auto drag = [&](int from, int to, bool vertical, bool cancel) {
         s.appPrefs.vertical_tabs = vertical;
         tabs.SwitchTab(from);
         BindCurrentLayout(s);
@@ -356,9 +375,8 @@ int CheckTabSplit(pulse::AppState& s) {
         if (!s.renderer.TabItemRect(vm, width, from, &a) || !s.renderer.TabItemRect(vm, width, to, &b))
             return false;
         const POINT start{static_cast<LONG>((a.left + a.right) / 2), static_cast<LONG>((a.top + a.bottom) / 2)};
-        const float offset = (stacked ? 32 : 6) * s.scale;
-        const int x = static_cast<int>(vertical ? b.right + offset : (b.left + b.right) / 2);
-        const int y = static_cast<int>(vertical ? (b.top + b.bottom) / 2 : b.bottom + offset);
+        const int x = static_cast<int>((b.left + b.right) / 2);
+        const int y = static_cast<int>((b.top + b.bottom) / 2);
         if (cancel) {
             HandleLButtonDown(&s, s.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(start.x, start.y));
             const bool armed = s.tabDrag.pending && s.tabDrag.source == tabs.items[from].get();
@@ -373,9 +391,24 @@ int CheckTabSplit(pulse::AppState& s) {
         }
         s.tabDrag = {.pending = true, .index = from, .press = start};
         UpdateTabDrag(s, x, y);
+        const auto due = s.tabDrag.due;
+        if (!due || s.tabDrag.candidate != to || s.tabDrag.drop.kind == TabDropKind::Split) {
+            std::printf("[FAIL] center %d -> %d at (%d,%d), candidate %d, kind %d\n",
+                from, to, x, y, s.tabDrag.candidate, static_cast<int>(s.tabDrag.drop.kind));
+            return false;
+        }
+        TickTabDrag(s, due - 1);
+        if (s.tabDrag.drop.kind == TabDropKind::Split) return false;
+        TickTabDrag(s, due);
+        UpdateTabDrag(s, x + 2, y - 2);
         const auto preview = BuildVm(s, false);
-        if (s.tabDrag.split_target != target || s.tabDrag.stacked != stacked || preview.drag_badge.empty()) {
-            std::printf("[FAIL] split preview (%d,%d) target=%d stacked=%d\n", x, y, s.tabDrag.split_index, s.tabDrag.stacked);
+        if (s.tabDrag.drop.target != target || preview.tab_split_target != to ||
+            preview.drag_badge != l10n::Pick(L"左右分栏", L"Split side by side") ||
+            preview.pane_slots.size() != 2 || !preview.pane_slots[1].focused ||
+            preview.pane_slots[0].rect.right >= preview.pane_slots[1].rect.left ||
+            tabs.items.size() != count || target->panes.size() != 1) {
+            std::printf("[FAIL] split preview (%d,%d) target=%d slots=%zu\n", x, y, preview.tab_split_target,
+                preview.pane_slots.size());
             return false;
         }
         const auto bounds = D2D1::RectF(0, 0, width, static_cast<float>(s.compositor.Height()));
@@ -388,17 +421,95 @@ int CheckTabSplit(pulse::AppState& s) {
             CancelTabDrag(s);
             return tabs.items.size() == count && s.pane == source && BuildVm(s, false).drag_badge.empty();
         }
-        CommitTabDrag(s);
-        return tabs.items.size() == count - 1 && tabs.Active() == target && target->panes.size() == 2 &&
+        HandleLButtonUp(&s, s.hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+        return !s.tabDrag.pending && !s.tabDrag.active && !s.tabDrag.due && tabs.items.size() == count - 1 && tabs.Active() == target && target->panes.size() == 2 &&
             target->panes[0].get() == original && target->panes[1].get() == source && s.pane == source &&
-            target->layout == (stacked ? app::LayoutPreset::TwoHorizontal : app::LayoutPreset::TwoVertical);
+            target->layout == app::LayoutPreset::TwoVertical;
     };
-    if (!drag(0, 3, false, false, true) || !drag(0, 3, false, false, false) ||
-        CanSplitLayoutTabs(s, 0, 2) || !drag(1, 0, true, true, false)) {
-        std::puts("[FAIL] tab split, cancellation or pane identity");
+    if (!drag(0, 3, false, true) || !drag(0, 3, false, false) ||
+        CanSplitLayoutTabs(s, 0, 2) || !drag(1, 0, false, false)) {
+        std::puts("[FAIL] consecutive horizontal merges, cancellation or pane identity");
         return 1;
     }
-    std::puts("[PASS] both tab orientations, cancellation, non-adjacent split, pane identity and nested split rejection");
+    for (int i = 0; i < 4; ++i) tabs.NewTab(app::MakeHomePath());
+    if (!drag(2, 3, true, false) || !drag(4, 3, true, false)) {
+        std::puts("[FAIL] consecutive vertical merges");
+        return 1;
+    }
+    auto* top = &tabs.NewTab(app::MakeHomePath());
+    auto* bottom = tabs.NewTab(app::MakeHomePath()).FocusedPane();
+    BindCurrentLayout(s);
+    if (!SplitLayoutTabs(s, 5, 4, true) || tabs.Active() != top ||
+        top->layout != app::LayoutPreset::TwoHorizontal || s.pane != bottom) {
+        std::puts("[FAIL] explicit stacked split");
+        return 1;
+    }
+    std::puts("[PASS] both tab orientations, consecutive merges, cancellation, non-adjacent split, pane identity, nested rejection and explicit stacked split");
+
+    s.appPrefs.vertical_tabs = false;
+    auto* first = tabs.items.front().get();
+    auto* last = tabs.items.back().get();
+    tabs.tab_groups.push_back({7, L"Project", 0x4466aa, false});
+    tabs.items[2]->tab_group = tabs.items[3]->tab_group = 7;
+    const auto begin = [&](int index, bool chip = false) {
+        tabs.SwitchTab(index);
+        BindCurrentLayout(s);
+        s.tabDrag = {.pending = true, .from_chip = chip, .group_id = chip ? 7 : 0,
+            .index = index, .press = {0, 0}, .source = tabs.Active()};
+    };
+    const auto geometry = [&] {
+        return s.renderer.ComputeTabStrip(BuildVm(s, false), static_cast<float>(s.compositor.Width()));
+    };
+    begin(0);
+    auto strip = geometry();
+    const int y = static_cast<int>(strip.y + strip.h / 2);
+    UpdateTabDrag(s, static_cast<int>(strip.Tab(4)->right - 3), y);
+    const bool jump = s.tabDrag.drop.index == 5 && tabs.items[0].get() == first;
+    float midway = 0;
+    if (s.renderer.MotionEnabled()) {
+        for (auto& pair : s.tabTracks) pair.second.t0 -= std::chrono::milliseconds(65);
+        TickVisualAnimations(s);
+        midway = s.tabOffsets.at(last);
+        if (midway >= 0 || midway <= -3 * s.scale / strip.pitch) {
+            std::puts("[FAIL] insertion did not pass through an intermediate position");
+            return 1;
+        }
+    }
+    UpdateTabDrag(s, static_cast<int>(strip.Tab(2)->right - 3), y);
+    const bool reverse = s.tabDrag.drop.index == 3 && s.tabDrag.drop.group == 7;
+    if (s.renderer.MotionEnabled()) {
+        const auto track = s.tabTracks.find(last);
+        if (track == s.tabTracks.end() || track->second.start != midway || track->second.end != 0) {
+            std::puts("[FAIL] reversing did not start at the visible position");
+            return 1;
+        }
+        for (auto& pair : s.tabTracks) pair.second.t0 -= std::chrono::milliseconds(200);
+        TickVisualAnimations(s);
+        if (s.tabOffsets.count(last) || !s.tabTracks.empty()) return 1;
+        std::puts("[PASS] intermediate slide, continuous reversal and idle convergence");
+    }
+    CommitTabDrag(s);
+    if (!jump || !reverse || tabs.items[2].get() != first || first->tab_group != 7 || tabs.Active() != first) {
+        std::puts("[FAIL] fast reversal and exact insertion inside a group");
+        return 1;
+    }
+    tabs.tab_groups.front().collapsed = true;
+    begin(4);
+    strip = geometry();
+    const auto* chip = strip.ChipById(7);
+    if (!chip || !UpdateTabDrag(s, static_cast<int>((chip->left + chip->right) / 2), y) ||
+        s.tabDrag.drop.kind != TabDropKind::JoinGroup) return 1;
+    CommitTabDrag(s);
+    if (last->tab_group != 7 || tabs.tab_groups.front().collapsed || tabs.Active() != last) return 1;
+    begin(1, true);
+    strip = geometry();
+    UpdateTabDrag(s, static_cast<int>(strip.Tab(0)->left + 2), y);
+    CommitTabDrag(s);
+    if (tabs.items[3].get() != last || tabs.items[4]->tab_group != 0 || tabs.items[0]->tab_group != 7) {
+        std::puts("[FAIL] group runs move intact");
+        return 1;
+    }
+    std::puts("[PASS] large pointer jump, reversal, insertion, collapsed group and whole-group move");
     return 0;
 }
 

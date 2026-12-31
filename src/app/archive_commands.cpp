@@ -356,7 +356,7 @@ void AppendArchiveFileCommands(std::vector<ui::FluentMenuItem>& items, const app
     });
     if (files_only && paths.size() == 1 && ops::IsArchivePath(paths.front())) {
         ui::FluentMenuItem archive;
-        archive.text = Pick(L"压缩包", L"Archive");
+        archive.text = Pick(L"解压", L"Extract");
         archive.glyph = L"\xE7B8";
         archive.children = {ArchiveMenuItem(CmdArchiveOpen), ArchiveMenuItem(CmdArchiveExtract),
             ArchiveMenuItem(CmdArchiveExtractHere), ArchiveMenuItem(CmdArchiveExtractFolder), ArchiveMenuItem(CmdArchiveTest)};

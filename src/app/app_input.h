@@ -8,6 +8,8 @@
 #include "app_runtime.h"
 
 namespace pulse {
+bool CancelWindowTransferDrag(AppState& s);
+void CancelTabClosePress(AppState& s);
 bool HandleBrowserNavigation(AppState& s, LPARAM command);
 bool HandleDetailsPreviewPointer(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT HandleMouseMove(AppState* s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);

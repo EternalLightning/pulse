@@ -920,7 +920,8 @@ void MainRenderer::DrawEntryIcon(const ListEntryView& entry, float x, float y, f
     else DrawFileIcon(x, y, size, theme);
 }
 void MainRenderer::DrawPane(const WindowViewModel& vm, const D2D1_RECT_F& rect, const Theme& theme) {
-    const auto tab_index = static_cast<size_t>(vm.active_tab);
+    // Use the surviving tab throughout preview and commit so the layout fades only once.
+    const auto tab_index = static_cast<size_t>(vm.tab_split_target >= 0 ? vm.tab_split_target : vm.active_tab);
     const void* owner = tab_index < vm.tabs.size() ? vm.tabs[tab_index].identity : nullptr;
     const bool split = vm.pane_slots.size() > 1;
     const bool tab_changed = owner != pane_layout_owner_;
@@ -1178,11 +1179,6 @@ void MainRenderer::DrawPaneEmptyState(const WindowViewModel& vm, const PaneViewM
     painter_.DrawText(pulse::l10n::Get(pane.is_recycle ? I::RecycleEmpty : I::FolderEmpty), layout.title,
                       compositor_->HeaderFormat(), theme.text,
                       fluent::HorizontalAlignment::Center);
-    if (layout.show_message) {
-        painter_.DrawText(pulse::l10n::Get(pane.is_recycle ? I::RecycleEmptyMessage : I::FolderEmptyMessage), layout.message,
-                          compositor_->SmallFormat(), theme.text_secondary,
-                          fluent::HorizontalAlignment::Center);
-    }
     if (layout.show_action) {
         auto label = l10n::Get(I::NewFolder);
         if (!label.ends_with(L"…")) label += L"…";

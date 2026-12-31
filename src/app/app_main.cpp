@@ -240,6 +240,7 @@ bool Render(AppState& s, bool schedule_frame) {
             s.filterEditing && focused, animation_now, s.renderer.MotionEnabled() && !hc);
     }
     const bool visual_animating = TickVisualAnimations(s);
+    const bool tab_drag_animating = TickTabDrag(s, GetTickCount64());
     const bool address_animating = TickAddressSearchAnimation(s, animation_now);
     if (s.showFps) UpdateProcessMetrics(s);
     PrepareViewState(s);
@@ -332,7 +333,7 @@ bool Render(AppState& s, bool schedule_frame) {
         s.fpsWindow.clear();
         s.lastFps = 0;
     }
-    s.ui_schedule.animation_active = tray_animating || pane_animating || visual_animating || terminal_animating ||
+    s.ui_schedule.animation_active = tray_animating || pane_animating || visual_animating || tab_drag_animating || terminal_animating ||
         s.sidebarProjectAnimation.Pending() || s.sidebarStarredAnimation.Pending() ||
         s.stagingTrayAnimation.Pending() ||
         check_animating || address_animating || s.scrollAnimating || surface_scroll_animating || column_scroll_animating ||
@@ -528,6 +529,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return ConfirmEndEmbeddedTerminal(*s, layout);
         };
         s->window_tabs.before_close = [s](app::LayoutTab& layout) {
+            if (s->tabClosePressed == &layout) CancelTabClosePress(*s);
             StopEmbeddedTerminal(layout);
             for (const auto& pane : layout.panes) {
                 if (!pane) continue;
@@ -546,6 +548,8 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             [s] { return s->appPrefs.close_last_tab_window; },
             [s] { CloseLayoutTab(*s, 0); },
             [s] { CaptureTabStripLayout(*s); },
+            [s](size_t from, size_t to) { return CanSplitLayoutTabs(*s, from, to); },
+            [s](size_t from, size_t to) { SplitLayoutTabs(*s, from, to, true); },
         });
         if (s->isolatedTest) {
             s->places.persist = false;
@@ -1041,6 +1045,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         child->safeMode = s->safeMode;
         child->contentIndexObserver = s->contentIndexObserver;
         child->open_path = target->folder;
+        const auto detach_point = target->detach_point;
         child->initial_external_open_target = std::move(*target);
         child->sidebarCollapsedMask = s->sidebarCollapsedMask;
         child->sidebarHiddenMask = s->sidebarHiddenMask;
@@ -1053,6 +1058,16 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         int left = source.left + 32, top = source.top + 32;
         int width = (std::max)(640L, source.right - source.left);
         int height = (std::max)(480L, source.bottom - source.top);
+        if (detach_point) {
+            MONITORINFO monitor{sizeof(monitor)};
+            if (GetMonitorInfoW(MonitorFromPoint(*detach_point, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                const RECT& work = monitor.rcWork;
+                width = std::min(width, static_cast<int>(work.right - work.left));
+                height = std::min(height, static_cast<int>(work.bottom - work.top));
+                left = std::clamp(detach_point->x - static_cast<LONG>(120 * s->scale), work.left, work.right - width);
+                top = std::clamp(detach_point->y - static_cast<LONG>(24 * s->scale), work.top, work.bottom - height);
+            }
+        }
         HWND created = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,
             app::SingleInstanceCoordinator::WindowClassName(), L"Pulse",
             WS_OVERLAPPEDWINDOW,
@@ -1064,6 +1079,8 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         HICON icon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_PULSE));
         if (icon) SendMessageW(created, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
+        // Detached windows present their real layout on the first visible frame.
+        if (detach_point) return reinterpret_cast<LRESULT>(child.get());
         child->compositor.QueueShowTransition();
         ShowWindow(created, SW_SHOWNOACTIVATE);
         ProcessPendingResults(*child);
@@ -1211,7 +1228,10 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_SHOWWINDOW:
         if (s) {
-            if (!wParam) s->renderer.ReleaseHiddenWindowResources();
+            if (!wParam) {
+                CancelWindowTransferDrag(*s);
+                s->renderer.ReleaseHiddenWindowResources();
+            }
             PostMessageW(hwnd, WM_MAIN_VISIBILITY_CHANGED, 0, 0);
         }
         // Sent before the window becomes visible; restore full rate right away.
@@ -1274,6 +1294,7 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             EndColumnResize(*s);
             CancelSettingsPointer(*s);
             if (s->operationCenter) s->operationCenter->Hide(false);
+            if (s->tabDrag.pending || s->tabDrag.active) CancelWindowTransferDrag(*s);
             s->compositor.Resize(LOWORD(lParam), HIWORD(lParam));
             const bool maximized = wParam == SIZE_MAXIMIZED;
             if (wParam != SIZE_MINIMIZED) {

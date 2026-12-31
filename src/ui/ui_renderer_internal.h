@@ -106,6 +106,13 @@ void ClearTextWidthCache() {
     constexpr float kTabCloseAlwaysW = 96.0f;
     constexpr float kTabClosePadDip = 6.0f;
     constexpr float kTabCloseSizeDip = 28.0f;
+
+    D2D1_RECT_F TabCloseRect(const D2D1_RECT_F& tab, float scale) {
+        const float size = kTabCloseSizeDip * scale;
+        const float right = tab.right - kTabClosePadDip * scale;
+        const float top = tab.top + (tab.bottom - tab.top - size) * 0.5f;
+        return D2D1::RectF(right - size, top, right, top + size);
+    }
     constexpr float kCommandIconButtonDip = 32.0f;
     constexpr float kCommandIconStepDip = 34.0f;
     constexpr float kRecentControlsDip = 40.0f;
@@ -749,6 +756,12 @@ void ClearTextWidthCache() {
         const float right = row.right - 6.0f * scale;
         const float top = row.top + ((row.bottom - row.top) - size) * 0.5f;
         return D2D1::RectF(right - size, top, right, top + size);
+    }
+
+    D2D1_RECT_F SidebarExpandHitRect(const D2D1_RECT_F& row, float scale) {
+        const auto icon = SidebarExpandRect(row, scale);
+        const float pad = 2.0f * scale;
+        return D2D1::RectF(icon.left - pad, icon.top - pad, icon.right + pad, icon.bottom + pad);
     }
 
     bool PathIsSelfOrChild(const std::wstring& root, const std::wstring& path) {
@@ -1602,8 +1615,8 @@ struct SettingsLayout {
     D2D1_RECT_F context_cards[kContextCards]{}, context_header[kContextCards]{},
         context_toggle[kContextCards]{}, context_empty[kContextCards]{}, context_restore{};
     std::vector<D2D1_RECT_F> context_rows;
-    D2D1_RECT_F ctx_intro{}, ctx_error{}, ctx_layer[2]{};
-    D2D1_RECT_F pulse_card{}, pulse_title{}, pulse_description{}, pulse_restore{}, pulse_preset[4]{}, pulse_preset_description{},
+    D2D1_RECT_F ctx_error{}, ctx_layer[2]{};
+    D2D1_RECT_F pulse_card{}, pulse_title{}, pulse_restore{}, pulse_preset[4]{}, pulse_preset_description{},
         pulse_tabs{}, pulse_tab[3]{}, pulse_fixed[2]{}, pulse_preview{}, pulse_order_reset{};
     D2D1_RECT_F duplicate_options{};
     struct LinkCard {
@@ -1695,7 +1708,7 @@ struct SettingsLayout {
     D2D1_RECT_F about_action[3]{};
     D2D1_RECT_F dup_scope_row{}, dup_scope_label{}, dup_hint{};
     D2D1_RECT_F dup_target_row{}, dup_target_label{}, dup_target_summary{};
-    D2D1_RECT_F dup_min_row{}, dup_min_label{}, dup_min_description{};
+    D2D1_RECT_F dup_min_row{}, dup_min_label{};
     D2D1_RECT_F dup_skip_small_row{}, dup_skip_small_label{}, dup_skip_small_switch{};
     D2D1_RECT_F dup_actions_row{}, dup_empty{};
     bool dup_scope_stacked = false;
@@ -1856,7 +1869,7 @@ SettingsLayout MakeSettingsLayout(const WindowViewModel& vm, const D2D1_RECT_F& 
     } else if (vm.settings_page == 1) {
         const float card_left = l.content.left + pad;
         const float card_right = l.content.right - pad;
-        y += 30*scale;
+        y += kSettingsFirstSectionGapDip * scale;
         l.section[0] = D2D1::RectF(card_left, y, card_right, y + 28*scale);
         y += 30*scale;
         const float global_search_height=SettingsToggleHeight(card_right-card_left,

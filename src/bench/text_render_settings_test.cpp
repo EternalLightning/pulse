@@ -242,8 +242,8 @@ pulse::ui::WindowViewModel FileListFixture(pulse::ui::MainRenderer& renderer,
     vm.window_effect = ui::WindowEffect::None;
     vm.window_title = chinese ? L"文字渲染对照" : L"Text rendering comparison";
     vm.tabs.push_back({vm.window_title, true});
-    vm.status.hint_text = chinese ? L"左侧：普通列表  ·  右侧：搜索高亮" :
-        L"Left: ordinary file list  ·  Right: search highlights";
+    vm.status.hint_text = chinese ? L"左侧：普通列表    右侧：搜索高亮" :
+        L"Left: ordinary file list    Right: search highlights";
     const auto content = renderer.ContentRect(1640 * scale, 900 * scale);
     const float middle = (content.left + content.right) * 0.5f;
     const wchar_t* names[] = {L"appcompat", L"Downloaded Program Files", L"Program",

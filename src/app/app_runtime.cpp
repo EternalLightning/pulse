@@ -439,7 +439,15 @@ static void FillPaneSlotsImpl(AppState& s, ui::WindowViewModel& vm, bool paintin
     std::vector<std::pair<app::Pane*, D2D1_RECT_F>> laid;
     std::vector<app::SplitterLayout> splitters;
     const float gap = 8.0f * s.scale;
-    if (Root(s)) app::LayoutSplitTree(*Root(s), content, gap, laid, &splitters);
+    const bool preview = vm.tab_split_target >= 0;
+    if (preview) {
+        // Borrow both panes for this frame. The live splitter tree and viewports belong
+        // to the original layouts until the pointer is released.
+        auto* target = s.window_tabs.items[vm.tab_split_target]->FocusedPane();
+        auto split = app::SplitContainer::Join(app::SplitOrientation::Vertical, 0.5f,
+            app::SplitContainer::CreateLeaf(target), app::SplitContainer::CreateLeaf(s.pane));
+        app::LayoutSplitTree(*split, content, gap, laid);
+    } else if (Root(s)) app::LayoutSplitTree(*Root(s), content, gap, laid, &splitters);
     vm.pane_slots.clear();
     vm.splitters.clear();
     s.splitterNodes.clear();
@@ -485,6 +493,10 @@ static void FillPaneSlotsImpl(AppState& s, ui::WindowViewModel& vm, bool paintin
         if (index == s.dropPaneIndex) {
             view.drop_target_index = s.dropRow;
             view.header_drop = s.dropHeader;
+        }
+        if (preview) {
+            view.hover_index = -1;
+            continue;
         }
         if (painting && IsPhotoView(view.view_mode)) PreparePhotoRows(s, view, rect, slot.focused);
         if (view.is_home || view.file_group_positions || (IsPhotoView(view.view_mode) && !view.projection_loading)) {
@@ -1724,18 +1736,7 @@ ui::WindowViewModel BuildVm(AppState& s, bool include_status) {
     vm.drag_badge_y = s.dropBadgeY;
     vm.hover_region = s.hoverRegion;
     vm.hover_control_index = s.hoverControlIndex;
-    if (s.tabDrag.split_target && s.tabDrag.split_index >= 0 &&
-        static_cast<size_t>(s.tabDrag.split_index) < vm.tabs.size() &&
-        vm.tabs[s.tabDrag.split_index].identity == s.tabDrag.split_target) {
-        vm.hover_region = ui::HitTestResult::Tab;
-        vm.hover_control_index = s.tabDrag.split_index;
-        vm.drag_badge = s.tabDrag.stacked ? l10n::Pick(L"上下分栏", L"Split top and bottom")
-                                          : l10n::Pick(L"左右分栏", L"Split side by side");
-        const auto& title = vm.tabs[s.tabDrag.split_index].title;
-        if (!title.empty()) vm.drag_badge += L" · " + title;
-        vm.drag_badge_x = static_cast<float>(s.tabDrag.split_point.x);
-        vm.drag_badge_y = static_cast<float>(s.tabDrag.split_point.y);
-    }
+    FillTabDragFeedback(s, vm);
     vm.hover_sub_index = s.hoverSubIndex;
     vm.hover_pane_index = s.hoverPaneIndex;
     vm.column_resize_pressed = s.columnResize.drag.Active();
@@ -1828,8 +1829,6 @@ std::wstring TooltipForHover(AppState& s) {
     case R::Tab: {
         if (!s.pane) return L"";
         int i = s.hoverControlIndex;
-        if (s.tabDrag.active && i >= 0 && i < static_cast<int>(s.tabDrag.order.size()))
-            i = s.tabDrag.order[static_cast<size_t>(i)];
         if (i < 0 || i >= static_cast<int>(s.window_tabs.items.size()) ||
             !s.window_tabs.items[static_cast<size_t>(i)])
             return L"";

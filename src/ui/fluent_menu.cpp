@@ -484,6 +484,14 @@ LRESULT CALLBACK FluentMenu::MenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         (msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE || msg == WM_MOUSEWHEEL ||
          msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)) return 0;
     switch (msg) {
+    case WM_NCHITTEST: {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ScreenToClient(hwnd, &pt);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        InflateRect(&client, -kShadowMargin, -kShadowMargin);
+        return PtInRect(&client, pt) ? HTCLIENT : HTTRANSPARENT;
+    }
     case WM_ACTIVATE:
         if (LOWORD(wParam) == WA_INACTIVE)
             self->DismissForDeactivation(reinterpret_cast<HWND>(lParam));
@@ -495,6 +503,7 @@ LRESULT CALLBACK FluentMenu::MenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         self->DismissForDeactivation(nullptr);
         return 0;
     case WM_MOUSEWHEEL:
+        self->aim_ = {};
         self->sub_pending_row_ = -1;
         if (is_sub) {
             auto& flyout = *self->flyouts_[depth];
@@ -531,6 +540,7 @@ LRESULT CALLBACK FluentMenu::MenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_MOUSELEAVE:
+        if (self->aim_.depth == depth + 1) self->aim_ = {};
         if (is_sub) {
             self->UpdateTooltip(-1);
             auto& flyout = *self->flyouts_[depth];
@@ -546,6 +556,7 @@ LRESULT CALLBACK FluentMenu::MenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         return 0;
     case WM_LBUTTONDOWN: {
+        self->aim_ = {};
         self->StopScroll();
         if (!is_sub) {
             SetFocus(self->external_edit_ ? self->external_edit_ : self->edit_ ? self->edit_ : hwnd);
@@ -1024,6 +1035,7 @@ bool FluentMenu::EnsureSubWindow(int depth) {
 }
 
 void FluentMenu::HideSubWindow(int depth) {
+    if (aim_.depth >= depth) aim_ = {};
     if (sub_pending_depth_ >= depth) sub_pending_row_ = -1;
     for (int i = open_flyouts_ - 1; i >= depth; --i) {
         auto& flyout = *flyouts_[i];
@@ -1047,7 +1059,9 @@ void FluentMenu::OpenSubmenu(int row, int depth) {
     if (depth < open_flyouts_ && flyouts_[depth]->parent_row == row) return;
     StopScroll();
     if (!EnsureSubWindow(depth)) return;
+    const auto previous = aim_;
     HideSubWindow(depth);
+    if (previous.depth == depth && previous.row == row && !previous.deadline) aim_ = previous;
     if (depth == 0) {
         hover_row_ = row;
         hover_swatch_ = -1;
@@ -1140,16 +1154,64 @@ void FluentMenu::ScheduleSubmenu(int row, int depth) {
     }
 }
 
+// Track the last point on the open header in parent client coordinates.
+// Only the currently traversed level can own a deferred hover.
+bool FluentMenu::DeferHover(int depth, int row, POINT point) {
+    if (depth < open_flyouts_ && aim_.depth == depth) {
+        const auto& child = *flyouts_[depth];
+        if (aim_.row == child.parent_row && row != child.parent_row) {
+            const int parent_x = depth ? flyouts_[depth - 1]->x : base_x_;
+            const int parent_y = depth ? flyouts_[depth - 1]->y : base_y_ + present_offset_;
+            const bool left = child.x < parent_x;
+            const int edge = child.x - parent_x + kShadowMargin + (left ? child.model.WidthPx() : 0);
+            const float span = static_cast<float>(edge - aim_.anchor.x);
+            const bool forward = left ? point.x <= aim_.last.x : point.x >= aim_.last.x;
+            const auto now = AnimationTimeMs();
+            if (forward && (left ? span < 0 : span > 0) && (!aim_.deadline || now < aim_.deadline)) {
+                const float t = static_cast<float>(point.x - aim_.anchor.x) / span;
+                const float top = static_cast<float>(child.y - parent_y + kShadowMargin - aim_.anchor.y);
+                const float tolerance = 6.0f * scale_;
+                const float dy = static_cast<float>(point.y - aim_.anchor.y);
+                if (t > 0 && t <= 1 && dy >= t * (top - tolerance) &&
+                    dy <= t * (top + child.body_height + tolerance)) {
+                    if (!aim_.deadline) aim_.deadline = now + 300;
+                    aim_.last = point;
+                    return true;
+                }
+            }
+        }
+    }
+    aim_ = {depth, row, point, point};
+    return false;
+}
+
+void FluentMenu::ExpireHover(uint64_t now) {
+    if (!aim_.deadline || now < aim_.deadline) return;
+    const auto expired = aim_;
+    aim_ = {};
+    if (expired.depth) OnSubMouse(expired.last, false, expired.depth - 1);
+    else OnMouse(expired.last, false);
+    // The triangle timeout already covers the normal hover dwell.
+    if (sub_pending_row_ >= 0 && sub_pending_depth_ == expired.depth)
+        OpenSubmenu(sub_pending_row_, expired.depth);
+}
+
 void FluentMenu::OnSubMouse(POINT client_pt, bool button_up, int depth) {
     if (!open_ || animating_out_ || depth < 0 || depth >= open_flyouts_) return;
     auto& flyout = *flyouts_[depth];
     const float y = static_cast<float>(client_pt.y - kShadowMargin);
-    int row = y >= 0 && y < flyout.body_height ? flyout.model.HitTestRow(y + flyout.scroll_y) : -1;
+    int row = client_pt.x >= kShadowMargin && client_pt.x < kShadowMargin + flyout.model.WidthPx() &&
+        y >= 0 && y < flyout.body_height ? flyout.model.HitTestRow(y + flyout.scroll_y) : -1;
     const auto* item = flyout.model.At(row);
     if (item && !item->enabled) row = -1;
+    if (!button_up && DeferHover(depth + 1, row, client_pt)) return;
     if (button_up) {
-        if (item && item->enabled && !item->children.empty()) OpenSubmenu(row, depth + 1);
-        else {
+        if (row < 0) return;
+        aim_ = {};
+        if (item && item->enabled && !item->children.empty()) {
+            aim_ = {depth + 1, row, client_pt, client_pt};
+            OpenSubmenu(row, depth + 1);
+        } else {
             const int command = InvokeAt(flyout.model, row, static_cast<float>(client_pt.x));
             if (command != 0) InvokeCommand(command);
         }
@@ -1168,7 +1230,8 @@ void FluentMenu::OnSubMouse(POINT client_pt, bool button_up, int depth) {
 void FluentMenu::BeginSliderDrag(POINT client_pt) {
     if (!open_ || animating_out_) return;
     const float y = static_cast<float>(client_pt.y - kShadowMargin) - FilterHeaderPx();
-    if (y < 0 || y >= BodyHeightPx()) return;
+    if (client_pt.x < kShadowMargin || client_pt.x >= kShadowMargin + model_.WidthPx() ||
+        y < 0 || y >= BodyHeightPx()) return;
     const int row = model_.HitTestRow(y + scroll_y_);
     const auto* item = model_.At(row);
     if (!item || !item->enabled || !item->choice_slider) return;
@@ -1194,20 +1257,20 @@ void FluentMenu::OnMouse(POINT client_pt, bool button_up) {
         return;
     }
     float y = (float)client_pt.y - (float)kShadowMargin - FilterHeaderPx();
-    int row = y >= 0 && y < BodyHeightPx() ? model_.HitTestRow(y + scroll_y_) : -1;
+    int row = client_pt.x >= kShadowMargin && client_pt.x < kShadowMargin + model_.WidthPx() &&
+        y >= 0 && y < BodyHeightPx() ? model_.HitTestRow(y + scroll_y_) : -1;
     const FluentMenuItem* it = model_.At(row);
     const bool flyout_header = it && it->enabled && !it->children.empty();
+    if (!button_up && DeferHover(0, row, client_pt)) return;
     if (button_up) {
+        if (row < 0) return;
+        aim_ = {};
         if (flyout_header) {
+            aim_ = {0, row, client_pt, client_pt};
             OpenSubmenu(row); // a header never returns a command
             return;
         }
-        if (row >= 0) {
-            int cmd = InvokeAt(row, static_cast<float>(client_pt.x));
-            if (cmd != 0) {
-                InvokeCommand(cmd);
-            }
-        }
+        if (const int cmd = InvokeAt(row, static_cast<float>(client_pt.x))) InvokeCommand(cmd);
         return;
     }
     UpdateHover(row, HitTestSwatch(row, static_cast<float>(client_pt.x)));
@@ -1600,6 +1663,7 @@ void FluentMenu::RevealSubRow(int depth) {
 }
 
 bool FluentMenu::HandleMenuKey(WPARAM key) {
+    aim_ = {};
     if (filter_fn_ || !open_ || animating_out_) return false;
     if (key == VK_UP || key == VK_DOWN || key == VK_LEFT || key == VK_RIGHT || key == VK_RETURN || key == VK_ESCAPE)
         StopScroll();
@@ -1697,6 +1761,7 @@ bool FluentMenu::AnimationsEnabled() const {
 }
 
 void FluentMenu::BeginDismiss() {
+    aim_ = {};
     if (!open_ || animating_out_) return;
     StopScroll();
     UpdateTooltip(-1);
@@ -1783,6 +1848,7 @@ int FluentMenu::RunModalLoop() {
         const bool resizing = TickSliderReveal(now);
         const bool animating = TickAnimation() || scrolling || resizing;
         if (!open_) break;
+        ExpireHover(AnimationTimeMs());
         // Hover-to-open flyout delay (like native menus).
         if (open_ && !animating_out_ && sub_pending_row_ >= 0) {
             const double dwell = std::chrono::duration<double, std::milli>(
@@ -1799,7 +1865,11 @@ int FluentMenu::RunModalLoop() {
         // Frame deadlines include drawing time and follow the monitor refresh rate.
         const bool scheduled = animating && frame_scheduler_.Request(hwnd_);
         if (!animating) frame_scheduler_.Cancel();
-        const DWORD interval = (animating && !scheduled) || sub_pending_row_ >= 0 || topmost_ ? 16 : 100;
+        DWORD interval = (animating && !scheduled) || sub_pending_row_ >= 0 || topmost_ ? 16 : 100;
+        if (aim_.deadline) {
+            const auto now_ms = AnimationTimeMs();
+            interval = std::min(interval, static_cast<DWORD>(aim_.deadline > now_ms ? aim_.deadline - now_ms : 0));
+        }
         DWORD wait = MsgWaitForMultipleObjectsEx(0, nullptr, interval, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         (void)wait;
         if (topmost_ && open_ && !animating_out_ &&
@@ -2105,6 +2175,7 @@ bool FluentMenu::ReplaceFilterItems(std::vector<FluentMenuItem> items) {
 }
 
 void FluentMenu::RefreshSubmenus() {
+    aim_ = {};
     StopScroll();
     // Resolve each parent against the newly accepted tree before refreshing its
     // copy. Never retain pointers into a model across SetItems/ReplaceItems.

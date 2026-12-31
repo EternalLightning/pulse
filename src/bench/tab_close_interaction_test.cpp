@@ -144,9 +144,11 @@ int main(int argc, char** argv) {
             } else {
                 HandleLButtonDown(&state, state.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, position);
             }
-            check(state.window_tabs.items.size() + 1 == before,
-                "every rapid press closes one tab without waiting, including DBLCLK");
+            check(state.window_tabs.items.size() == before && GetCapture() == state.hwnd,
+                "rapid press captures without closing, including DBLCLK");
             HandleLButtonUp(&state, state.hwnd, WM_LBUTTONUP, 0, position);
+            check(state.window_tabs.items.size() + 1 == before,
+                "each rapid release closes exactly one tab, including DBLCLK");
         }
         POINT point{};
         check(state.window_tabs.items.size() == 1 && !close_point(0, point),
@@ -155,6 +157,7 @@ int main(int argc, char** argv) {
         state.appPrefs.close_last_tab_window = false;
         check(close_point(0, point), "ordinary last tab retains its existing close affordance");
         HandleLButtonDblClk(&state, state.hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(point.x, point.y));
+        HandleLButtonUp(&state, state.hwnd, WM_LBUTTONUP, 0, MAKELPARAM(point.x, point.y));
         check(state.window_tabs.items.size() == 1, "disabled last-tab window close preserves the final tab");
     }
     DestroyWindow(state.hwnd);

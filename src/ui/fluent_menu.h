@@ -239,6 +239,15 @@ private:
     void PresentSub(BYTE alpha, int depth = 0);
     void HideSubWindow(int depth = 0);
     int SubmenuDepth(HWND window) const;
+    struct MenuAim {
+        int depth = -1;
+        int row = -1;
+        POINT anchor{};
+        POINT last{};
+        uint64_t deadline = 0;
+    } aim_;
+    bool DeferHover(int depth, int row, POINT point);
+    void ExpireHover(uint64_t now);
     void ScheduleSubmenu(int row, int depth);
     bool HandleMenuKey(WPARAM key);
     void RevealSubRow(int depth);

@@ -23,6 +23,7 @@
 namespace pulse::ui {
 struct FluentMenuTestPeer {
 #include "menu_scroll_render_cases.h"
+#include "menu_pointer_cases.h"
     static bool Begin(FluentMenu& menu, std::vector<FluentMenuItem> items) {
         menu.model_.SetItems(std::move(items));
         menu.model_.Layout(menu.compositor_->DwriteFactory(), menu.scale_);
@@ -352,6 +353,7 @@ bool SaveScreen(const std::filesystem::path& path, RECT rect) {
     HGDIOBJ old = SelectObject(memory, bitmap);
     const bool copied = BitBlt(memory, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
         screen, rect.left, rect.top, SRCCOPY | CAPTUREBLT) != FALSE;
+    if (!copied) std::printf("menu screen capture failed: %lu\n", GetLastError());
     SelectObject(memory, old);
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICBitmap> image;
@@ -477,6 +479,25 @@ int wmain(int argc, wchar_t** argv) {
     {
         Compositor compositor;
         Check(owner && compositor.Init(owner), "create menu rendering host");
+        if (argc == 2 && wcscmp(argv[1], L"--pointer") == 0) {
+            std::vector<FluentMenuItem> rows;
+            for (int i = 0; i < 8; ++i) rows.push_back(Item(100 + i, L"Command"));
+            auto child = rows;
+            child[1].children = rows;
+            child[1].children.insert(child[1].children.end(), rows.begin(), rows.end());
+            rows[1].children = child;
+            rows.resize(3);
+            for (float scale : {1.0f, 1.25f}) {
+                for (bool left : {false, true}) {
+                    FluentMenu menu;
+                    const bool ready = menu.Create(owner, &compositor, scale) && FluentMenuTestPeer::Begin(menu, rows);
+                    Check(ready, "create pointer test menu");
+                    if (ready) FluentMenuTestPeer::PointerCases(menu, left, Check);
+                }
+            }
+            DestroyWindow(owner); CoUninitialize();
+            return failures ? 1 : 0;
+        }
         if (argc == 2 && wcscmp(argv[1], L"--quick-actions") == 0) {
             using Peer = FluentMenuTestPeer;
             FluentMenuItem strip;
@@ -854,6 +875,8 @@ int wmain(int argc, wchar_t** argv) {
             Check(Peer::Depth(menu) == 2 && Peer::Result(menu) == 0,
                 "clicking nested vendor header opens a third menu without executing header ID");
             Peer::ChooseSubRow(menu, 1, 1);
+            Check(Peer::Closing(menu), "third-level command starts menu dismissal");
+            Peer::Step(menu, 1000);
             Check(Peer::Hidden(menu) && Peer::Result(menu) == 8102,
                 "third-level window mouse selection returns its leaf command");
 
@@ -996,6 +1019,7 @@ int wmain(int argc, wchar_t** argv) {
         if (argc == 2 && wcscmp(argv[1], L"--animation-idle") == 0) {
             FluentMenu menu;
             Check(menu.Create(owner, &compositor, 1), "create idle animation popup");
+            FluentMenuTestPeer::Motion(menu, true);
             auto create = Item(186, L"New");
             create.children = {Item(30, L"Folder"), Item(31, L"File")};
             AnimationProbe probe{&menu};

@@ -371,13 +371,17 @@ void BehaviorChecks(Fixture& f) {
 
 void SidebarChecks(Fixture& f, const ui::WindowViewModel& vm) {
     const auto layout = f.Layout(vm);
-    Check(ui::kSettingsNavCount == 5 && ui::SettingsSidebarPage(vm.settings_page) == 2,
+    Check(std::size(ui::kSettingsNavOrder) + 2 == ui::kSettingsNavCount &&
+        ui::SettingsSidebarPage(vm.settings_page) == 2 &&
+        layout.nav_row[2].bottom > layout.nav_row[2].top && layout.nav_row[5].bottom == layout.nav_row[5].top,
         "both context menu layers share one active sidebar entry");
     Check(l10n::Get(l10n::StringId::SettingsContextMenu) == l10n::Pick(L"右键菜单", L"Context menu"),
         "the shared context menu heading and sidebar label use the unified localized name");
-    for (int page = 0; page < ui::kSettingsNavCount; ++page)
+    for (int page = 0; page < ui::kSettingsNavCount; ++page) {
+        if (page == 5) continue; // System menus share the context menu entry.
         f.HitCheck(vm, layout.nav_row[page], H::SettingsNav, page,
             "each remaining settings sidebar entry retains its production navigation route");
+    }
 }
 
 void LayerCardChecks(Fixture& f, const D2D1_RECT_F& local, const D2D1_RECT_F& system,

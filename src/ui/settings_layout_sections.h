@@ -4,6 +4,9 @@
 // Existing third-party notices and license terms remain applicable.
 
 // Included inside ui_renderer_internal.h's anonymous namespace.
+constexpr float kSettingsFirstSectionGapDip = 12.0f;
+constexpr float kSettingsSingleRowDip = 52.0f; // 32 DIP control and 10 DIP on either side
+constexpr float kSettingsStackedRowDip = 86.0f;
 constexpr float kSettingsRowMinDip = 64.0f;
 constexpr float kSettingsRowPaddingDip = 10.0f;
 constexpr float kSettingsTextGapDip = 2.0f;
@@ -349,28 +352,23 @@ float LayoutSettingsDuplicates(SettingsLayout& l, const WindowViewModel& vm, flo
             l.dup_browse = CenterSettingsControl(l.dup_browse, l.dup_target_row);
     }
 
-    l.dup_skip_small_row = D2D1::RectF(card_left, y, card_right, y + 64 * scale);
+    l.dup_skip_small_row = D2D1::RectF(card_left, y, card_right, y + kSettingsSingleRowDip * scale);
     const auto skip_bounds = SettingsToggleBounds(l.dup_skip_small_row, L"", scale, painter);
     l.dup_skip_small_label = skip_bounds.title;
     l.dup_skip_small_switch = skip_bounds.control;
     y = l.dup_skip_small_row.bottom;
 
-    const float min_top = y;
-    const bool min_below = scope_below;
     const float min_width = std::min(scope_width, available);
-    const float min_label_right = min_below ? right : right - min_width - 12 * scale;
-    l.dup_min_label = D2D1::RectF(text_left, y + 10 * scale, min_label_right, y + 34 * scale);
-    const float desc_height = caption_height(l10n::Get(I::DupMinSizeDesc), min_label_right - text_left);
-    l.dup_min_description = D2D1::RectF(text_left, y + 35 * scale, min_label_right,
-        y + 35 * scale + desc_height);
-    const float min_choice_top = min_below ? l.dup_min_description.bottom + 12 * scale : y + 16 * scale;
+    const float min_label_right = scope_below ? right : right - min_width - 12 * scale;
+    l.dup_min_row = D2D1::RectF(card_left, y, card_right,
+        y + (scope_below ? kSettingsStackedRowDip : kSettingsSingleRowDip) * scale);
+    const float min_label_top = y + (scope_below ? 10 : 14) * scale;
+    l.dup_min_label = D2D1::RectF(text_left, min_label_top, min_label_right, min_label_top + 24 * scale);
+    const float min_choice_top = scope_below ? l.dup_min_label.bottom + 8 * scale : y + 10 * scale;
     for (int i = 0; i < 3; ++i)
         l.dup_min_size[i] = D2D1::RectF(right - min_width + i * min_width / 3, min_choice_top,
             right - min_width + (i + 1) * min_width / 3, min_choice_top + 32 * scale);
-    y = std::max(l.dup_min_description.bottom, l.dup_min_size[2].bottom) + 12 * scale;
-    l.dup_min_row = D2D1::RectF(card_left, min_top, card_right, y);
-    if (!min_below) for (auto& control : l.dup_min_size)
-        control = CenterSettingsControl(control, l.dup_min_row);
+    y = l.dup_min_row.bottom;
 
     const float actions_top = y;
     const std::wstring_view actions[] = {l10n::Get(I::Cancel), l10n::Get(I::DupScan)};
@@ -446,6 +444,7 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
                             float y, const fluent::Painter* painter) {
     const float left = l.content.left + 20*scale, right = l.content.right - 20*scale;
     const bool narrow = right - left < 560*scale;
+    const float simple_height = narrow ? kSettingsStackedRowDip : kSettingsSingleRowDip;
     bool group_has_row = false;
     auto row = [&](float h) {
         if(group_has_row) y += 4*scale;
@@ -462,7 +461,7 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
     };
     auto section = [&](I title) {
         end_group();
-        y+=24*scale;
+        y += (l.section_count ? 24.0f : kSettingsFirstSectionGapDip) * scale;
         const int i=l.section_count++;
         l.section_title[i]=title;
         l.section[i]=D2D1::RectF(left,y,right,y+28*scale);
@@ -480,9 +479,8 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
         for(int i=0;i<count;++i) output[i]=D2D1::RectF(c.left+i*w,c.top,c.left+(i+1)*w,c.bottom);
     };
     if (vm.settings_page==0) {
-        y+=30*scale;
         section(I::SettingsSecThemeColor);
-        l.theme_row=row(narrow ? 142.0f : 112.0f);
+        l.theme_row=row(narrow ? 132.0f : 102.0f);
         const float tw=(std::min)(96*scale,(right-left-32*scale)/3);
         const float tile_left=narrow ? left+16*scale : right-16*scale-3*tw;
         for(int i=0;i<3;++i) {
@@ -490,16 +488,16 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
                 l.theme_row.bottom-90*scale,tile_left+(i+1)*tw-4*scale,l.theme_row.bottom-12*scale);
             if (!narrow) l.theme_tile[i] = CenterSettingsControl(l.theme_tile[i], l.theme_row);
         }
-        l.accent_card=row(narrow ? 116.0f : 96.0f);
-        const float accent_top=l.accent_card.bottom-(narrow ? 44.0f : 64.0f)*scale;
-        l.accent_system=D2D1::RectF(right-116*scale,accent_top,right-16*scale,accent_top+32*scale);
-        l.accent_picker=D2D1::RectF(right-232*scale,accent_top,right-124*scale,accent_top+32*scale);
+        l.accent_card = row(simple_height);
+        const auto accent = choice(l.accent_card, 216);
+        l.accent_system = D2D1::RectF(right - 116 * scale, accent.top, right - 16 * scale, accent.bottom);
+        l.accent_picker = D2D1::RectF(right - 232 * scale, accent.top, right - 124 * scale, accent.bottom);
         // The tiles reuse SettingsEffect's existing hit regions and controller.
         // A single tile selector avoids duplicate controls for the same setting.
         const int effect_columns = right-left < 440*scale ? 2 : 4;
         const int effect_rows = kWindowEffectCount/effect_columns;
-        const float effect_top = 66.0f;
-        l.effect_card=row(effect_top+82.0f*effect_rows+12.0f);
+        const float effect_top = 42.0f;
+        l.effect_card=row(effect_top+82.0f*effect_rows+4.0f);
         l.effect_choice = {};
         const float effect_gap=8*scale;
         const float effect_width=(right-left-32*scale-effect_gap*(effect_columns-1))/effect_columns;
@@ -520,9 +518,9 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
             l.wallpaper_choose = CenterSettingsControl(l.wallpaper_choose, l.wallpaper_card);
         }
         l.wallpaper_look_card=row(narrow ? 98.0f : 64.0f); l.wallpaper_look_value=choice(l.wallpaper_look_card,112);
-        l.wallpaper_blur_card=row(narrow ? 98.0f : 64.0f); segments(l.wallpaper_blur_card,l.wallpaper_blur_row,3,282);
+        l.wallpaper_blur_card=row(simple_height); segments(l.wallpaper_blur_card,l.wallpaper_blur_row,3,282);
         section(I::SettingsSecTextLanguage);
-        l.language_card=row(narrow ? 98.0f : 64.0f); l.language_choice=choice(l.language_card,176);
+        l.language_card=row(simple_height); l.language_choice=choice(l.language_card,176);
         const float text_render_width = right - left - (narrow ? 70.0f : 364.0f) * scale;
         const float text_render_caption = SettingsCaptionHeight(l10n::Get(I::SettingsTextRenderDesc),
             text_render_width, scale, painter);
@@ -533,7 +531,7 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
         section(I::SettingsSecOpenSelect);
         l.blank_click_row=toggle_row(I::SettingsBlankClickBackDesc);
         section(I::SettingsSecVisibleItems);
-        l.hidden_files_row=toggle_row(I::SettingsShowHiddenDesc);
+        l.hidden_files_row = row(kSettingsSingleRowDip);
         l.protected_files_row=toggle_row(I::SettingsShowProtectedDesc);
         l.folder_sort_card=row(narrow ? 98.0f : 64.0f); segments(l.folder_sort_card,l.folder_sort_row,3,282);
         l.auto_folder_size_row=toggle_row(I::AutoFolderSizeDesc);
@@ -542,14 +540,14 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
             right - left - (narrow ? 70.0f : 442.0f) * scale, scale, painter);
         l.image_view_card = row(std::max(narrow ? 98.0f : 64.0f, image_caption / scale + (narrow ? 91.0f : 45.0f)));
         segments(l.image_view_card, l.image_view_row, 4, 360);
-        l.density_card=row(narrow ? 98.0f : 64.0f); segments(l.density_card,l.density_row,3,282);
+        l.density_card=row(simple_height); segments(l.density_card,l.density_row,3,282);
         const I list_descriptions[] = {I::ListSmartDateDesc, I::ListZebraRowsDesc, I::ListSizeBarDesc};
         for(size_t i=0;i<std::size(l.list_style_row);++i) l.list_style_row[i]=toggle_row(list_descriptions[i]);
         l.performance_row=toggle_row(I::SettingsShowPerformanceDesc);
     } else if (vm.settings_page==7) {
         section(I::SettingsSecOpenLocation);
         l.new_tab_row=toggle_row(I::SettingsNewTabHomeDesc);
-        l.external_open_card=row(narrow ? 98.0f : 64.0f);
+        l.external_open_card=row(simple_height);
         l.external_open_choice=choice(l.external_open_card,224);
         section(I::SettingsSecTabs);
         l.vertical_tabs_row=toggle_row(I::VerticalTabsDesc);

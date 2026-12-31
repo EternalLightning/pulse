@@ -608,6 +608,44 @@ static int RunProgressTests(HWND owner) {
     };
     const std::filesystem::path output = L"bench_data/operation-progress";
     std::filesystem::create_directories(output);
+    {
+        ui::FileOperationWindow window;
+        if (!window.Create(owner, {})) return 1;
+        window.Show(false);
+        const auto normal = FileOperationFailureProbe::Inspect(window);
+        ops::OpStatus status;
+        status.task_id = 2;
+        status.type = ops::OpType::EmptyRecycle;
+        status.phase = OpPhase::Running;
+        status.active = true;
+        status.total_items = 4;
+        status.completed_items = 1;
+        status.current_item = L"fixture.txt";
+        status.percent = 25;
+        window.Update(status);
+        auto info = FileOperationFailureProbe::Inspect(window);
+        check(info.title == l10n::Get(l10n::StringId::OpEmptying) && info.subtitle.empty() &&
+            info.file_line == status.current_item && info.percent == L"25%" &&
+            info.footer.top < normal.footer.top && info.cancel.top > info.footer.top,
+            "empty recycle bin uses one progress line without repeating the operation title");
+        check(FileOperationFailureProbe::Capture(window, output / L"empty-recycle.png"),
+            "capture compact recycle progress");
+        status.phase = OpPhase::Completed;
+        status.active = false;
+        status.completed_items = 4;
+        window.Update(status);
+        info = FileOperationFailureProbe::Inspect(window);
+        check(info.title == l10n::Get(l10n::StringId::OpEmptied) && info.subtitle.empty() &&
+            info.file_line.find(L"4") != std::wstring::npos && info.percent == L"100%",
+            "completed recycle operation reports the count once");
+        status.phase = OpPhase::Failed;
+        status.last_error = L"Access denied";
+        window.Update(status);
+        info = FileOperationFailureProbe::Inspect(window);
+        check(info.subtitle.empty() && info.file_line == status.last_error &&
+            FileOperationFailureProbe::Detailed(window) && FileOperationFailureProbe::Fits(window),
+            "compact recycle progress keeps failure details visible");
+    }
     for (const auto type : {ops::OpType::Copy, ops::OpType::Move}) {
         int pauses = 0, resumes = 0;
         ui::FileOperationWindow window;

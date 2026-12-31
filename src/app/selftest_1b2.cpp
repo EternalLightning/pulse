@@ -5122,7 +5122,7 @@ void TestSettingsScrollbar() {
 }
 
 void TestTrayStack() {
-    Check(!l10n::Get(l10n::StringId::StagingTrayEmpty).empty() &&
+    Check(!l10n::Get(l10n::StringId::StagingTrayHelper).empty() &&
           !l10n::Get(l10n::StringId::TrayPrev).empty() &&
           !l10n::Get(l10n::StringId::TrayNext).empty() &&
           !l10n::Get(l10n::StringId::TrayFlingHint).empty(),

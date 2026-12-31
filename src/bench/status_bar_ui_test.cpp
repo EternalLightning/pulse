@@ -65,7 +65,7 @@ int RunStatusBarUiTest() {
         vm.tabs.push_back({L"状态栏布局", true});
         vm.status.status_text = L"21 个项目 (2 文件夹, 19 文件)";
         vm.status.selection_text = L"已选中 1 项: exam_thesis.cls  6.4 KB";
-        vm.status.hint_text = L"Enter 打开 · 空格 预览 · F2 重命名";
+        vm.status.hint_text = L"Enter 打开  空格 预览  F2 重命名";
         for (const float scale : {1.0f, 1.5f}) for (const int width : {2012, 960, 540}) {
             renderer.SetScale(scale);
             compositor.RecreateTextFormats(scale);

@@ -150,10 +150,7 @@ inline float LayoutSettingsPulseMenu(SettingsLayout& l, const WindowViewModel& v
         ? text_width(sysctx_text::LocalTitle()) + text_width(sysctx_text::SystemTitle()) : 340 * s;
     const float choices_width = std::min(available, std::max({layer_width, 4 * preset_w, tabs_width}));
     const float choices_left = body_right - choices_width;
-    const auto& intro = l10n::Get(I::ContextMenuDesc);
-    const float intro_h = SettingsCaptionHeight(intro, width, s, painter);
-    l.ctx_intro = D2D1::RectF(left, y, right, y + intro_h);
-    y += std::max(intro_h + 12 * s, 46 * s);
+    y += kSettingsFirstSectionGapDip * s;
     if (!vm.settings_index_error.empty()) {
         const float error_h = std::max(44 * s, SettingsCaptionHeight(vm.settings_index_error, width - 48 * s, s, painter) + 20 * s);
         l.ctx_error = D2D1::RectF(left, y, right, y + error_h);
@@ -164,11 +161,8 @@ inline float LayoutSettingsPulseMenu(SettingsLayout& l, const WindowViewModel& v
     const float top = y;
     const float restore_w = std::min(available * 0.42f, text_width(l10n::Get(I::RestoreDefaults)) - 8 * s);
     l.pulse_restore = D2D1::RectF(body_right - restore_w, top + 12 * s, body_right, top + 40 * s);
-    l.pulse_title = D2D1::RectF(left + 54 * s, top + 12 * s, l.pulse_restore.left - 8 * s, top + 36 * s);
-    const float caption_left = left + 54 * s;
-    const float caption_h = SettingsCaptionHeight(l10n::Get(I::ContextPulseMenuDesc), right - 16 * s - caption_left, s, painter);
-    l.pulse_description = D2D1::RectF(caption_left, top + 40 * s, right - 16 * s, top + 40 * s + caption_h);
-    y = std::max(top + 72 * s, l.pulse_description.bottom + 14 * s);
+    l.pulse_title = D2D1::RectF(left + 54 * s, top + 14 * s, l.pulse_restore.left - 8 * s, top + 38 * s);
+    y = l.pulse_restore.bottom + 12 * s;
 
     static constexpr I kPresetDesc[] = {I::ContextPresetSlimDesc, I::ContextPresetStandardDesc,
         I::ContextPresetFullDesc, I::ContextPresetCustomDesc};

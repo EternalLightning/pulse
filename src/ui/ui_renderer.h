@@ -664,11 +664,15 @@ struct WindowViewModel {
     // insertion line.
     int sidebar_pin_drag_index = -1;
     float sidebar_pin_gap_line_y = 0.0f; // px, 0 = hidden
-    // Title-bar tab drag: floating tab follows the cursor (QFluent TabBar).
-    int tab_drag_index = -1; // display index of the run's first tab, or -1
-    int tab_drag_count = 1;  // >1: a whole group run floats as one block
-    bool tab_drag_chip = false; // drag started from the group chip (collapse-safe)
-    float tab_drag_x = 0.0f; // left edge of the floating tab (px)
+    // Drag previews keep the original slots until release.
+    int tab_drag_index = -1;
+    int tab_drag_count = 1;
+    float tab_drag_lift = 0;
+    float tab_drop_line = -1;
+    int tab_group_target = 0;
+    int tab_split_candidate = -1;
+    float tab_split_progress = 0;
+    int tab_split_target = -1;
     bool tray_drop = false;       // staging tray under a drag
     std::wstring drag_badge;      // action badge text near the cursor
     float drag_badge_x = 0.0f;
@@ -1354,6 +1358,7 @@ public:
     HitTestResult HitTest(const WindowViewModel& vm, const D2D1_RECT_F& rect,
                           float x, float y) const;
     // The caller owns the premultiplied bitmap.
+    HBITMAP CreateTabPreview(const std::wstring& title, const std::wstring& action, const Theme& theme);
     HBITMAP CreateDragPreview(const PaneViewModel& pane, int index, const Theme& theme);
     float SettingsMenuRowStart(const WindowViewModel& vm, const D2D1_RECT_F& rect, int item);
     model::BuiltinMenuOrder SettingsMenuDropOrder(const WindowViewModel& vm, const D2D1_RECT_F& rect, float x, float y);
@@ -1433,6 +1438,7 @@ public:
     bool TabGroupChipRect(const WindowViewModel& vm, float window_w, int group_index,
                           D2D1_RECT_F* out) const;
     bool ScrollTabStrip(const WindowViewModel& vm, float window_w, float steps);
+    void ScrollDraggedTabs(float delta, uint64_t now);
     bool TickSurfaceScroll(uint64_t now);
     bool SurfaceScrollAnimating() const {
         return tab_strip_scroll_.animation.Pending() || details_scroll_x_.Pending() ||
@@ -1441,7 +1447,7 @@ public:
     D2D1_RECT_F TabStripViewportRect(const WindowViewModel& vm, float window_w) const;
     bool TabIndicatorAnimating() const { return tab_indicator_.pending; }
     void CaptureTabCloseLayout(const WindowViewModel& vm, float window_w);
-    bool TabCloseAnimating() const { return tab_close_.Pending(); }
+    bool TabCloseAnimating() const { return !tab_strip_scroll_.drag_started && tab_close_.Pending(); }
     bool SettingsSwitchAnimating() const { return settings_switch_animating_; }
     bool SurfaceAnimating() const { return surface_animating_; }
     float SettingsMaxScroll(const WindowViewModel& vm, float window_w, float window_h) const;
@@ -1464,6 +1470,7 @@ private:
     void ResetSurfaceTransitions();
     std::vector<int> toolbar_order_{186, 2, 3, 4, 6, 5, 7};
     struct TabStripScrollState {
+        uint64_t drag_started = 0;
         float offset = 0.0f;
         SmoothScroll animation;
         float viewport_w = -1.0f;

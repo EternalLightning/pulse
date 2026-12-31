@@ -282,7 +282,7 @@ int RunAdaptiveColumnsTest(AppState& s, const wchar_t* output) {
     auto fixture = [](bool search, bool long_type) {
         ui::PaneViewModel pane;
         pane.is_search = search;
-        pane.header_text = search ? L"搜索结果 · 自适应列宽" : L"文件夹 · 自适应列宽";
+        pane.header_text = search ? L"搜索结果  自适应列宽" : L"文件夹  自适应列宽";
         const wchar_t* types[] = { L"文件", L"应用程序", L"压缩文件",
             L"Microsoft PowerPoint Presentation", L"带有较长中文类型名称的项目归档文件" };
         for (int i = 0; i < (long_type ? 5 : 3); ++i) {
@@ -655,15 +655,15 @@ int RunSettingsFlowTest(AppState& s,const wchar_t* output) {
             check(!l10n::Get(I::SettingsShowProtected).empty() &&
                 !l10n::Get(I::SettingsShowProtectedDesc).empty(),
                 "protected system files labels exist in both languages");
-            const I descriptions[]={I::SettingsShowHiddenDesc,I::SettingsShowProtectedDesc};
-            for(I id:descriptions) {
+            for(I id:{I::SettingsShowHidden, I::SettingsShowProtectedDesc}) {
                 const auto& value=l10n::Get(id);ui::ComPtr<IDWriteTextLayout> measured;
                 s.compositor.DwriteFactory()->CreateTextLayout(value.c_str(),static_cast<UINT32>(value.size()),
-                    s.compositor.SmallFormat(),4000*s.scale,100*s.scale,&measured);
+                    id == I::SettingsShowHidden ? s.compositor.TextFormat() : s.compositor.SmallFormat(),
+                    4000*s.scale,100*s.scale,&measured);
                 DWRITE_TEXT_METRICS metrics{};if(measured.get()) measured->GetMetrics(&metrics);
                 fits &= measured.get() && metrics.widthIncludingTrailingWhitespace<=text_width;
             }
-            check(fits,"hidden and protected descriptions fit the row in both languages");
+            check(fits,"hidden title and protected description fit the row in both languages");
         }
         l10n::SetLanguage(L"zh-CN");
         // Scrolled into view, both rows must answer with their own toggle target.

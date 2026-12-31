@@ -104,12 +104,12 @@ int RunFixture(bool actions_only) {
     vm.dup_drives = {{L"C: System", L"C:\\", true},
         {L"D: Very long volume label / 超长卷标 \U0001F4BE for layout", L"D:\\", false},
         {L"E: Data", L"E:\\", false}, {L"F: Archive", L"F:\\", false}};
-    ui::DuplicateGroupList groups = {{L"4 MB · 3 copies", {
-        {L"季度预算 \U0001F4C4.txt", L"C:\\Fixture\\one.txt", L"C:\\Fixture\\long\\one.txt · 2026/01/02", true},
-        {L"second-copy-with-a-long-file-name.txt", L"C:\\Fixture\\two.txt", L"C:\\Fixture\\long\\two.txt · 2026/01/01", false},
-        {L"第三份.txt", L"C:\\Fixture\\three.txt", L"C:\\Fixture\\three.txt · 2025/12/31", false}}}};
+    ui::DuplicateGroupList groups = {{L"4 MB  3 copies", {
+        {L"季度预算 \U0001F4C4.txt", L"C:\\Fixture\\one.txt", L"C:\\Fixture\\long\\one.txt  2026/01/02", true},
+        {L"second-copy-with-a-long-file-name.txt", L"C:\\Fixture\\two.txt", L"C:\\Fixture\\long\\two.txt  2026/01/01", false},
+        {L"第三份.txt", L"C:\\Fixture\\three.txt", L"C:\\Fixture\\three.txt  2025/12/31", false}}}};
     groups.push_back(groups.front());
-    groups.back().title = L"8 MB · 3 copies";
+    groups.back().title = L"8 MB  3 copies";
     const auto result_groups = std::make_shared<const ui::DuplicateGroupList>(std::move(groups));
     vm.dup_groups = result_groups;
 
@@ -151,7 +151,7 @@ int RunFixture(bool actions_only) {
                             vm.dup_skip_small_files = state != 3;
                             vm.dup_show_progress = state == 1;
                             vm.dup_progress_indeterminate = true;
-                            vm.dup_status = L"Listing · 128 files";
+                            vm.dup_status = L"Listing  128 files";
                             vm.dup_empty = state == 2 ? l10n::Get(l10n::StringId::DupNoResults) :
                                 state == 3 ? L"Unable to read the selected location / 无法读取选择的位置" :
                                 state == 4 ? l10n::Get(l10n::StringId::DupTruncated) : L"";
@@ -164,7 +164,11 @@ int RunFixture(bool actions_only) {
                             const float right = layout.duplicate_options.right - 16 * scale;
                             check(valid(layout.dup_scope_label, layout.dup_scope_row), "scope label stays within row");
                             check(valid(layout.dup_hint, layout.dup_scope_row), "hint stays within scope row");
-                            check(valid(layout.dup_min_description, layout.dup_min_row), "minimum-size description fits");
+                            check(valid(layout.dup_min_label, layout.dup_min_row) &&
+                                valid(layout.dup_min_size[0], layout.dup_min_row) &&
+                                (layout.dup_min_label.right <= layout.dup_min_size[0].left ||
+                                    layout.dup_min_label.bottom + 7 * scale <= layout.dup_min_size[0].top),
+                                "minimum-size label and choices fit without overlap");
                             check(nearly_equal(layout.dup_scope[2].right, right), "scope control is right aligned");
                             check(nearly_equal(layout.dup_min_size[2].right, right), "size control is right aligned");
                             if (!layout.dup_scope_stacked) {

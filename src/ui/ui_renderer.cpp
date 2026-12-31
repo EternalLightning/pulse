@@ -528,8 +528,12 @@ void MainRenderer::Render(const WindowViewModel& vm, const D2D1_RECT_F& rect,
         tw = std::min(tw, std::max(0.0f, rect.right - 2 * margin_ - 20 * scale_));
         float bw = tw + 20 * scale_;
         float bh = 24 * scale_;
-        float bx = std::min(vm.drag_badge_x + 14 * scale_, rect.right - bw - margin_);
-        float by = std::min(vm.drag_badge_y + 16 * scale_, rect.bottom - bh - margin_);
+        float bx = std::max(margin_, std::min(vm.drag_badge_x + 14 * scale_, rect.right - bw - margin_));
+        float by = std::max(margin_, std::min(vm.drag_badge_y + 16 * scale_, rect.bottom - bh - margin_));
+        if (vm.tab_drag_index >= 0 && !VerticalTabs()) {
+            bx = std::max(margin_, std::min(vm.drag_badge_x - bw * 0.5f, rect.right - bw - margin_));
+            by = std::max(by, title_bar_height_ + 4 * scale_);
+        }
         D2D1_RECT_F brc = D2D1::RectF(bx, by, bx + bw, by + bh);
         MakeBrush(dc, theme.surface_flyout, brFillHover_);
         FillRoundedRect(dc, brFillHover_.get(), brc.left, brc.top, bw, bh, 4 * scale_);
@@ -574,21 +578,22 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
     const float ctrlW = kCaptionButtonWidthDip * scale_;
     const TabStripMetrics strip = ComputeTabStrip(vm, rect.right);
     const bool rail = strip.vertical && SidebarRailLayout(VerticalTabsWidth(rect.right), scale_);
-    const bool high_contrast = strip.vertical && IsHighContrast();
+    const bool high_contrast = IsHighContrast();
     dc->PushAxisAlignedClip(strip.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
-    auto drawTab = [&](size_t i, float start, bool raised) {
+    auto drawTab = [&](size_t i, float start) {
         const bool active = vm.tabs[i].active;
         const bool pinned = vm.tabs[i].pinned;
         const auto& item = strip.items[i];
         auto tabRc = strip.SpanRect(start, start + (item.right - item.left));
+        const auto close_rc = TabCloseRect(tabRc, scale_);
         const float left = tabRc.left, tabY = tabRc.top;
         const float tabW = tabRc.right - left, tabH = tabRc.bottom - tabY;
         if (tabW <= 0 || tabH <= 0 || tabRc.right <= strip.viewport.left || left >= strip.viewport.right ||
             tabRc.bottom <= strip.viewport.top || tabY >= strip.viewport.bottom) return;
         const bool hovered = IsHovered(vm, HitTestResult::Tab, static_cast<int>(i)) ||
                              IsHovered(vm, HitTestResult::TabClose, static_cast<int>(i));
-        const bool connect = !strip.vertical && (active || raised);
-        const bool highlighted = high_contrast && (active || raised || hovered);
+        const bool connect = !strip.vertical && active;
+        const bool highlighted = high_contrast && (active || hovered);
         ChromeTabShape shape;
         shape.top_radius = theme.radius_control * scale_;
         shape.bottom_radius = 8.0f * scale_;
@@ -597,23 +602,12 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
         if (connect) tabRc.bottom = sheet_alpha_ < 1.0f ? std::round(h) : h + 1.0f;
         if (strip.vertical) {
             const float hot = ControlHoverOpacity(tabRc, hovered);
-            auto fill = raised && !high_contrast ? theme.surface_flyout :
-                active || highlighted ? theme.fill_selected : theme.fill_hover;
-            if (!active && !raised && !highlighted) fill.a *= hot;
+            auto fill = active || highlighted ? theme.fill_selected : theme.fill_hover;
+            if (!active && !highlighted) fill.a *= hot;
             if (fill.a > 0.0f) {
                 MakeBrush(dc, fill, brFillSelected_);
                 FillRoundedRect(dc, brFillSelected_.get(), left, tabY, tabW, tabH, shape.top_radius);
             }
-        } else if (raised) {
-            D2D1_RECT_F shadow = tabRc;
-            shadow.left += 1.0f * scale_;
-            shadow.top += 2.0f * scale_;
-            shadow.right -= 1.0f * scale_;
-            shadow.bottom += 1.0f * scale_;
-            MakeBrush(dc, D2D1::ColorF(0.0f, 0.0f, 0.0f, vm.dark ? 0.09f : 0.07f), brFillPressed_);
-            FillChromeTab(dc, brFillPressed_.get(), shadow, shape);
-            MakeBrush(dc, WindowSheetFill(vm, theme, sheet_alpha_), brFillSelected_);
-            FillChromeTab(dc, brFillSelected_.get(), tabRc, shape);
         } else if (active) {
             // A solid light plate remains identifiable over pale chrome and wallpapers.
             MakeBrush(dc, vm.dark || UsesNativeMica(vm)
@@ -690,10 +684,9 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
                      vm.tabs[i].title, titleLeft, tabY,
                      std::max(0.0f, tabW - 24.0f * scale_ - markerReserve - closeReserve), tabH, scale_);
         if (show_close) {
-            const float closeY = tabY + (tabH - closeSz) * 0.5f;
-            const float closeX = left + tabW - closePad - closeSz;
+            const float closeY = close_rc.top, closeX = close_rc.left;
             auto close_fill = theme.fill_hover;
-            close_fill.a *= ControlHoverOpacity(D2D1::RectF(closeX, closeY, closeX + closeSz, closeY + closeSz),
+            close_fill.a *= ControlHoverOpacity(close_rc,
                 IsHovered(vm, HitTestResult::TabClose, static_cast<int>(i)));
             if (close_fill.a > 0.0f) {
                 MakeBrush(dc, close_fill, brFillPressed_);
@@ -720,13 +713,7 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
         if (chip.group < 0 || chip.group >= static_cast<int>(vm.tab_groups.size())) continue;
         const TabGroupView& gv = vm.tab_groups[static_cast<size_t>(chip.group)];
         const D2D1_COLOR_F gc = HexColor(gv.color_rgb);
-        // Chip drag: the group's chip floats with its run (alone if collapsed).
-        float chipLeft = chip.left + gv.x_offset;
-        if (vm.tab_drag_chip && dragI >= 0 && dragI < static_cast<int>(vm.tabs.size()) &&
-            vm.tabs[static_cast<size_t>(dragI)].group == chip.group) {
-            chipLeft = gv.collapsed ? vm.tab_drag_x
-                                    : vm.tab_drag_x - chip.width - 4.0f * scale_;
-        }
+        const float chipLeft = chip.left + gv.x_offset;
         const auto rc = strip.ChipRect(chipLeft, chip.width, 4.0f * scale_);
         if (rc.bottom <= strip.viewport.top || rc.top >= strip.viewport.bottom) continue;
         const float cw = rc.right - rc.left, ch = rc.bottom - rc.top;
@@ -738,6 +725,8 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
         MakeBrush(dc, high_contrast ? theme.fill_selected : fill, brFillHover_);
         FillRoundedRect(dc, brFillHover_.get(), rc.left, rc.top, cw, ch,
                         5.0f * scale_);
+        if (gv.id == vm.tab_group_target)
+            painter_.StrokeRoundedRect(rc, 5 * scale_, high_contrast ? theme.text : theme.accent_ink, 2 * scale_);
         if (named) {
             MakeBrush(dc, high_contrast ? theme.text_selected : brighten(gc), brText_);
             DrawTextRect(dc, compositor_->SmallFormat(), brText_.get(), gv.name,
@@ -745,44 +734,41 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
         }
     }
     int activeI = -1;
-    const int dragN = std::max(1, vm.tab_drag_count);
-    auto inDragRun = [&](int i) { return dragI >= 0 && i >= dragI && i < dragI + dragN; };
-    for (size_t i = 0; i < vm.tabs.size(); ++i) {
-        if (vm.tabs[i].hidden) continue;
-        if (inDragRun(static_cast<int>(i))) continue;
-        if (vm.tabs[i].active) {
-            activeI = static_cast<int>(i);
-            continue;
-        }
-        const float left = strip.items[i].left + vm.tabs[i].x_offset * strip.pitch;
-        drawTab(i, left, false);
-    }
-    if (activeI >= 0 && !inDragRun(activeI) && !vm.tabs[static_cast<size_t>(activeI)].hidden) {
-        const size_t i = static_cast<size_t>(activeI);
-        const float left = strip.items[i].left + vm.tabs[i].x_offset * strip.pitch;
-        drawTab(i, left, false);
-    }
-    // The dragged run floats as one block (browser group drag); collapsed
-    // members stay hidden and do not take float width.
-    if (dragI >= 0 && dragI < static_cast<int>(vm.tabs.size())) {
-        float floatX = vm.tab_drag_x;
-        for (int k = 0; k < dragN && dragI + k < static_cast<int>(vm.tabs.size()); ++k) {
-            if (vm.tabs[static_cast<size_t>(dragI + k)].hidden) continue;
-            drawTab(static_cast<size_t>(dragI + k), floatX, true);
-            floatX += strip.pitch;
-        }
-    }
-
-    auto tab_left_at = [&](int i) -> float {
-        if (inDragRun(i)) {
-            float left = vm.tab_drag_x;
-            for (int k = dragI; k < i; ++k)
-                if (!vm.tabs[static_cast<size_t>(k)].hidden) left += strip.pitch;
-            return left;
-        }
-        return strip.items[static_cast<size_t>(i)].left
-            + vm.tabs[static_cast<size_t>(i)].x_offset * strip.pitch;
+    auto tab_left_at = [&](int i) {
+        return strip.items[i].left + vm.tabs[i].x_offset * strip.pitch;
     };
+    auto paint = [&](int i) {
+        const float left = tab_left_at(i);
+        const auto rc = strip.SpanRect(left, left + strip.items[i].right - strip.items[i].left);
+        const bool dim = !high_contrast && dragI >= 0 && i >= dragI && i < dragI + vm.tab_drag_count;
+        if (dim) dc->PushLayer(D2D1::LayerParameters(rc, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            D2D1::IdentityMatrix(), 1.0f - 0.62f * vm.tab_drag_lift), nullptr);
+        drawTab(i, left);
+        if (dim) dc->PopLayer();
+        const int group = vm.tabs[i].group;
+        const bool join = vm.tab_group_target && group >= 0 && group < static_cast<int>(vm.tab_groups.size()) &&
+            vm.tab_groups[group].id == vm.tab_group_target;
+        const auto ink = high_contrast ? theme.text : theme.accent_ink;
+        if (join || i == vm.tab_split_target || (high_contrast && i == dragI))
+            painter_.StrokeRoundedRect(rc, theme.radius_control * scale_, ink, 2 * scale_);
+        if (i == vm.tab_split_candidate) {
+            MakeBrush(dc, ink, brAccent_);
+            FillRoundedRect(dc, brAccent_.get(), rc.left, rc.bottom - 3 * scale_,
+                (rc.right - rc.left) * vm.tab_split_progress, 3 * scale_, scale_);
+        }
+    };
+    for (int i = 0; i < static_cast<int>(vm.tabs.size()); ++i) {
+        if (vm.tabs[i].hidden) continue;
+        if (vm.tabs[i].active) activeI = i;
+        else paint(i);
+    }
+    if (activeI >= 0) paint(activeI);
+    if (vm.tab_drop_line >= 0) {
+        const auto line = strip.SpanRect(vm.tab_drop_line - 1.5f * scale_, vm.tab_drop_line + 1.5f * scale_);
+        MakeBrush(dc, high_contrast ? theme.text : theme.accent, brAccent_);
+        FillRoundedRect(dc, brAccent_.get(), line.left, line.top, line.right - line.left,
+            line.bottom - line.top, scale_);
+    }
     const auto active = std::find_if(vm.tabs.begin(), vm.tabs.end(),
         [](const TabView& tab) { return tab.active && !tab.hidden; });
     if (active != vm.tabs.end()) {
@@ -811,7 +797,7 @@ void MainRenderer::DrawTitleBar(const WindowViewModel& vm, const D2D1_RECT_F& re
     }
     dc->PopAxisAlignedClip();
 
-    const int connected = dragI >= 0 ? dragI : activeI;
+    const int connected = activeI;
     if (!strip.vertical && connected >= 0 && connected < static_cast<int>(vm.tabs.size())) {
         const auto& connected_item = strip.items[static_cast<size_t>(connected)];
         const float connW = connected_item.right - connected_item.left;
@@ -1164,8 +1150,10 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
     scroll.offset = std::clamp(scroll.offset, 0.0f, m.scroll_max);
     const bool layout_changed = scroll.active != active || scroll.count != vm.tabs.size() ||
         scroll.viewport_w != viewport_w || scroll.content_w != content_w || scroll.scale != scale_;
-    if (layout_changed || vm.tab_drag_index >= 0) scroll.animation.Reset();
-    if (layout_changed && vm.tab_drag_index < 0) {
+    const bool dragging = vm.tab_drag_index >= 0;
+    if (layout_changed || dragging != (scroll.drag_started != 0)) scroll.animation.Reset();
+    if (dragging && !scroll.drag_started) scroll.drag_started = AnimationTimeMs();
+    if (layout_changed && !dragging) {
         const float before = scroll.offset;
         float reveal_left = 0.0f, reveal_right = 0.0f;
         if (active >= 0) {
@@ -1194,6 +1182,8 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
                     std::max(viewport_w, std::abs(target - before)), AnimationTimeMs(), MotionEnabled());
             }
         }
+    }
+    if (layout_changed) {
         scroll.active = active;
         scroll.count = vm.tabs.size();
         scroll.viewport_w = viewport_w;
@@ -1234,11 +1224,17 @@ MainRenderer::TabStripMetrics MainRenderer::ComputeTabStrip(
         m.items.push_back({nullptr, group_id, chip.left, chip.left + chip.width});
     }
     m.items.push_back({nullptr, -1, m.new_button.left, m.new_button.right});
-    const bool reordering = vm.tab_drag_index >= 0 || std::any_of(vm.tabs.begin(), vm.tabs.end(),
-        [](const TabView& tab) { return tab.x_offset != 0; }) ||
-        std::any_of(vm.tab_groups.begin(), vm.tab_groups.end(),
-            [](const TabGroupView& group) { return group.x_offset != 0; });
-    tab_close_.Apply(m.items, AnimationTimeMs(), window_w, scale_, motion_enabled_ && !reordering);
+    // A second gesture can begin while survivors of the first merge are moving.
+    // Freeze that displayed geometry until release, then rebase the remaining slide.
+    if (!dragging && scroll.drag_started) {
+        if (tab_close_.Pending()) {
+            auto visible = m.items;
+            tab_close_.Apply(visible, scroll.drag_started, window_w, scale_, motion_enabled_);
+            if (tab_close_.Pending()) tab_close_.Capture(std::move(visible), window_w, scale_);
+        }
+        scroll.drag_started = 0;
+    }
+    tab_close_.Apply(m.items, dragging ? scroll.drag_started : AnimationTimeMs(), window_w, scale_, motion_enabled_);
     if (m.vertical && tab_close_.Pending()) {
         // A tab opened before the first close frame may occupy a survivor's
         // old row. Invalidate that capture before drawing or testing hits.
@@ -1278,9 +1274,17 @@ bool MainRenderer::ScrollTabStrip(const WindowViewModel& vm, float window_w, flo
     return previous != tab_strip_scroll_.offset || tab_strip_scroll_.animation.Pending();
 }
 
+void MainRenderer::ScrollDraggedTabs(float delta, uint64_t now) {
+    auto& strip = tab_strip_scroll_;
+    if (!delta) strip.animation.Reset();
+    else strip.animation.ScrollBy(strip.offset, delta, strip.content_w - strip.viewport_w,
+        strip.viewport_w, now, MotionEnabled());
+}
+
 bool MainRenderer::TickSurfaceScroll(uint64_t now) {
     auto& strip = tab_strip_scroll_;
-    bool changed = strip.animation.Tick(strip.offset,
+    // Edge dragging advances its own input on the same frame as drop resolution.
+    bool changed = !strip.drag_started && strip.animation.Tick(strip.offset,
         std::max(0.0f, strip.content_w - strip.viewport_w), now, MotionEnabled());
     const bool preview_scrollable = details_preview_ready_ && !details_viewport_.image &&
         !DetailsPreviewPointerActive();

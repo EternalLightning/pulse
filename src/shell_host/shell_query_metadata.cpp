@@ -3,6 +3,7 @@
 // Modified by EternalLightning for this independent distribution, including licensing notices.
 // Existing third-party notices and license terms remain applicable.
 
+#include "../common/native_path.h"
 #include "shell_query_metadata.h"
 #include "../fs/cloud_state.h"
 #include "../common/path_utils.h"
@@ -158,11 +159,9 @@ void QueryShellShortcut(const ipc::ShellQueryRequest& request, ipc::ShellQueryRe
     if (FAILED(result.error)) return;
     if (!raw[0]) { result.error = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND); return; }
     std::wstring target(raw.data());
-    std::wstring probe = target;
-    if (probe.size() >= MAX_PATH && !probe.starts_with(L"\\\\?\\")) {
-        if (probe.starts_with(L"\\\\")) probe = L"\\\\?\\UNC\\" + probe.substr(2);
-        else if (probe.size() > 2 && probe[1] == L':') probe = L"\\\\?\\" + probe;
-    }
+    pulse::path::NormalizeSeparators(target);
+    const auto probe = target.size() >= MAX_PATH && (target.starts_with(L"\\\\") || target[1] == L':')
+        ? pulse::path::ExtendedAbsolutePath(target) : target;
     WIN32_FILE_ATTRIBUTE_DATA attributes{};
     if (!GetFileAttributesExW(probe.c_str(), GetFileExInfoStandard, &attributes)) {
         result.error = LastError(); return;

@@ -123,6 +123,7 @@ void SyncUiScheduling(AppState& s) {
         plan.Include(s.ui_schedule.operation_window_due);
         if (visible) {
             plan.Include(s.dragHoverTab.due);
+            plan.Include(s.tabDrag.due);
             plan.Include(HoverTooltipDeadline(s));
             plan.Include(s.renderer.DetailsPreviewDeadline());
             plan.Include(EmbeddedTerminalCaretDeadline(s));
@@ -167,6 +168,7 @@ bool RunUiDeadlines(AppState& s, uint64_t now) {
         if (valid) ShowRenameOverlay(s);
     }
     if (IsWindowVisible(s.hwnd) && !IsIconic(s.hwnd)) {
+        if (s.tabDrag.due && s.tabDrag.due <= now) dirty = true;
         // OLE may not send another DragOver while the pointer is stationary.
         if (s.dragHoverTab.due && s.dragHoverTab.due <= now) {
             if (s.dropTarget && s.dropTarget->HasActiveDrag()) s.dropTarget->RefreshDragFeedback();

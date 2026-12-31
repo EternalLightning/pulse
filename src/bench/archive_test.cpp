@@ -32,6 +32,9 @@ std::string DiagnosticUtf8(const std::wstring& text) {
     if (size) WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), size, nullptr, nullptr);
     return result;
 }
+std::wstring ExtendedPath(fs::path path) {
+    return L"\\\\?\\" + path.make_preferred().wstring();
+}
 int ArchiveWriteTests(const fs::path& root) {
     fs::create_directories(root / L"source/包内/子目录");
     fs::create_directories(root / L"addition");
@@ -63,6 +66,14 @@ int ArchiveWriteTests(const fs::path& root) {
         Check(created.outcome == ArchiveOutcome::Success && contains(list, L"包内/旧.txt") &&
             contains(list, L"abc.txt"), "create ZIP or 7z with nested Unicode names");
         if (created.outcome != ArchiveOutcome::Success) continue;
+        const auto copy = root / (L"extended-" + fs::path(path).filename().wstring());
+        fs::copy_file(path, copy);
+        const auto edited = EditArchive(ExtendedPath(copy), L"包内/子目录/",
+            {{(root / L"addition/新.txt").wstring(), {}}}, {}, &cancel);
+        show_error(edited);
+        Check(edited.outcome == ArchiveOutcome::Success &&
+            contains(ListArchive(copy.wstring()), L"包内/子目录/新.txt"),
+            "extended archive path supports nested additions");
         const auto duplicate = CreateArchive(path, sources, options, true, &cancel);
         Check(duplicate.outcome == ArchiveOutcome::Success && duplicate.path != path && fs::exists(path),
             "quick compression finds a new name without overwriting");
@@ -790,6 +801,21 @@ void DirectExtractionTests() {
     const auto outside_unchanged = [&] { return read(root / L"outside/nested/file.txt") == "outside-original"; };
     const auto archive = root / L"plain.zip";
     Check(Pack(archive, root / L"source", L"-mx=0"), "create direct-extraction ZIP fixture");
+    const auto extended = ExtendedPath(root / L"extended");
+    std::wstring extended_error;
+    Check(ExtractArchive(archive.wstring(), extended, {}, L"", extended_error) &&
+          read(root / L"extended/nested/file.txt") == payload && fs::is_directory(root / L"extended/nested/empty"),
+          "extended-length destination supports explicit directories and nested files");
+    const auto implicit = root / L"implicit.zip";
+    EmptyZipEntries(implicit, {"one/two/file.txt", "one/two/other.txt"});
+    const auto selected = ExtractArchive(implicit.wstring(), extended, {L"one/two/file.txt"}, L"", nullptr, {});
+    Check(selected.outcome == ArchiveOutcome::Success && fs::is_regular_file(root / L"extended/one/two/file.txt") &&
+        !fs::exists(root / L"extended/one/two/other.txt"), "extended destination supports implicit directories and selection");
+    std::ofstream(root / L"extended/one/two/file.txt") << "old";
+    const auto replacement = ExtractArchive(implicit.wstring(), extended, {L"one/two/file.txt"}, L"", nullptr, {},
+        [](const ConflictItemInfo&) { return ArchiveConflictDecision{ConflictChoice::Replace}; });
+    Check(replacement.outcome == ArchiveOutcome::Success && fs::is_regular_file(root / L"extended/one/two/file.txt") &&
+        fs::file_size(root / L"extended/one/two/file.txt") == 0, "extended destination replaces nested conflicts");
     bool direct_seen = false, no_list = true;
     std::vector<ArchiveProgress> updates;
     auto result = ExtractArchiveForTest(archive.wstring(), (root / L"direct").wstring(),

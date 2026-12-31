@@ -124,6 +124,16 @@ int RunContentScopeCases() {
     const auto hits = Search(request, progress);
     Check(hits.size() == 1 && hits[0].path == (root / L"Windows" / L"kept.txt").wstring(),
         L"manual scanning retains ordinary Windows-named children");
+    Check(path::ExtendedAbsolutePath(L"//server/share/folder/file") == LR"(\\?\UNC\server\share\folder\file)" &&
+        path::ExtendedAbsolutePath(LR"(\\?\UNC\server\share/folder)") == LR"(\\?\UNC\server\share\folder)" &&
+        path::ExtendedAbsolutePath(L"X:/folder/file") == LR"(\\?\X:\folder\file)",
+        L"extended paths normalize DOS and UNC separators without duplicating prefixes");
+    request.root = root.wstring() + L"/Windows";
+    Check(Search(request, progress).size() == 1, L"mixed separators in a content search root");
+    request.candidate_paths = {LR"(\\?\)" + request.root + L"/kept.txt"};
+    Check(Search(request, progress).size() == 1, L"mixed separators in an extended content candidate");
+    request.candidate_paths.clear();
+    Check(index::ContentScopeKey(LR"(\\?\X:\)") == LR"(\\?\x:\)", L"extended drive root keeps its separator");
     size_t enumerations = 0;
     index::ContentSearchEnumerationHooks hooks;
     hooks.first = [&](const auto&, auto&) -> HANDLE {

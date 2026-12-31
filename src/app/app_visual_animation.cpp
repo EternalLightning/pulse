@@ -71,10 +71,11 @@ void TickTabTransitions(AppState& s) {
         const float t = std::chrono::duration<float, std::milli>(now - it->second.t0).count()
             / static_cast<float>(it->second.durationMs);
         if (t >= 1.0f) {
-            s.tabOffsets.erase(it->first);
+            if (it->second.end == 0) s.tabOffsets.erase(it->first);
+            else s.tabOffsets[it->first] = it->second.end;
             it = s.tabTracks.erase(it);
         } else {
-            s.tabOffsets[it->first] = it->second.start * (1.0f - TagEaseInOutQuad(t));
+            s.tabOffsets[it->first] = std::lerp(it->second.start, it->second.end, TagEaseInOutQuad(t));
             ++it;
         }
     }
@@ -96,10 +97,11 @@ void TickTabTransitions(AppState& s) {
         const float t = std::chrono::duration<float, std::milli>(now - it->second.t0).count()
             / static_cast<float>(it->second.durationMs);
         if (t >= 1.0f) {
-            s.chipOffsets.erase(it->first);
+            if (it->second.end == 0) s.chipOffsets.erase(it->first);
+            else s.chipOffsets[it->first] = it->second.end;
             it = s.chipTracks.erase(it);
         } else {
-            s.chipOffsets[it->first] = it->second.start * (1.0f - TagEaseInOutQuad(t));
+            s.chipOffsets[it->first] = std::lerp(it->second.start, it->second.end, TagEaseInOutQuad(t));
             ++it;
         }
     }

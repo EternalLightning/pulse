@@ -362,7 +362,7 @@ struct OperationCenterTestPeer {
         running.task_id = 7; running.active = true; running.phase = ops::OpPhase::Running;
         running.percent = 43; running.total_items = 21; running.completed_items = 9;
         running.bytes_per_second = 54 * 1024 * 1024; running.eta_seconds = 62;
-        running.summary = L"正在复制 · Copying 21 files";
+        running.summary = L"正在复制  Copying 21 files";
         running.current_item = L"C:\\fixture\\deep\\a-long-current-file-name-to-ellipsize-123456789012345678901234567890.txt";
         ops::OpStatus paused_task = running;
         paused_task.task_id = 8; paused_task.phase = ops::OpPhase::Paused;

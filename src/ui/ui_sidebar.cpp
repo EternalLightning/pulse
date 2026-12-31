@@ -565,17 +565,18 @@ void MainRenderer::DrawTrayDeck(const WindowViewModel& vm, const D2D1_RECT_F& pa
                 dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(box.left + 0.75f,
                     box.top + 0.75f, box.right - 0.75f, box.bottom - 0.75f),
                     12.0f * scale_, 12.0f * scale_), color(edge, a), 1.5f * scale_, dash.get());
-                const float mid = (box.top + box.bottom) * 0.5f;
-                D2D1_COLOR_F t1 = theme.text_secondary; t1.a *= a;
-                D2D1_COLOR_F t2 = theme.text_secondary; t2.a *= 0.75f * a;
-                painter_.DrawText(pulse::l10n::Get(pulse::l10n::StringId::StagingTrayEmpty),
-                    D2D1::RectF(box.left + 8.0f * scale_, mid - 20.0f * scale_,
-                                box.right - 8.0f * scale_, mid),
-                    compositor_->TextFormat(), t1, fluent::HorizontalAlignment::Center);
-                painter_.DrawText(pulse::l10n::Get(pulse::l10n::StringId::StagingTrayHelper),
-                    D2D1::RectF(box.left + 8.0f * scale_, mid + 1.0f * scale_,
-                                box.right - 8.0f * scale_, mid + 19.0f * scale_),
-                    compositor_->SmallFormat(), t2, fluent::HorizontalAlignment::Center);
+                const auto& hint = l10n::Get(l10n::StringId::StagingTrayHelper);
+                const float inset = 8 * scale_;
+                ComPtr<IDWriteTextLayout> layout;
+                if (factory && SUCCEEDED(typography::CreateTextLayout(factory, hint.c_str(),
+                        static_cast<UINT32>(hint.size()), subFmt, box.right - box.left - 2 * inset,
+                        box.bottom - box.top, &layout))) {
+                    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    compositor_->DrawTextLayout(D2D1::Point2F(box.left + inset, box.top), layout.get(),
+                        color(theme.text_secondary, a), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
             }
         }
     }

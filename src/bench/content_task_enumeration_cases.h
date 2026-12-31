@@ -69,6 +69,10 @@ int RunTaskEnumerationCases() {
     const bool narrow = run();
     Check(narrow && final.done && !final.error && hits.size() == 2 && !opened.contains(key(missing)) &&
         !opened.contains(key(other)), L"narrow task skips unrelated missing roots and sibling directories");
+    request.candidate_paths = {wanted.wstring() + L"/wanted.txt"};
+    Check(run() && !final.error && hits.contains(key(wanted / L"wanted.txt")),
+        L"mixed separators in task search candidates");
+    request.candidate_paths.clear();
     // Only the directory listing reports recall. A fresh metadata probe on
     // these local fixtures would incorrectly admit both items.
     auto mark_online = [](WIN32_FIND_DATAW& data) {

@@ -22,11 +22,6 @@
 
 namespace pulse::index {
 namespace {
-std::wstring NativePath(const std::wstring &path) {
-    if (path.starts_with(L"\\\\?\\"))
-        return path;
-    return path.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + path.substr(2) : L"\\\\?\\" + path;
-}
 uint64_t Time(FILETIME value) {
     return (uint64_t(value.dwHighDateTime) << 32) | value.dwLowDateTime;
 }
@@ -325,7 +320,7 @@ bool RunContentTaskSupplement(const ContentIndexConfig &config, const ContentSea
                             DocumentReadMetrics document_metrics;
                             try {
                                 std::wstring body;
-                                const auto native = NativePath(job.path);
+                                const auto native = pulse::path::ExtendedAbsolutePath(job.path);
                                 WIN32_FILE_ATTRIBUTE_DATA data{};
                                 // Metadata opens may block on a device. They belong to
                                 // workers, never the single candidate enumerator.
@@ -469,7 +464,8 @@ bool RunContentTaskSupplement(const ContentIndexConfig &config, const ContentSea
                 };
                 if (!request.candidate_paths.empty()) {
                     std::set<std::wstring> visited;
-                    for (const auto& path : request.candidate_paths) {
+                    for (auto path : request.candidate_paths) {
+                        pulse::path::NormalizeSeparators(path);
                         if (visited.insert(ContentScopeKey(path)).second && !visit(path)) break;
                     }
                 } else if (config.shared_scope) {
@@ -531,14 +527,14 @@ bool RunContentTaskSupplement(const ContentIndexConfig &config, const ContentSea
                             return;
                         if (!ContentRequestIntersectsPath(request, path))
                             return;
-                        const DWORD attrs = GetFileAttributesW(NativePath(path).c_str());
+                        const DWORD attrs = GetFileAttributesW(pulse::path::ExtendedAbsolutePath(path).c_str());
                         if (attrs != INVALID_FILE_ATTRIBUTES && fs::IsCloudPlaceholder(attrs))
                             return;
                         Frame frame;
                         frame.path = path;
                         frame.find = enumeration_hooks && enumeration_hooks->first
                             ? enumeration_hooks->first(path, frame.data)
-                            : FindFirstFileExW(JoinContentPath(NativePath(path), L"*").c_str(), FindExInfoBasic, &frame.data,
+                            : FindFirstFileExW(JoinContentPath(pulse::path::ExtendedAbsolutePath(path), L"*").c_str(), FindExInfoBasic, &frame.data,
                                               FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
                         if (frame.find != INVALID_HANDLE_VALUE)
                             stack.push_back(std::move(frame));

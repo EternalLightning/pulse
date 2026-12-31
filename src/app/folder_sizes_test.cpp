@@ -42,8 +42,8 @@ struct FolderSizesUiTest {
                 pane.selected_index = 1; pane.selected_count = 1;
                 const wchar_t* names[] = {L"项目资料", L"设计素材", L"照片归档", L"工作文档", L"视频素材",
                     L"下载整理", L"共享资料", L"历史备份", L"空文件夹"};
-                const wchar_t* sizes[] = {L"12.8 GB · 索引估算", L"4.62 GB", L"86.3 GB", L"328 MB", L"24.6 GB · 更新中",
-                    L"计算中…", L"点击统计", L"8.4 GB · 部分统计", L"0 B"};
+                const wchar_t* sizes[] = {L"12.8 GB  索引估算", L"4.62 GB", L"86.3 GB", L"328 MB", L"24.6 GB  更新中",
+                    L"计算中…", L"点击统计", L"8.4 GB  部分统计", L"0 B"};
                 for (int i = 0; i < 9; ++i) {
                     ListEntryView e;
                     e.name = names[i]; e.is_dir = true; e.path = pane.path + L"\\" + names[i];

@@ -8,6 +8,7 @@
 #include "../common/path_parent.h"
 #include "../common/localization.h"
 #include "archive.h"
+#include "archive_paths.h"
 #include "destination_guard.h"
 #include "../common/json_utils.h"
 #include "../common/path_utils.h"
@@ -104,7 +105,7 @@ public:
             if (entry.is_dir) continue;
             const auto found = items_.find(entry.path);
             if (found == items_.end()) continue;
-            const auto output = target_ / entry.path;
+            const auto output = ArchiveMemberPath(target_, entry.path);
             if (!guard.Capture(output.wstring(), error) ||
                 !guard.PinDirectories(pulse::path::ParentDirectory(output).wstring(), error) ||
                 std::any_of(guard.Impacts().begin(), guard.Impacts().end(), [](const auto& impact) {
@@ -143,7 +144,7 @@ public:
             }
         }
         handles.clear();
-        for (const auto& entry : selected) if (!entry.is_dir) guard.ForgetLeaf((target_ / entry.path).wstring());
+        for (const auto& entry : selected) if (!entry.is_dir) guard.ForgetLeaf(ArchiveMemberPath(target_, entry.path).wstring());
         return true;
     }
 
@@ -163,7 +164,7 @@ public:
                     std::vector<uint8_t> bytes(line_.begin() + 2, line_.end());
                     std::wstring name;
                     if (DecodeUtf8Bytes(bytes, name)) {
-                        std::replace(name.begin(), name.end(), L'\\', L'/');
+                        NormalizeArchiveKey(name);
                         if (active_.contains(name)) reported_.insert(std::move(name));
                     }
                 }
@@ -173,7 +174,7 @@ public:
         for (auto it = reported_.begin(); it != reported_.end();) {
             auto& item = items_[*it];
             if (item.handle) { it = reported_.erase(it); continue; }
-            HANDLE raw = CreateFileW((target_ / *it).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            HANDLE raw = CreateFileW(ArchiveMemberPath(target_, *it).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
                 nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
             if (raw != INVALID_HANDLE_VALUE) { item.handle.reset(raw); it = reported_.erase(it); }
             else ++it;

@@ -10,6 +10,7 @@
 #include "../common/file_name.h"
 #include "../common/file_operation_error.h"
 #include "destination_guard.h"
+#include "archive_paths.h"
 #include "archive_retry.h"
 #include "archive_tool.h"
 #include <windows.h>
@@ -196,10 +197,6 @@ ProcessResult Run(const std::vector<std::wstring>& args, const std::atomic_bool*
                 std::to_wstring(*result.exit_code);
     }
     return result;
-}
-std::wstring Normalize(std::wstring path) {
-    std::replace(path.begin(), path.end(), L'\\', L'/');
-    return path;
 }
 bool SafeName(const std::wstring& path) {
     if (path.empty() || path.front() == L'/') return false;
@@ -466,7 +463,8 @@ bool IsArchivePath(const std::wstring& path) {
         extension == L".tbz2" || extension == L".txz" || extension == L".zst";
 }
 bool IsSafeArchiveMember(const std::wstring& path) {
-    std::wstring normalized = Normalize(path);
+    std::wstring normalized = path;
+    NormalizeArchiveKey(normalized);
     if (!normalized.empty() && normalized.back() == L'/') normalized.pop_back();
     return SafeName(normalized);
 }
@@ -513,7 +511,7 @@ ArchiveResult ParseListing(ProcessResult run) {
     bool local_record = false, descriptor_error = false, damaged_local_record = false;
     auto flush = [&]() {
         if (!has_path) return;
-        entry.path = Normalize(entry.path);
+        NormalizeArchiveKey(entry.path);
         while (!entry.path.empty() && entry.path.back() == L'/') entry.path.pop_back();
         if (!SafeName(entry.path)) unsafe = true;
         damaged_local_record |= local_record && descriptor_error;
@@ -647,7 +645,7 @@ ArchiveOperationResult ExtractArchiveImpl(const std::wstring& path, const std::w
         for (const auto& entry : listing.entries) {
             bool include = selected_paths.empty();
             for (auto wanted : selected_paths) {
-                wanted = Normalize(wanted);
+                NormalizeArchiveKey(wanted);
                 if (entry.path == wanted || (!wanted.empty() && wanted.back() == L'/' && entry.path.starts_with(wanted))) include = true;
             }
             if (include) selected.push_back(entry);
@@ -682,7 +680,7 @@ ArchiveOperationResult ExtractArchiveImpl(const std::wstring& path, const std::w
         // Check every selected endpoint before creating directories or launching 7-Zip.
         for (const auto& entry : selected) {
             if (cancel && cancel->load()) { result.outcome = ArchiveOutcome::Cancelled; error = l10n::Get(l10n::StringId::ArchiveExtractCancelled).c_str(); return result; }
-            const auto output = target / fs::path(entry.path);
+            const auto output = ArchiveMemberPath(target, entry.path);
             if (!CapturePlain(destination_guard, output, error)) return result;
             const DWORD attributes = GetFileAttributesW(output.c_str());
             if (attributes != INVALID_FILE_ATTRIBUTES) {
@@ -725,7 +723,7 @@ ArchiveOperationResult ExtractArchiveImpl(const std::wstring& path, const std::w
         if (!destination_guard.EnsureDirectories(target.wstring(), error)) return result;
         for (const auto& entry : pending) {
             if (cancel && cancel->load()) { result.outcome = ArchiveOutcome::Cancelled; error = l10n::Get(l10n::StringId::ArchiveExtractCancelled).c_str(); return result; }
-            const auto output = target / fs::path(entry.path);
+            const auto output = ArchiveMemberPath(target, entry.path);
             const auto directory = entry.is_dir ? output : pulse::path::ParentDirectory(output);
             if (!destination_guard.EnsureDirectories(directory.wstring(), error)) return result;
         }
@@ -745,7 +743,7 @@ ArchiveOperationResult ExtractArchiveImpl(const std::wstring& path, const std::w
             // Keep directory leases throughout the child process. -aos skips existing
             // files for extract-all and collisions observed after our preflight.
             for (const auto& entry : pending) {
-                const auto output = target / fs::path(entry.path);
+                const auto output = ArchiveMemberPath(target, entry.path);
                 const auto directory = entry.is_dir ? output : pulse::path::ParentDirectory(output);
                 if (!destination_guard.Check(directory.wstring(), error)) return result;
             }
@@ -773,7 +771,7 @@ ArchiveOperationResult ExtractArchiveImpl(const std::wstring& path, const std::w
                 return result;
             }
             for (const auto& entry : pending) {
-                const auto output = target / fs::path(entry.path);
+                const auto output = ArchiveMemberPath(target, entry.path);
                 const auto directory = entry.is_dir ? output : pulse::path::ParentDirectory(output);
                 if (!destination_guard.Check(directory.wstring(), error)) return result;
                 const DWORD attributes = GetFileAttributesW(output.c_str());
@@ -795,7 +793,7 @@ ArchiveOperationResult ExtractArchiveImpl(const std::wstring& path, const std::w
             auto& collision = collisions[index];
             if (!apply_all && !(cancel && cancel->load())) {
                 ConflictItemInfo conflict;
-                conflict.source = (fs::path(path) / fs::path(collision.entry.path)).wstring();
+                conflict.source = ArchiveMemberPath(path, collision.entry.path).wstring();
                 conflict.destination = collision.output.wstring();
                 conflict.source_size = collision.entry.size;
                 conflict.source_modified = collision.entry.mtime;
@@ -864,14 +862,14 @@ ArchiveOperationResult ExtractArchiveImpl(const std::wstring& path, const std::w
                     error = l10n::Get(l10n::StringId::ArchiveExtractCancelled);
                     return result;
                 }
-                const auto staged = payload / fs::path(collision.entry.path);
+                const auto staged = ArchiveMemberPath(payload, collision.entry.path);
                 if (!CapturePlain(stage.guard, staged, error) ||
                     !stage.guard.PinDirectories(pulse::path::ParentDirectory(staged).wstring(), error) ||
                     !CommitExtractedCollision(collision, staged, backups / std::to_wstring(index),
                         stage.guard, destination_guard, stage.keep, error)) return result;
             }
         }
-        if (opened_path) *opened_path = (target / selected.front().path).make_preferred().wstring();
+        if (opened_path) *opened_path = ArchiveMemberPath(target, selected.front().path).wstring();
         result.outcome = ArchiveOutcome::Success;
         tracker.Begin(ArchivePhase::Completed, total_bytes + staged_bytes,
             pending.size() + staged_entries.size(), GetTickCount64());

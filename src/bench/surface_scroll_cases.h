@@ -45,6 +45,21 @@ struct SurfaceScrollUiTest {
         vm.tab_drag_index = 0;
         renderer.ComputeTabStrip(vm, 480.0f);
         check(!renderer.SurfaceScrollAnimating(), "tab dragging cancels strip momentum");
+        const auto edge_now = AnimationTimeMs();
+        const float edge_start = renderer.tab_strip_scroll_.offset;
+        renderer.ScrollDraggedTabs(-60, edge_now);
+        renderer.ComputeTabStrip(vm, 480.0f);
+        renderer.ScrollDraggedTabs(-60, edge_now + 40);
+        const float edge_middle = renderer.ComputeTabStrip(vm, 480.0f).scroll_offset;
+        check(edge_middle < edge_start && edge_middle > edge_start - 60 && renderer.SurfaceScrollAnimating(),
+            "stationary edge drag survives remeasurement and moves through intermediate positions");
+        renderer.ScrollDraggedTabs(0, edge_now + 40);
+        renderer.ScrollDraggedTabs(60, edge_now + 40);
+        renderer.ScrollDraggedTabs(60, edge_now + 80);
+        const float reversed = renderer.ComputeTabStrip(vm, 480.0f).scroll_offset;
+        renderer.ScrollDraggedTabs(0, edge_now + 80);
+        check(reversed > edge_middle && !renderer.SurfaceScrollAnimating(),
+            "reversing the edge drag starts at its visible position and releasing stops it");
         vm.tab_drag_index = -1;
 
         vm.vertical_tabs = true;

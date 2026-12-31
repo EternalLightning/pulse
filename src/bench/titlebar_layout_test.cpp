@@ -82,6 +82,33 @@ void GeometryCases(pulse::ui::MainRenderer& renderer) {
     using Hit = pulse::ui::HitTestResult;
     for (const float scale : {1.0f, 1.25f, 1.5f}) {
         renderer.SetScale(scale);
+        {
+            auto vm = MakeView(2);
+            const auto rect = D2D1::RectF(0, 0, 1100 * scale, 720 * scale);
+            D2D1_RECT_F tab{};
+            const auto close = [&](float inset, float dy) {
+                return renderer.HitTest(vm, rect, tab.right - inset * scale,
+                    (tab.top + tab.bottom) * 0.5f + dy * scale).region;
+            };
+            Check(renderer.TabItemRect(vm, rect.right, 1, &tab) &&
+                close(33.5f, -13.5f) == Hit::TabClose && close(6.5f, 13.5f) == Hit::TabClose &&
+                close(5.5f, 0) == Hit::Tab && close(34.5f, 0) == Hit::Tab &&
+                close(20, -14.5f) != Hit::TabClose && close(20, 14.5f) != Hit::TabClose,
+                "only the painted 28 DIP close button closes a tab");
+            auto& group = vm.sidebar.emplace_back();
+            group.id = static_cast<int>(pulse::app::SidebarSectionId::QuickAccess);
+            group.items.emplace_back().expandable = true;
+            D2D1_RECT_F row{};
+            const auto expand = [&](float dx, float dy) {
+                return renderer.HitTest(vm, rect, row.right - (17 - dx) * scale,
+                    (row.top + row.bottom) * 0.5f + dy * scale).region;
+            };
+            Check(renderer.SidebarRowRect(vm, rect.right, rect.bottom, group.id, 0, &row) &&
+                expand(-12.5f, -12.5f) == Hit::SidebarItemExpand &&
+                expand(12.5f, 12.5f) == Hit::SidebarItemExpand &&
+                expand(-13.5f, 0) == Hit::SidebarItem && expand(0, 13.5f) != Hit::SidebarItemExpand,
+                "sidebar disclosure has a 26 DIP target centered on its icon");
+        }
         for (const float width : {240.0f, 480.0f, 640.0f, 1280.0f}) {
             const auto bounds = D2D1::RectF(0, 0, width * scale, 600.0f * scale);
             for (const int count : {1, 6, 24, 72}) {
@@ -140,10 +167,11 @@ void GeometryCases(pulse::ui::MainRenderer& renderer) {
                 vm.tabs[0].active = true;
                 Check(ActiveFits(renderer, vm, bounds.right), "switching to the first pinned or ordinary tab reveals it");
                 vm.tab_drag_index = 0; vm.tab_drag_count = std::min(3, count);
-                vm.tab_drag_x = bounds.right - 120.0f * scale;
-                Check(CaptionHits(renderer, vm, bounds, scale), "floating drag runs cannot steal caption hits");
+                vm.tab_drop_line = bounds.right - 120.0f * scale;
+                Check(CaptionHits(renderer, vm, bounds, scale), "drag indicators cannot steal caption hits");
                 Check(!renderer.ScrollTabStrip(vm, bounds.right, 1), "scrolling does not move the drag coordinate system");
                 vm.tab_drag_index = -1;
+                vm.tab_drop_line = -1;
                 vm.tabs[0].x_offset = 1000.0f;
                 Check(CaptionHits(renderer, vm, bounds, scale), "animated sibling positions cannot steal caption hits");
             }
@@ -311,7 +339,33 @@ void VerticalTabs() {
     const bool found = s.renderer.TabItemRect(vm, width, 2, &third);
     const auto hit = s.renderer.HitTest(vm, bounds, third.right - 12, third.top + 16);
     Check(found && hit.region == Hit::TabClose && hit.index == 2, "close targets the visible row");
-    if (hit.region == Hit::TabClose) CloseLayoutTab(s, hit.index);
+    const auto button = MAKELPARAM(static_cast<int>(third.right - 12), static_cast<int>(third.top + 16));
+    const auto body = MAKELPARAM(static_cast<int>(third.left + 18), static_cast<int>(third.top + 16));
+    const auto press = [&] { HandleLButtonDown(&s, s.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, button); };
+    const auto release = [&] { HandleLButtonUp(&s, s.hwnd, WM_LBUTTONUP, 0, button); };
+    press();
+    Check(s.window_tabs.items.size() == 4 && s.tabClosePressed == s.window_tabs.items[2].get() &&
+        GetCapture() == s.hwnd, "close press captures without removing the tab");
+    HandleMouseMove(&s, s.hwnd, WM_MOUSEMOVE, MK_LBUTTON, body);
+    release();
+    Check(s.window_tabs.items.size() == 4 && !s.tabClosePressed && GetCapture() != s.hwnd,
+        "leaving the close button cancels even when release returns to the button");
+    press();
+    HandleLButtonUp(&s, s.hwnd, WM_LBUTTONUP, 0, body);
+    Check(s.window_tabs.items.size() == 4, "release outside cancels without a final mouse move");
+    press();
+    ReleaseCapture();
+    HandleCaptureChanged(&s, s.hwnd, WM_CAPTURECHANGED, 0, 0);
+    Check(!s.tabClosePressed, "losing capture clears the close press");
+    release();
+    Check(s.window_tabs.items.size() == 4, "late release after capture loss is harmless");
+    press();
+    std::swap(s.window_tabs.items[2], s.window_tabs.items[3]);
+    release();
+    Check(s.window_tabs.items.size() == 4, "a replacement tab in the same slot cannot be closed");
+    if (s.window_tabs.items.size() == 4) std::swap(s.window_tabs.items[2], s.window_tabs.items[3]);
+    press();
+    release();
     Check(s.window_tabs.items.size() == 3, "vertical close removes only the requested tab");
     s.window_tabs.NewTab(app::MakeSettingsPath(app::SettingsController::PageName(7)));
     s.settings.SelectPage(7);

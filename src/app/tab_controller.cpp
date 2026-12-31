@@ -308,12 +308,43 @@ void TabController::ShowTabMenu(WindowTabs& tabs, int tab_index, POINT screen_pt
         items.push_back(MenuItem(CmdTabRemoveFromGroup, TabText(Text::TabRemoveGroup)));
         items.back().separator_after = true;
     }
+    constexpr int stack_base = 0x10000;
+    std::vector<const LayoutTab*> targets;
+    if (callbacks_.can_stack && callbacks_.stack) {
+        ui::FluentMenuItem stack;
+        stack.text = l10n::Pick(L"上下分栏", L"Split top and bottom");
+        stack.pictogram = ui::fluent::MenuPictogram::LayoutStacked;
+        for (size_t i = 0; i < tabs.items.size(); ++i) {
+            if (!callbacks_.can_stack(tab_index, i)) continue;
+            if (std::any_of(tabs.tab_groups.begin(), tabs.tab_groups.end(), [&](const auto& group) {
+                return group.collapsed && group.id == tabs.items[i]->tab_group;
+            })) continue;
+            const auto title = std::to_wstring(i + 1) + L"  " + LayoutTabTitle(*tabs.items[i]);
+            stack.children.push_back(MenuItem(stack_base + static_cast<int>(targets.size()), title.c_str()));
+            targets.push_back(tabs.items[i].get());
+        }
+        if (!targets.empty()) items.push_back(std::move(stack));
+    }
     items.push_back(MenuItem(CmdTabClose, TabText(Text::TabClose), L"\xE711"));
     items.back().enabled = CanCloseTab(tabs, static_cast<size_t>(tab_index));
     items.push_back(MenuItem(CmdTabCloseOthers, TabText(Text::TabCloseOthers)));
     items.push_back(MenuItem(CmdTabCloseRight, TabText(Text::TabCloseRight)));
 
+    const auto* source = &tab;
     const int command = menu.TrackPopup(screen_pt, std::move(items));
+    if (static_cast<size_t>(tab_index) >= tabs.items.size() || tabs.items[tab_index].get() != source) return;
+    if (command >= stack_base && static_cast<size_t>(command - stack_base) < targets.size()) {
+        const auto* target = targets[command - stack_base];
+        for (size_t i = 0; i < tabs.items.size(); ++i) {
+            if (tabs.items[i].get() == target && callbacks_.can_stack(tab_index, i)) {
+                WillChangeTabStrip();
+                callbacks_.stack(tab_index, i);
+                Changed();
+                return;
+            }
+        }
+        return;
+    }
     if (command == CmdTabNewRight || command == CmdTabDuplicate) {
         const Tab* folder = tab.ActiveFolder();
         const Tab* current = tabs.Active() ? tabs.Active()->ActiveFolder() : nullptr;

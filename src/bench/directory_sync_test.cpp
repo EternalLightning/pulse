@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 using namespace pulse::fs;
@@ -54,7 +55,7 @@ bool Is(const DirectorySyncPlan& plan, std::wstring_view relative, SyncChange ch
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
     using M = DirectorySyncMode;
     try {
         Check(MapLinkedDirectory({L"\\\\?\\C:\\", L"\\\\?\\D:\\root"}, 0, L"\\\\?\\c:\\sub") ==
@@ -69,6 +70,11 @@ int main() {
             "navigation rejects dot segments with mixed separators");
         Check(MapLinkedDirectory({L"\\\\?\\UNC\\srv\\share\\", L"E:\\right"}, 0,
             L"\\\\?\\UNC\\SRV\\share\\sub") == L"E:\\right\\sub", "navigation maps a share root");
+
+        Check(MapLinkedDirectory({LR"(\\?\D:\left)", LR"(\\?\UNC\srv\share/right)"}, 0,
+            LR"(\\?\D:\left/sub/leaf)") == LR"(\\?\UNC\srv\share\right\sub\leaf)",
+            "linked navigation normalizes mixed separators before mapping an extended UNC destination");
+        if (argc == 2 && std::string_view(argv[1]) == "--linked-paths-only") return failures ? 1 : 0;
 
         Scratch scratch;
         const auto left = scratch.root / L"left", right = scratch.root / L"right";

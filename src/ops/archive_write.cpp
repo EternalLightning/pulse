@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../common/path_parent.h"
+#include "archive_paths.h"
 #include "archive_tool.h"
 #include "destination_guard.h"
 #include "../common/file_operation_error.h"
@@ -413,7 +414,7 @@ ArchiveWriteResult EditArchive(const std::wstring& path, const std::wstring& pre
             if (queued(member))
                 return WriteError(cancel, Pick(L"所选项目包含同名文件或文件夹。", L"The selection contains duplicate names."));
             if (!IsSafeArchiveMember(member)) return WriteError(cancel);
-            const auto target = input_dir / fs::path(member);
+            const auto target = ArchiveMemberPath(input_dir, member);
             fs::create_directories(pulse::path::ParentDirectory(target));
             std::wstring error;
             if (!PrepareInput(source, target, cancel, error)) return WriteError(cancel, std::move(error));

@@ -4,52 +4,55 @@
 // Existing third-party notices and license terms remain applicable.
 
 #include "tab_drag.h"
-#include "app_state.h"
-#include "tab_transfer.h"
+#include "app_internal.h"
+#include "../ui/animation_clock.h"
 
 #include <algorithm>
 #include <cmath>
-#include <numeric>
 
 namespace pulse {
 
-int TabDrag::Position() const {
-    const auto it = std::find(order.begin(), order.end(), index);
-    return it == order.end() ? -1 : static_cast<int>(it - order.begin());
-}
+using Kind = TabDropKind;
+using Strip = ui::MainRenderer::TabStripMetrics;
+constexpr uint64_t kMergeDelay = 180;
 
-void FillTabStripView(const AppState& s, ui::WindowViewModel& vm) {
-    const auto& drag = s.tabDrag;
-    const bool dragging = drag.active && !drag.split_target && drag.order.size() == s.window_tabs.items.size();
-    const auto order = dragging ? std::span<const int>(drag.order) : std::span<const int>{};
-    app::FillWindowTabStrip(vm, s.window_tabs, order);
-    vm.show_pinned_tab_names = s.appPrefs.show_pinned_tab_names;
-    if (dragging) {
-        vm.tab_drag_index = drag.run_length > 1 ? drag.run_start : drag.Position();
-        vm.tab_drag_x = drag.left;
-        vm.tab_drag_count = drag.run_length;
-        vm.tab_drag_chip = drag.from_chip;
+struct TabDragGeometry {
+    ui::WindowViewModel chrome;
+    Strip strip;
+    std::wstring title;
+    HWND image = nullptr;
+    Kind image_kind = Kind::Cancel;
+    float scale = 1;
+    int width = 0, height = 0;
+    int scroll = 0;
+    uint64_t scroll_time = 0;
+
+    ~TabDragGeometry() {
+        if (image) DestroyWindow(image);
     }
-    if (!s.tabOffsets.empty()) {
-        for (size_t pos = 0; pos < vm.tabs.size(); ++pos) {
-            const auto index = dragging ? static_cast<size_t>(drag.order[pos]) : pos;
-            const auto off = s.tabOffsets.find(s.window_tabs.items[index].get());
-            if (off != s.tabOffsets.end()) vm.tabs[pos].x_offset = off->second;
-        }
-    }
-    for (auto& group : vm.tab_groups) {
-        const auto off = s.chipOffsets.find(group.id);
-        if (off != s.chipOffsets.end()) group.x_offset = off->second;
-    }
-}
+};
 
 namespace {
-using Strip = ui::MainRenderer::TabStripMetrics;
-
-Strip MeasureStrip(const AppState& s) {
-    ui::WindowViewModel vm;
-    FillTabStripView(s, vm);
-    return s.renderer.ComputeTabStrip(vm, static_cast<float>(s.compositor.Width()));
+bool Current(const AppState& s) {
+    const auto& drag = s.tabDrag;
+    const auto& items = s.window_tabs.items;
+    if (!s.pane || drag.index < 0 || static_cast<size_t>(drag.index) >= items.size() ||
+        (drag.source && drag.source != items[drag.index].get())) return false;
+    if (!drag.active) return true;
+    if (!drag.geometry || drag.order.size() != items.size()) return false;
+    const auto& g = *drag.geometry;
+    if (s.scale != g.scale || s.compositor.Width() != g.width || s.compositor.Height() != g.height ||
+        s.renderer.VerticalTabs() != g.strip.vertical || (!drag.from_chip && s.window_tabs.Active() != drag.source))
+        return false;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& view = g.chrome.tabs[i];
+        if (items[i].get() != drag.order[i] || items[i]->pinned != view.pinned ||
+            items[i]->tab_group != (view.group < 0 ? 0 : g.chrome.tab_groups[view.group].id)) return false;
+    }
+    return std::equal(g.chrome.tab_groups.begin(), g.chrome.tab_groups.end(),
+        s.window_tabs.tab_groups.begin(), s.window_tabs.tab_groups.end(), [](const auto& a, const auto& b) {
+            return a.id == b.id && a.collapsed == b.collapsed && a.name == b.name;
+        });
 }
 
 void ClearSlides(AppState& s) {
@@ -59,317 +62,371 @@ void ClearSlides(AppState& s) {
     s.chipOffsets.clear();
 }
 
-float Offset(const auto& offsets, auto key) {
-    const auto it = offsets.find(key);
-    return it == offsets.end() ? 0.0f : it->second;
+float Offset(const auto& map, auto key) {
+    auto it = map.find(key);
+    return it == map.end() ? 0.0f : it->second;
 }
 
-// Tab offsets use slot units. Chips can be narrower than a slot and slide in pixels.
-void SlideTab(AppState& s, const app::LayoutTab* tab, float slots, int duration = 150) {
-    s.tabTracks[tab] = {slots, duration, std::chrono::steady_clock::now()};
-    s.tabOffsets[tab] = slots;
-}
-
-void SlideChip(AppState& s, int group, float pixels, int duration = 150) {
-    s.chipTracks[group] = {pixels, duration, std::chrono::steady_clock::now()};
-    s.chipOffsets[group] = pixels;
-}
-
-std::vector<int> TabGroups(const app::WindowTabs& tabs) {
-    std::vector<int> groups;
-    groups.reserve(tabs.items.size());
-    for (const auto& tab : tabs.items) groups.push_back(tab->tab_group);
-    return groups;
-}
-
-bool BeginDrag(AppState& s, int x) {
+bool Begin(AppState& s) {
     auto& drag = s.tabDrag;
     const auto& items = s.window_tabs.items;
-    const int count = static_cast<int>(items.size());
-    const auto strip = MeasureStrip(s);
-    const auto* self = strip.Tab(drag.index);
-    const bool collapsed = !self && drag.from_chip;
-    if (collapsed) self = strip.ChipById(drag.group_id);
-    if (!self) return false;
-
-    int first = 0, last = count - 1;
-    while (first < count && !strip.Tab(first)) ++first;
-    if (first == count) return false;
-    while (!strip.Tab(last)) --last;
-    drag.flow_left = strip.Tab(first)->left;
-    drag.flow_right = strip.Tab(last)->right;
-    const auto unpinned = std::find_if(items.begin(), items.end(), [](const auto& tab) { return !tab->pinned; });
-    if (unpinned != items.begin() && unpinned != items.end()) {
-        if (const auto* edge = strip.Tab(static_cast<int>(unpinned - items.begin()))) {
-            if (!drag.from_chip && items[drag.index]->pinned) drag.flow_right = edge->left;
-            else drag.flow_left = edge->left;
-        }
-    }
-
-    drag.active = true;
-    drag.source = items[drag.index].get();
-    drag.slot_width = self->right - self->left;
-    drag.pitch = strip.pitch;
-    drag.press_left = self->left;
-    drag.last_x = x;
-    ClearSlides(s);
-    drag.order.resize(items.size());
-    std::iota(drag.order.begin(), drag.order.end(), 0);
-    drag.run_start = drag.index;
+    drag.geometry = std::make_shared<TabDragGeometry>();
+    auto& g = *drag.geometry;
+    g.width = s.compositor.Width();
+    g.height = s.compositor.Height();
+    g.scale = s.scale;
+    app::FillWindowTabStrip(g.chrome, s.window_tabs);
+    g.chrome.show_pinned_tab_names = s.appPrefs.show_pinned_tab_names;
+    g.chrome.tab_drag_index = drag.index;
+    g.chrome.vertical_tabs = s.renderer.VerticalTabs();
+    s.renderer.ScrollDraggedTabs(0, ui::AnimationTimeMs());
+    g.strip = s.renderer.ComputeTabStrip(g.chrome, static_cast<float>(g.width));
     if (drag.from_chip) {
-        const auto run = app::FindGroupRun(drag.order, TabGroups(s.window_tabs), drag.index, drag.group_id);
-        if (run.len > 0) {
-            drag.run_start = run.pos;
-            drag.run_length = run.len;
-        }
-        if (collapsed) drag.chip_width = app::CollapsedChipBlockW(drag.slot_width, 4.0f * s.scale);
-        else if (const auto* start = strip.Tab(drag.run_start)) drag.press_left = start->left;
+        if (!g.strip.ChipById(drag.group_id) || items[drag.index]->tab_group != drag.group_id) return false;
+        while (static_cast<size_t>(drag.index + drag.run_length) < items.size() &&
+            items[drag.index + drag.run_length]->tab_group == drag.group_id) ++drag.run_length;
+        g.title = g.chrome.tab_groups[g.chrome.tabs[drag.index].group].name;
+        if (g.title.empty()) g.title = l10n::Pick(L"标签组", L"Tab group");
+    } else {
+        if (!g.strip.Tab(drag.index)) return false;
+        g.title = g.chrome.tabs[drag.index].title;
     }
+    drag.source = items[drag.index].get();
+    for (const auto& item : items) drag.order.push_back(item.get());
+    drag.active = true;
+    drag.lift.TickHover(true, GetTickCount64(), s.renderer.MotionEnabled() && !s.shot_high_contrast);
+    ClearSlides(s);
+    s.tooltipText.clear();
     return true;
 }
 
-// Keep a displaced item at its current visible position when its rest slot changes.
-void DisplaceChip(AppState& s, const Strip& after, int group, float old_left, float offset) {
-    if (const auto* chip = after.ChipById(group)) {
-        const float pixels = app::DisplacedRestDelta(old_left, offset, chip->left);
-        if (std::abs(pixels) >= 1.0f) SlideChip(s, group, pixels);
-    }
+// Keep the strip in model order. Only the neighbors of the insertion line move,
+// so a pointer crossing many tabs in one message still resolves the correct slot.
+void MakeRoom(AppState& s, float line) {
+    const auto& strip = s.tabDrag.geometry->strip;
+    const auto now = std::chrono::steady_clock::now();
+    const auto slide = [&](auto& tracks, auto& offsets, auto key, float goal) {
+        const float value = Offset(offsets, key);
+        if (auto it = tracks.find(key); it != tracks.end() && it->second.end == goal) return;
+        if (value == goal) tracks.erase(key);
+        else tracks[key] = {value, 150, now, goal};
+    };
+    const auto delta = [&](const auto& item) {
+        if (line < 0) return 0.0f;
+        if (std::abs(item.right - line) <= 5 * s.scale) return -3 * s.scale;
+        if (std::abs(item.left - line) <= 5 * s.scale) return 3 * s.scale;
+        return 0.0f;
+    };
+    if (!s.renderer.MotionEnabled() || s.shot_high_contrast) return;
+    for (int i = 0; i < static_cast<int>(s.tabDrag.order.size()); ++i)
+        if (const auto* slot = strip.Tab(i))
+            slide(s.tabTracks, s.tabOffsets, s.tabDrag.order[i], delta(*slot) / std::max(1.0f, strip.pitch));
+    for (const auto& group : s.window_tabs.tab_groups)
+        if (const auto* chip = strip.ChipById(group.id))
+            slide(s.chipTracks, s.chipOffsets, group.id, delta(*chip));
 }
 
-void MoveCollapsedGroup(AppState& s, const Strip& before, int adjacent, int dir) {
-    auto& drag = s.tabDrag;
-    const auto* neighbor = s.window_tabs.items[drag.order[adjacent]].get();
-    const auto* span = before.Tab(adjacent);
-    const int chip = span ? 0 : neighbor->tab_group;
-    if (chip) span = before.ChipById(chip);
-    if (!span || span->right <= span->left) return;
-    const float offset = chip ? Offset(s.chipOffsets, chip) : Offset(s.tabOffsets, neighbor) * drag.pitch;
-    const float center = span->left + offset + (span->right - span->left) * 0.5f;
-    if (!app::ChipBlockCrossed(drag.left, drag.chip_width, center, dir)) return;
-    drag.run_start = app::MoveTabRun(drag.order, drag.run_start, drag.run_length, dir);
-    const auto after = MeasureStrip(s);
-    if (chip) {
-        DisplaceChip(s, after, chip, span->left, offset);
-    } else if (const auto* next = after.Tab(adjacent - dir * drag.run_length); next && drag.pitch > 0) {
-        const float slots = app::DisplacedRestDelta(span->left, offset, next->left) / drag.pitch;
-        if (std::abs(slots) >= 0.01f) SlideTab(s, neighbor, slots);
-    }
-}
-
-// A single tab passes an adjacent group as one unit, including a collapsed chip.
-void CrossGroup(AppState& s, const Strip& before, int adjacent, int group, int dir) {
-    auto& drag = s.tabDrag;
-    const auto run = app::FindGroupRun(drag.order, TabGroups(s.window_tabs), adjacent, group);
-    if (!run.len) return;
-    const auto* first = before.Tab(run.pos);
-    const auto* last = before.Tab(run.pos + run.len - 1);
-    const bool collapsed = !first || !last;
-    if (collapsed) first = last = before.ChipById(group);
-    if (!first) return;
-    const auto* member = s.window_tabs.items[drag.order[run.pos]].get();
-    const float offset = collapsed ? Offset(s.chipOffsets, group) : Offset(s.tabOffsets, member) * drag.pitch;
-    const float center = (first->left + last->right) * 0.5f + offset;
-    if (!app::ChipBlockCrossed(drag.left, drag.slot_width, center, dir)) return;
-
-    const int start = app::MoveTabRun(drag.order, run.pos, run.len, -dir);
-    const auto after = MeasureStrip(s);
-    if (collapsed) {
-        DisplaceChip(s, after, group, first->left, offset);
-    } else if (drag.pitch > 0) {
-        for (int pos = start; pos < start + run.len; ++pos) {
-            const auto* tab = s.window_tabs.items[drag.order[pos]].get();
-            const auto* old = before.Tab(pos + dir);
-            const auto* next = after.Tab(pos);
-            if (!old || !next) continue;
-            const float pixels = app::DisplacedRestDelta(old->left, Offset(s.tabOffsets, tab) * drag.pitch, next->left);
-            const float slots = pixels / drag.pitch;
-            if (std::abs(slots) >= 0.01f) SlideTab(s, tab, slots);
-        }
-    }
-}
-
-// A grouped member moving past a free tab keeps its group contiguous.
-void CrossFreeTab(AppState& s, const Strip& before, int pos, int group, int dir) {
-    auto& drag = s.tabDrag;
-    std::vector<int> previous(drag.order.size());
-    for (int i = 0; i < static_cast<int>(drag.order.size()); ++i) previous[drag.order[i]] = i;
-    if (!app::MoveTabGroupAcrossFreeTab(drag.order, TabGroups(s.window_tabs), pos, dir)) return;
-    const auto after = MeasureStrip(s);
-    for (int i = 0; i < static_cast<int>(drag.order.size()); ++i) {
-        const int index = drag.order[i];
-        if (index == drag.index || previous[index] == i) continue;
-        const auto* old = before.Tab(previous[index]);
-        const auto* next = after.Tab(i);
-        if (!old || !next) continue;
-        const auto* tab = s.window_tabs.items[index].get();
-        const float pixels = app::DisplacedRestDelta(old->left, Offset(s.tabOffsets, tab) * drag.pitch, next->left);
-        SlideTab(s, tab, pixels / drag.pitch);
-    }
-    const auto* old = before.ChipById(group);
-    const auto* next = after.ChipById(group);
-    if (old && next)
-        SlideChip(s, group, app::DisplacedRestDelta(old->left, Offset(s.chipOffsets, group), next->left));
-}
-
-void Reorder(AppState& s, int dir) {
-    auto& drag = s.tabDrag;
-    const int pos = drag.from_chip ? drag.run_start : drag.Position();
-    const int adjacent = dir < 0 ? pos - 1 : pos + drag.run_length;
-    if (pos < 0 || adjacent < 0 || adjacent >= static_cast<int>(drag.order.size())) return;
-    const auto before = MeasureStrip(s);
-    if (drag.chip_width > 0) return MoveCollapsedGroup(s, before, adjacent, dir);
-
-    const auto* neighbor = s.window_tabs.items[drag.order[adjacent]].get();
-    const int group = s.window_tabs.items[drag.index]->tab_group;
-    if (!drag.from_chip && neighbor->tab_group && neighbor->tab_group != group)
-        return CrossGroup(s, before, adjacent, neighbor->tab_group, dir);
-
-    const auto* slot = before.Tab(adjacent);
-    const float left = slot ? slot->left : drag.flow_left + static_cast<float>(adjacent) * drag.pitch;
-    const float offset = Offset(s.tabOffsets, neighbor);
-    const float center = left + offset * drag.pitch + drag.slot_width * 0.5f;
-    if (!app::ChipBlockCrossed(drag.left, drag.run_length * drag.slot_width, center, dir)) return;
-    if (!drag.from_chip && group && !neighbor->tab_group) {
-        CrossFreeTab(s, before, pos, group, dir);
-    } else if (drag.from_chip) {
-        drag.run_start = app::MoveTabRun(drag.order, pos, drag.run_length, dir);
-        const float start = static_cast<float>(-dir * drag.run_length) + offset;
-        if (std::abs(start) >= 0.01f) SlideTab(s, neighbor, start);
-    } else {
-        std::swap(drag.order[pos], drag.order[adjacent]);
-        const float start = static_cast<float>(adjacent) + offset - static_cast<float>(pos);
-        if (std::abs(start) >= 0.01f) SlideTab(s, neighbor, start);
-    }
-}
-
-// Pull toward the file pane to switch from reordering to splitting. Resolve
-// against the original strip so passing other tabs cannot change the target.
-bool UpdateSplitTarget(AppState& s, int x, int y) {
-    auto& drag = s.tabDrag;
-    drag.split_target = nullptr;
-    drag.split_index = -1;
-    const bool vertical = s.renderer.VerticalTabs();
-    const int inward = vertical ? x - drag.press.x : y - drag.press.y;
-    if (drag.from_chip || inward < 9.0f * s.scale || s.window_tabs.items[drag.index]->pinned) return false;
-    ui::WindowViewModel vm;
-    app::FillWindowTabStrip(vm, s.window_tabs);
-    vm.show_pinned_tab_names = s.appPrefs.show_pinned_tab_names;
-    vm.vertical_tabs = vertical;
-    const auto strip = s.renderer.ComputeTabStrip(vm, static_cast<float>(s.compositor.Width()));
-    const float depth = (vertical ? x : y) - (strip.y + strip.h);
-    const float along = static_cast<float>(vertical ? y : x);
-    if (depth < -std::min(14.0f * s.scale, strip.h * 0.35f) || depth >= 54.0f * s.scale ||
-        along < (vertical ? strip.viewport.top : strip.viewport.left) ||
-        along >= (vertical ? strip.viewport.bottom : strip.viewport.right)) return false;
-    for (int i = 0; i < static_cast<int>(vm.tabs.size()); ++i) {
-        const auto* slot = strip.Tab(i);
-        if (!slot || along < slot->left || along >= slot->right) continue;
-        if (!CanSplitLayoutTabs(s, drag.index, i)) return false;
-        drag.split_target = s.window_tabs.items[i].get();
-        drag.split_index = i;
-        drag.stacked = depth >= 20.0f * s.scale;
-        drag.split_point = {x, y};
-        return true;
-    }
-    return false;
-}
-
-void SettleDrag(AppState& s, int pos) {
+TabDrop ResolveStrip(AppState& s, float along, int& candidate) {
     const auto& drag = s.tabDrag;
-    if (drag.pitch <= 0) return;
-    const auto strip = MeasureStrip(s);
-    const bool chip = drag.chip_width > 0;
-    const auto* slot = chip ? strip.ChipById(drag.group_id) : strip.Tab(pos);
-    const float target = slot ? slot->left : drag.flow_left + static_cast<float>(pos) * drag.pitch;
-    const float delta = drag.left - target;
-    const float width = chip ? drag.pitch : drag.slot_width;
-    const int duration = static_cast<int>(std::abs(delta) * 250.0f / std::max(1.0f, width));
-    if (duration < 50) return;
-    if (chip) SlideChip(s, drag.group_id, delta, duration);
-    else SlideTab(s, s.window_tabs.items[drag.index].get(), delta / drag.pitch, duration);
+    const auto& strip = drag.geometry->strip;
+    const auto& items = s.window_tabs.items;
+    const int n = static_cast<int>(items.size());
+    const int pins = static_cast<int>(std::find_if(items.begin(), items.end(),
+        [](const auto& tab) { return !tab->pinned; }) - items.begin());
+    const auto insert = [&](int at, float line, int group = 0) -> TabDrop {
+        if (drag.source->pinned ? (at > pins || group) : at < pins) return {};
+        if (at >= drag.index && at <= drag.index + drag.run_length &&
+            (drag.from_chip || group == drag.source->tab_group)) return {};
+        return {Kind::Insert, at, group, line};
+    };
+    float last = strip.x0;
+    for (int i = 0; i < n;) {
+        const int group = items[i]->tab_group;
+        int end = i + 1;
+        if (group) while (end < n && items[end]->tab_group == group) ++end;
+        const auto* chip = group ? strip.ChipById(group) : nullptr;
+        if (chip) {
+            const float offset = Offset(s.chipOffsets, group);
+            const float edge = std::min(8 * s.scale, (chip->right - chip->left) * 0.18f);
+            if (along < chip->left + offset + edge) return insert(i, chip->left - 2 * s.scale);
+            if (along < chip->right + offset) {
+                if (drag.from_chip) return insert(i, chip->left - 2 * s.scale);
+                if (drag.source->pinned || drag.source->tab_group == group) return {};
+                return {Kind::JoinGroup, end, group};
+            }
+            last = chip->right;
+            if (drag.from_chip && strip.Tab(end - 1)) {
+                last = strip.Tab(end - 1)->right;
+                if (along < last) {
+                    if (along < (chip->left + last) * 0.5f) return insert(i, chip->left - 2 * s.scale);
+                    return insert(end, last + 2 * s.scale);
+                }
+                i = end;
+                continue;
+            }
+        }
+        for (int k = i; k < end; ++k) {
+            const auto* slot = strip.Tab(k);
+            if (!slot) continue;
+            const float offset = Offset(s.tabOffsets, items[k].get()) * strip.pitch;
+            const float center = (slot->left + slot->right) * 0.5f + offset;
+            const float width = slot->right - slot->left;
+            last = slot->right;
+            if (along >= last + offset) continue;
+            if (along >= slot->left + offset && k >= drag.index && k < drag.index + drag.run_length) return {};
+            const float slack = drag.candidate == k ? std::min(6 * s.scale, width * 0.12f) : 0;
+            if (!drag.from_chip && std::abs(along - center) <= width * 0.25f + slack &&
+                CanSplitLayoutTabs(s, drag.index, k)) candidate = k;
+            const bool after = along > center || (along == center && drag.index < k);
+            const int at = after ? k + 1 : k;
+            const bool inside = group && (at < end || (drag.source->tab_group == group && at == end &&
+                along < last + offset - 5 * s.scale));
+            return insert(at, after ? last + 2 * s.scale : slot->left - 2 * s.scale, inside ? group : 0);
+        }
+        i = end;
+    }
+    return insert(n, last + 2 * s.scale);
+}
+
+void Choose(AppState& s, uint64_t now) {
+    auto& drag = s.tabDrag;
+    auto& g = *drag.geometry;
+    const auto& strip = g.strip;
+    const float along = static_cast<float>(strip.vertical ? drag.point.y : drag.point.x);
+    const float cross = static_cast<float>(strip.vertical ? drag.point.x : drag.point.y);
+    const float start = strip.vertical ? strip.viewport.top : strip.viewport.left;
+    const float end = strip.vertical ? strip.viewport.bottom : strip.viewport.right;
+    const float tolerance = (drag.drop.kind == Kind::Split ? 9 : 4) * s.scale;
+    const float lower = strip.y - tolerance;
+    const float upper = strip.y + strip.h + tolerance;
+    int candidate = -1, scroll = 0;
+    TabDrop drop;
+    if (drag.point.x < 0 || drag.point.x >= g.width || drag.point.y < 0 || drag.point.y >= g.height) {
+        POINT screen = drag.point;
+        if (!drag.from_chip && ClientToScreen(s.hwnd, &screen))
+            drop = ResolveExternalTabDrop(s, drag.index, screen);
+    } else if (cross >= lower && cross <= upper && along >= start && along < end) {
+        drop = ResolveStrip(s, along, candidate);
+        const float edge = std::min(20 * s.scale, (end - start) / 5);
+        if (along < start + edge && strip.scroll_offset > 0) scroll = -1;
+        if (along >= end - edge && strip.scroll_offset < strip.scroll_max) scroll = 1;
+        if (scroll) candidate = -1;
+    }
+    if (scroll != g.scroll) {
+        s.renderer.ScrollDraggedTabs(0, ui::AnimationTimeMs());
+        g.scroll = scroll;
+        g.scroll_time = ui::AnimationTimeMs();
+    }
+    if (candidate != drag.candidate) {
+        drag.candidate = candidate;
+        drag.due = candidate >= 0 ? now + kMergeDelay : 0;
+    }
+    if (candidate >= 0 && (!drag.due || now >= drag.due)) {
+        drag.due = 0;
+        drop = {Kind::Split, candidate, 0, -1, nullptr, drag.order[candidate]};
+    }
+    if (drop.line >= 0) drop.line = std::clamp(drop.line, start, end);
+    if (drag.drop.line != drop.line) MakeRoom(s, drop.line);
+    drag.drop = drop;
+}
+
+std::wstring Action(Kind kind) {
+    switch (kind) {
+    case Kind::Detach: return l10n::Pick(L"新建窗口", L"New window");
+    case Kind::Transfer: return l10n::Pick(L"移到此窗口", L"Move to window");
+    case Kind::JoinPanes: return l10n::Pick(L"合并窗格", L"Join panes");
+    case Kind::Split: return l10n::Pick(L"左右分栏", L"Split side by side");
+    case Kind::JoinGroup: return l10n::Pick(L"加入标签组", L"Join group");
+    default: return {};
+    }
+}
+
+bool External(Kind kind) {
+    return kind == Kind::Detach || kind == Kind::Transfer || kind == Kind::JoinPanes;
+}
+
+bool UsesDragImage(const TabDrag& drag) {
+    return External(drag.drop.kind) && drag.geometry->image_kind == drag.drop.kind;
+}
+
+void MoveImage(AppState& s) {
+    const auto& drag = s.tabDrag;
+    auto& g = *drag.geometry;
+    const auto kind = drag.drop.kind;
+    if (!External(kind)) {
+        if (g.image && IsWindowVisible(g.image)) ShowWindow(g.image, SW_HIDE);
+        return;
+    }
+    POINT pos = drag.point;
+    if (!ClientToScreen(s.hwnd, &pos)) return;
+    pos.x += static_cast<LONG>(14 * s.scale);
+    pos.y += static_cast<LONG>(16 * s.scale);
+    if (!g.image) {
+        g.image = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"STATIC", nullptr, WS_POPUP,
+            0, 0, 0, 0, s.hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!g.image) return;
+    }
+    // Rasterize only when changing action. Pointer motion only translates the window.
+    if (g.image_kind != kind) {
+        const auto theme = ui::IsHighContrast() ? ui::MakeHighContrastTheme() : ui::MakeTheme(s.darkMode, s.accentColor);
+        const auto bitmap = s.renderer.CreateTabPreview(g.title, Action(kind), theme);
+        BITMAP bits{};
+        HDC dc = bitmap ? CreateCompatibleDC(nullptr) : nullptr;
+        const auto previous = dc ? SelectObject(dc, bitmap) : nullptr;
+        if (previous && previous != HGDI_ERROR && GetObjectW(bitmap, sizeof(bits), &bits)) {
+            POINT origin{};
+            SIZE size{bits.bmWidth, bits.bmHeight};
+            BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            if (UpdateLayeredWindow(g.image, nullptr, &pos, &size, dc, &origin, 0, &blend, ULW_ALPHA))
+                g.image_kind = kind;
+        }
+        if (previous && previous != HGDI_ERROR) SelectObject(dc, previous);
+        if (dc) DeleteDC(dc);
+        if (bitmap) DeleteObject(bitmap);
+    }
+    if (g.image_kind == kind)
+        SetWindowPos(g.image, nullptr, pos.x, pos.y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW);
+    else ShowWindow(g.image, SW_HIDE);
 }
 } // namespace
 
+void FillTabStripView(const AppState& s, ui::WindowViewModel& vm) {
+    app::FillWindowTabStrip(vm, s.window_tabs);
+    vm.show_pinned_tab_names = s.appPrefs.show_pinned_tab_names;
+    for (auto& tab : vm.tabs)
+        tab.x_offset = Offset(s.tabOffsets, static_cast<const app::LayoutTab*>(tab.identity));
+    for (auto& group : vm.tab_groups) group.x_offset = Offset(s.chipOffsets, group.id);
+    const auto& drag = s.tabDrag;
+    if (!drag.active || !Current(s)) return;
+    vm.tab_drag_index = drag.index;
+    vm.tab_drag_count = drag.run_length;
+    vm.tab_drag_lift = drag.lift.value;
+    vm.tab_drop_line = drag.drop.line;
+    vm.tab_group_target = drag.drop.group;
+    if (drag.due) {
+        vm.tab_split_candidate = drag.candidate;
+        const auto now = GetTickCount64();
+        vm.tab_split_progress = now >= drag.due || !s.renderer.MotionEnabled() ? 1.0f :
+            1.0f - static_cast<float>(drag.due - now) / kMergeDelay;
+    }
+    if (drag.drop.kind == Kind::Split && CanSplitLayoutTabs(s, drag.index, drag.drop.index))
+        vm.tab_split_target = drag.drop.index;
+}
+
+void FillTabDragFeedback(const AppState& s, ui::WindowViewModel& vm) {
+    if (vm.tab_drag_index < 0) return;
+    const auto& drag = s.tabDrag;
+    vm.hover_region = vm.tab_split_target >= 0 ? ui::HitTestResult::Tab : ui::HitTestResult::None;
+    vm.hover_control_index = vm.tab_split_target;
+    if (UsesDragImage(drag)) return;
+    vm.drag_badge = Action(drag.drop.kind);
+    if (vm.drag_badge.empty()) vm.drag_badge = drag.geometry->title;
+    vm.drag_badge_x = static_cast<float>(drag.point.x);
+    vm.drag_badge_y = static_cast<float>(drag.point.y);
+}
+
 bool UpdateTabDrag(AppState& s, int x, int y) {
     auto& drag = s.tabDrag;
-    const int axis = s.renderer.VerticalTabs() ? y : x;
-    const int origin = s.renderer.VerticalTabs() ? drag.press.y : drag.press.x;
-    const auto count = s.window_tabs.items.size();
-    if (!s.pane || drag.index < 0 || static_cast<size_t>(drag.index) >= count ||
-        (drag.source && s.window_tabs.items[drag.index].get() != drag.source) ||
-        (drag.active && drag.order.size() != count)) {
+    if (!Current(s)) {
         CancelTabDrag(s);
         return false;
     }
     if (!drag.active) {
-        if (std::abs(x - drag.press.x) < 2 && std::abs(y - drag.press.y) < GetSystemMetrics(SM_CYDRAG))
-            return false;
-        if (!BeginDrag(s, s.renderer.VerticalTabs() ? origin : axis)) {
-            drag.pending = false;
+        if (std::abs(x - drag.press.x) < GetSystemMetrics(SM_CXDRAG) &&
+            std::abs(y - drag.press.y) < GetSystemMetrics(SM_CYDRAG)) return false;
+        if (!Begin(s)) {
+            CancelTabDrag(s);
             return false;
         }
     }
-    const bool was_split = drag.split_target != nullptr;
-    if (UpdateSplitTarget(s, x, y)) {
-        if (!was_split) ClearSlides(s);
-        return true;
-    }
-    const float width = drag.chip_width > 0 ? drag.chip_width : drag.slot_width * drag.run_length;
-    drag.left = std::clamp(drag.press_left + static_cast<float>(axis - origin),
-        drag.flow_left, std::max(drag.flow_left, drag.flow_right - width));
-    const int dx = axis - drag.last_x;
-    if (std::abs(dx) >= 2) {
-        drag.last_x = axis;
-        Reorder(s, dx < 0 ? -1 : 1);
-    }
+    const bool was_external = UsesDragImage(drag);
+    drag.point = {x, y};
+    Choose(s, GetTickCount64());
+    MoveImage(s);
+    // Only the layered image moves between external points. Existing animations
+    // still request their own frames, independent of mouse message frequency.
+    if (s.hwnd && (!was_external || !UsesDragImage(drag))) InvalidateRect(s.hwnd, nullptr, FALSE);
     return true;
 }
 
+bool TickTabDrag(AppState& s, uint64_t now) {
+    auto& drag = s.tabDrag;
+    if (!drag.active) return false;
+    if (!Current(s)) {
+        CancelWindowTransferDrag(s);
+        return false;
+    }
+    auto& g = *drag.geometry;
+    const bool animate = s.renderer.MotionEnabled() && !s.shot_high_contrast;
+    drag.lift.TickHover(true, now, animate);
+    if (g.scroll) {
+        const uint64_t frame = ui::AnimationTimeMs();
+        const float elapsed = static_cast<float>(std::min<uint64_t>(frame - g.scroll_time, 50));
+        g.scroll_time = frame;
+        if (elapsed > 0) {
+            s.renderer.ScrollDraggedTabs(g.scroll * elapsed * 0.6f * s.scale, frame);
+            g.strip = s.renderer.ComputeTabStrip(g.chrome, static_cast<float>(g.width));
+            Choose(s, now);
+        }
+    } else if (drag.due && now >= drag.due) {
+        Choose(s, now);
+    }
+    return drag.lift.Pending() || g.scroll || (drag.due && animate);
+}
+
 void CommitTabDrag(AppState& s) {
-    const auto& drag = s.tabDrag;
-    auto& tabs = s.window_tabs;
-    if (drag.split_target) {
-        const auto source = static_cast<size_t>(drag.index);
-        const auto target = static_cast<size_t>(drag.split_index);
-        const bool valid = source < tabs.items.size() && target < tabs.items.size() &&
-            tabs.items[source].get() == drag.source && tabs.items[target].get() == drag.split_target;
-        const bool stacked = drag.stacked;
+    if (!s.tabDrag.active || !Current(s)) {
         CancelTabDrag(s);
-        if (valid) SplitLayoutTabs(s, source, target, stacked);
         return;
     }
-    const int pos = drag.Position();
-    if (!s.pane || pos < 0 || drag.order.size() != tabs.items.size()) return;
-    SettleDrag(s, pos);
-
-    // The order starts as an identity permutation and changes only by swaps or rotations.
-    if (!std::is_sorted(drag.order.begin(), drag.order.end())) {
-        std::vector<std::unique_ptr<app::LayoutTab>> reordered;
-        reordered.reserve(tabs.items.size());
-        const size_t active = tabs.active;
-        for (int index : drag.order) {
-            if (static_cast<size_t>(index) == active) tabs.active = reordered.size();
-            reordered.push_back(std::move(tabs.items[index]));
-        }
-        tabs.items = std::move(reordered);
+    const auto drop = s.tabDrag.drop;
+    const int from = s.tabDrag.index;
+    const int end = from + s.tabDrag.run_length;
+    const bool block = s.tabDrag.from_chip;
+    POINT screen = s.tabDrag.point;
+    CancelTabDrag(s);
+    auto& tabs = s.window_tabs;
+    if (External(drop.kind)) {
+        if (ClientToScreen(s.hwnd, &screen)) CommitExternalTabDrop(s, from, screen, drop);
+        return;
     }
-    if (drag.from_chip) return;
-
-    auto& moved = *tabs.items[pos];
-    const int prev = pos > 0 ? tabs.items[pos - 1]->tab_group : 0;
-    const int next = pos + 1 < static_cast<int>(tabs.items.size()) ? tabs.items[pos + 1]->tab_group : 0;
-    if (prev && prev == next) moved.tab_group = prev;
-    else if (!moved.tab_group && (!prev || !next)) moved.tab_group = prev ? prev : next;
-    if (moved.tab_group) app::NormalizeGroupRuns(tabs);
-    std::erase_if(tabs.tab_groups, [&](const auto& group) {
-        return std::none_of(tabs.items.begin(), tabs.items.end(),
-            [&](const auto& tab) { return tab->tab_group == group.id; });
-    });
+    if (drop.kind == Kind::Split) {
+        if (tabs.items[drop.index].get() == drop.target && CanSplitLayoutTabs(s, from, drop.index)) {
+            CaptureTabStripLayout(s);
+            SplitLayoutTabs(s, from, drop.index, false);
+        }
+        return;
+    }
+    if (drop.kind != Kind::Insert && drop.kind != Kind::JoinGroup) return;
+    CaptureTabStripLayout(s);
+    const auto* active = tabs.Active();
+    if (!block) {
+        tabs.items[from]->tab_group = drop.group;
+        if (drop.group) {
+            for (auto& group : tabs.tab_groups)
+                if (group.id == drop.group) group.collapsed = false;
+        }
+    }
+    auto begin = tabs.items.begin();
+    if (drop.index < from) std::rotate(begin + drop.index, begin + from, begin + end);
+    else if (drop.index > end) std::rotate(begin + from, begin + end, begin + drop.index);
+    for (size_t i = 0; i < tabs.items.size(); ++i)
+        if (tabs.items[i].get() == active) tabs.active = i;
+    if (!block) {
+        std::erase_if(tabs.tab_groups, [&](const auto& group) {
+            return std::none_of(tabs.items.begin(), tabs.items.end(),
+                [&](const auto& item) { return item->tab_group == group.id; });
+        });
+        app::NormalizeGroupRuns(tabs);
+    }
 }
 
 void CancelTabDrag(AppState& s) {
+    if (s.tabDrag.active) s.renderer.ScrollDraggedTabs(0, ui::AnimationTimeMs());
     s.tabDrag = {};
     ClearSlides(s);
+    s.hitTestVmValid = false;
 }
 
 } // namespace pulse

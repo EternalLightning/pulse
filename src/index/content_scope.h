@@ -4,6 +4,7 @@
 // Existing third-party notices and license terms remain applicable.
 
 #pragma once
+#include "../common/native_path.h"
 #include "content_index.h"
 #include "index_config.h"
 #include "../common/path_utils.h"
@@ -12,14 +13,10 @@
 
 namespace pulse::index {
 inline std::wstring JoinContentPath(std::wstring_view directory, std::wstring_view name) {
-    std::wstring path(directory);
-    if (!path.empty() && !path.ends_with(L'\\') && !path.ends_with(L'/')) path.push_back(L'\\');
-    path.append(name);
-    return path;
+    return pulse::path::JoinRelativePath(directory, name);
 }
 inline std::wstring ContentScopeKey(std::wstring path) {
-    std::replace(path.begin(), path.end(), L'/', L'\\');
-    while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+    pulse::path::NormalizeDirectorySeparators(path);
     std::transform(path.begin(), path.end(), path.begin(), towlower);
     return path;
 }

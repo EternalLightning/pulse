@@ -11,10 +11,7 @@
 
 namespace pulse::ui {
 void MainRenderer::DrawSettingsContext(const WindowViewModel& vm,const D2D1_RECT_F& rect,const Theme& theme) {
-    using I=l10n::StringId;
     const auto l=MakeSettingsLayout(vm,rect,scale_,title_bar_height_,status_height_,&painter_, EffectiveSidebarWidth(rect.right));
-    painter_.DrawWrappedCaption(l10n::Get(I::ContextMenuDesc),D2D1::Point2F(l.ctx_intro.left,l.ctx_intro.top+6*scale_),
-                                l.ctx_intro.right-l.ctx_intro.left,theme.text_secondary);
     if (l.ctx_error.bottom > l.ctx_error.top) {
         fluent::InfoBarSpec error;
         error.bounds = l.ctx_error;
@@ -49,12 +46,10 @@ void MainRenderer::DrawSettingsPulseMenu(const WindowViewModel& vm,const D2D1_RE
     const auto card=l.pulse_card;
     fill(card,8*s,high_contrast ? theme.surface_card : vm.dark ? theme.fill_input : WithAlpha(theme.surface_card,std::max(card_alpha_,0.65f)));
     stroke(card,8*s,theme.stroke_card,1);
-    DrawIconText(card.left+16*s,card.top+20*s,24*s,24*s,L"\xE8FD",L"",theme.text_secondary,0.85f);
+    DrawIconText(card.left+16*s,l.pulse_title.top,24*s,24*s,L"\xE8FD",L"",theme.text_secondary,0.85f);
     painter_.DrawText(FitEndEllipsis(l10n::Get(I::ContextPulseMenu),l.pulse_title.right-l.pulse_title.left,[&](const std::wstring& value) {
         return CellTextWidth(value);
     }),l.pulse_title,compositor_->TextFormat(),theme.text);
-    painter_.DrawWrappedCaption(l10n::Get(I::ContextPulseMenuDesc),D2D1::Point2F(l.pulse_description.left,l.pulse_description.top),
-        l.pulse_description.right-l.pulse_description.left,theme.text_secondary);
     // Restore also clears the three surfaces' custom orders.
     {
         bool any=vm.settings_builtin_hidden!=0;

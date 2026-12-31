@@ -402,8 +402,8 @@ private:
         const auto window = dict + (uint64_t{1} << 16) + (per_encoder - 1) * kMiB;
         const auto encoder = 4 * hash_slots + (level >= 5 ? 8 : 4) * dict +
             2 * kMiB + (per_encoder - 1) * 6 * kMiB + window + window / 2;
-        return Pick(L"预计内存  压缩约 ", L"Estimated memory: ~") + SizeInMiB(encoder) +
-            Pick(L"  ·  解压约 ", L" compression · ~") + unpack + Pick(L"", L" extraction");
+        return Pick(L"压缩预计占用 ", L"Estimated memory: ~") + SizeInMiB(encoder) +
+            Pick(L"，解压约 ", L" for compression, ~") + unpack + Pick(L"", L" for extraction");
     }
 
     void Complete(bool accepted) {

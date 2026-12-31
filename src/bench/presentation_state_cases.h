@@ -184,7 +184,7 @@ inline int RunPresentationStateCases(AppState& s) {
         capture(settings, english ? L"settings_en.png" : L"settings_zh.png", !english);
 
         tab->current_path = L"pulse:changes:C:\\presentation-fixture";
-        tab->virtual_title = l10n::Get(l10n::StringId::ChangeTitle) + L" · presentation-fixture";
+        tab->virtual_title = l10n::Get(l10n::StringId::ChangeTitle) + L"  presentation-fixture";
         s.window_tabs.Active()->title.clear();
         tab->view_mode = ui::ViewMode::Details;
         tab->ClearSelection();
